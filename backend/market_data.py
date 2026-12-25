@@ -1,0 +1,795 @@
+"""行情、财报缓存与公告数据引擎
+优先复用本地日线 CSV（支持自动读取同级 astock-monitor-v2/data/）；
+盘中实时行情和分时直连腾讯免费接口（qt.gtimg.cn / web.ifzq.gtimg.cn），无需复杂依赖；
+在尚未下载全市场日线前，提供清晰的内置演示行情，确保首次打开即可体验完整 K 线、选股与计算器。
+"""
+import csv
+import datetime as dt
+import glob
+import json
+import math
+import os
+import random
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from backend.db import BASE_DIR, STORAGE_DIR, get_settings, save_settings
+
+LOCAL_DATA_DIR = os.path.join(STORAGE_DIR, "data")
+UNIVERSE_CSV = os.path.join(STORAGE_DIR, "universe.csv")
+FUNDAMENTALS_CSV = os.path.join(STORAGE_DIR, "fundamentals_cache.csv")
+INDEX_CSV = os.path.join(STORAGE_DIR, "sh000001.csv")
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+UPDATE_STATE = {
+    "running": False,
+    "stage": "idle",
+    "done": 0,
+    "total": 0,
+    "ok": 0,
+    "fail": 0,
+    "message": "尚未启动行情更新",
+    "started_at": "",
+    "finished_at": "",
+}
+_UPDATE_LOCK = threading.Lock()
+
+# 演示股票库（首次未下载真实数据时用于体验全套功能，界面会明确标注“演示数据”）
+DEMO_STOCKS = [
+    {"code": "600872", "name": "中炬高新", "ex": "sh", "sector": "食品饮料", "base": 19.60, "profile": "v1_pullback", "ocf": 8.6, "deduct_yoy": 24.5, "turnover": 2.4},
+    {"code": "600888", "name": "新疆众和", "ex": "sh", "sector": "有色金属", "base": 8.15, "profile": "v1_pullback", "ocf": 12.4, "deduct_yoy": 18.2, "turnover": 3.1},
+    {"code": "000333", "name": "美的集团", "ex": "sz", "sector": "家用电器", "base": 68.50, "profile": "v2_slowbull", "ocf": 380.0, "deduct_yoy": 14.8, "turnover": 1.6},
+    {"code": "600036", "name": "招商银行", "ex": "sh", "sector": "银行", "base": 36.80, "profile": "v2_slowbull", "ocf": 620.0, "deduct_yoy": 11.2, "turnover": 1.2},
+    {"code": "601899", "name": "紫金矿业", "ex": "sh", "sector": "有色金属", "base": 17.40, "profile": "rps_leader", "ocf": 290.0, "deduct_yoy": 42.6, "turnover": 2.8},
+    {"code": "002475", "name": "立讯精密", "ex": "sz", "sector": "消费电子", "base": 38.90, "profile": "vcp_tight", "ocf": 185.0, "deduct_yoy": 26.3, "turnover": 2.1},
+    {"code": "600887", "name": "伊利股份", "ex": "sh", "sector": "食品饮料", "base": 27.80, "profile": "v2_slowbull", "ocf": 142.0, "deduct_yoy": 12.1, "turnover": 1.8},
+    {"code": "000651", "name": "格力电器", "ex": "sz", "sector": "家用电器", "base": 43.20, "profile": "vcp_tight", "ocf": 245.0, "deduct_yoy": 16.5, "turnover": 1.9},
+    {"code": "002371", "name": "北方华创", "ex": "sz", "sector": "半导体", "base": 36.20, "profile": "rps_leader", "ocf": 48.0, "deduct_yoy": 52.0, "turnover": 3.6},
+    {"code": "600276", "name": "恒瑞医药", "ex": "sh", "sector": "医药生物", "base": 44.50, "profile": "v1_pullback", "ocf": 66.0, "deduct_yoy": 29.4, "turnover": 2.2},
+    {"code": "000977", "name": "浪潮信息", "ex": "sz", "sector": "算力硬件", "base": 41.80, "profile": "rps_leader", "ocf": 32.0, "deduct_yoy": 38.7, "turnover": 4.9},
+    {"code": "601088", "name": "中国神华", "ex": "sh", "sector": "煤炭", "base": 39.40, "profile": "v2_slowbull", "ocf": 710.0, "deduct_yoy": 10.5, "turnover": 1.1},
+    {"code": "600690", "name": "海尔智家", "ex": "sh", "sector": "家用电器", "base": 28.90, "profile": "vcp_tight", "ocf": 165.0, "deduct_yoy": 19.2, "turnover": 1.7},
+    {"code": "600900", "name": "长江电力", "ex": "sh", "sector": "公用事业", "base": 29.50, "profile": "v2_slowbull", "ocf": 520.0, "deduct_yoy": 15.0, "turnover": 1.0},
+    {"code": "002594", "name": "比亚迪", "ex": "sz", "sector": "新能源汽车", "base": 24.80, "profile": "v1_pullback", "ocf": 850.0, "deduct_yoy": 31.4, "turnover": 2.7},
+    {"code": "600438", "name": "通威股份", "ex": "sh", "sector": "光伏设备", "base": 21.30, "profile": "weak_downtrend", "ocf": -12.0, "deduct_yoy": -35.0, "turnover": 3.5},
+]
+_DEMO_MAP = {s["code"]: s for s in DEMO_STOCKS}
+
+
+def _http_get(url: str, timeout: float = 8.0, encoding: str = "utf-8") -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://gu.qq.com/",
+        },
+    )
+    with _OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read()
+        return raw.decode(encoding, errors="ignore")
+
+
+def get_code_exchange(code: str) -> str:
+    c = str(code).zfill(6)
+    if c.startswith(("6", "9")):
+        return "sh"
+    if c.startswith(("8", "4")):
+        return "bj"
+    return "sz"
+
+
+def resolve_data_dir() -> tuple[str, bool]:
+    """返回 (日线CSV目录, 是否存在真实本地日线数据)"""
+    os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
+    if glob.glob(os.path.join(LOCAL_DATA_DIR, "*.csv")):
+        return LOCAL_DATA_DIR, True
+
+    cfg_dir = (get_settings().get("data", {}).get("v2_data_dir") or "").strip()
+    if cfg_dir and os.path.isdir(cfg_dir) and glob.glob(os.path.join(cfg_dir, "*.csv")):
+        return cfg_dir, True
+
+    sibling_v2 = os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "data")
+    if os.path.isdir(sibling_v2) and glob.glob(os.path.join(sibling_v2, "*.csv")):
+        return sibling_v2, True
+
+    return LOCAL_DATA_DIR, False
+
+
+def is_demo_mode() -> bool:
+    _, has_real = resolve_data_dir()
+    return not has_real
+
+
+def _trading_days(n: int = 120) -> list[str]:
+    days = []
+    d = dt.date.today()
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d.strftime("%Y-%m-%d"))
+        d -= dt.timedelta(days=1)
+    days.reverse()
+    return days
+
+
+def _generate_demo_klines(code: str, n: int = 120) -> list[dict]:
+    meta = _DEMO_MAP.get(code)
+    if not meta:
+        meta = {"code": code, "name": f"标的{code}", "ex": get_code_exchange(code), "sector": "主板", "base": 15.0, "profile": "v1_pullback", "ocf": 10.0, "deduct_yoy": 15.0, "turnover": 2.2}
+    rng = random.Random(int(code) + 2026)
+    dates = _trading_days(n)
+    profile = meta["profile"]
+    target_end = meta["base"]
+    bars = []
+
+    # Build deterministic realistic price curve ending near target_end
+    price = target_end * 0.78 if profile != "weak_downtrend" else target_end * 1.25
+    for i, d_str in enumerate(dates):
+        pct = 0.0
+        vol_mult = 1.0
+        if profile == "v1_pullback":
+            if i < n - 18:
+                pct = rng.uniform(-0.015, 0.020)
+            elif i < n - 5:
+                pct = rng.uniform(0.004, 0.026)
+                vol_mult = rng.uniform(1.1, 1.55)
+            elif i < n - 1:
+                pct = rng.uniform(-0.016, -0.002)
+                vol_mult = rng.uniform(0.58, 0.82)
+            else:
+                pct = rng.uniform(0.005, 0.018)
+                vol_mult = rng.uniform(0.75, 0.95)
+        elif profile == "v2_slowbull":
+            if i < n - 6:
+                pct = rng.uniform(-0.010, 0.013)
+                vol_mult = rng.uniform(0.85, 1.15)
+            elif i < n - 1:
+                pct = rng.uniform(-0.008, 0.002)
+                vol_mult = rng.uniform(0.70, 0.92)
+            else:
+                pct = rng.uniform(0.008, 0.022)
+                vol_mult = rng.uniform(1.05, 1.35)
+        elif profile == "vcp_tight":
+            if i < n - 35:
+                pct = rng.uniform(-0.016, 0.024)
+            elif i < n - 20:
+                pct = rng.uniform(-0.022, 0.020)
+                vol_mult = rng.uniform(0.95, 1.25)
+            elif i < n - 10:
+                pct = rng.uniform(-0.012, 0.013)
+                vol_mult = rng.uniform(0.72, 0.92)
+            elif i < n - 1:
+                pct = rng.uniform(-0.006, 0.007)
+                vol_mult = rng.uniform(0.48, 0.70)
+            else:
+                pct = rng.uniform(0.006, 0.016)
+                vol_mult = rng.uniform(0.60, 0.78)
+        elif profile == "rps_leader":
+            if i < n - 8:
+                pct = rng.uniform(-0.012, 0.028)
+                vol_mult = rng.uniform(1.0, 1.45)
+            elif i < n - 1:
+                pct = rng.uniform(-0.018, -0.003)
+                vol_mult = rng.uniform(0.60, 0.85)
+            else:
+                pct = rng.uniform(0.004, 0.017)
+                vol_mult = rng.uniform(0.72, 0.90)
+        else:
+            pct = rng.uniform(-0.024, 0.014)
+            vol_mult = rng.uniform(0.8, 1.3)
+
+        open_p = price * (1 + rng.uniform(-0.006, 0.006))
+        close_p = max(2.0, price * (1 + pct))
+        hi = max(open_p, close_p) * (1 + rng.uniform(0.002, 0.012))
+        lo = min(open_p, close_p) * (1 - rng.uniform(0.002, 0.012))
+        base_amt = 2.6e8 * (1 + rng.uniform(-0.25, 0.35)) * vol_mult
+        vol = int(base_amt / max(close_p, 1.0))
+        bars.append(
+            {
+                "date": d_str,
+                "open": round(open_p, 2),
+                "high": round(hi, 2),
+                "low": round(lo, 2),
+                "close": round(close_p, 2),
+                "volume": vol,
+                "amount": round(base_amt, 2),
+                "turnover": round(meta["turnover"] * vol_mult, 2),
+            }
+        )
+        price = close_p
+
+    # Rescale cleanly so latest close matches meta["base"]
+    scale = target_end / bars[-1]["close"]
+    for b in bars:
+        b["open"] = round(b["open"] * scale, 2)
+        b["high"] = round(b["high"] * scale, 2)
+        b["low"] = round(b["low"] * scale, 2)
+        b["close"] = round(b["close"] * scale, 2)
+        b["high"] = max(b["high"], b["open"], b["close"])
+        b["low"] = min(b["low"], b["open"], b["close"])
+    return bars
+
+
+def _generate_demo_index(n: int = 120) -> list[dict]:
+    rng = random.Random(300001)
+    dates = _trading_days(n)
+    price = 3240.0
+    bars = []
+    for i, d_str in enumerate(dates):
+        pct = rng.uniform(-0.007, 0.009) if i < n - 10 else rng.uniform(-0.005, 0.007)
+        o = price * (1 + rng.uniform(-0.002, 0.002))
+        c = price * (1 + pct)
+        h = max(o, c) * (1 + rng.uniform(0.001, 0.005))
+        l = min(o, c) * (1 - rng.uniform(0.001, 0.005))
+        bars.append(
+            {
+                "date": d_str,
+                "open": round(o, 2),
+                "high": round(h, 2),
+                "low": round(l, 2),
+                "close": round(c, 2),
+                "volume": int(rng.uniform(3.2e8, 4.8e8)),
+                "amount": round(rng.uniform(3.8e11, 5.6e11), 2),
+            }
+        )
+        price = c
+    return bars
+
+
+def _read_csv_bars(path: str) -> list[dict]:
+    bars = []
+    if not os.path.exists(path):
+        return bars
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            try:
+                d_str = str(r.get("date") or r.get("日期") or "").strip()[:10]
+                o = float(r.get("open") or r.get("开盘") or 0)
+                h = float(r.get("high") or r.get("最高") or 0)
+                l = float(r.get("low") or r.get("最低") or 0)
+                c = float(r.get("close") or r.get("收盘") or 0)
+                v = float(r.get("volume") or r.get("成交量") or 0)
+                a = float(r.get("amount") or r.get("成交额") or 0)
+                if a <= 0 and v > 0 and c > 0:
+                    a = v * c * 100.0 if v < 1e7 else v * c
+                t = float(r.get("turnover") or r.get("换手率") or 0)
+                if d_str and c > 0 and v > 0:
+                    bars.append(
+                        {
+                            "date": d_str,
+                            "open": round(o, 2),
+                            "high": round(h, 2),
+                            "low": round(l, 2),
+                            "close": round(c, 2),
+                            "volume": int(v),
+                            "amount": round(a, 2),
+                            "turnover": round(t, 2),
+                        }
+                    )
+            except Exception:
+                continue
+    bars.sort(key=lambda x: x["date"])
+    return bars
+
+
+_MEM_CACHE: dict[str, tuple[float, object]] = {}
+
+
+def _cache_get(key: str, ttl: float = 300.0):
+    item = _MEM_CACHE.get(key)
+    if not item:
+        return None
+    ts, val = item
+    if time.time() - ts <= ttl:
+        return val
+    return None
+
+
+def _cache_set(key: str, val: object):
+    _MEM_CACHE[key] = (time.time(), val)
+    return val
+
+
+def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
+    cached = _cache_get("idx_sh000001", ttl=300.0)
+    if cached is not None:
+        return cached
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,,,{count},qfq"
+    try:
+        txt = _http_get(url, timeout=3.5)
+        obj = json.loads(txt)
+        node = obj.get("data", {}).get("sh000001", {})
+        raw = node.get("day") or node.get("qfqday") or []
+        bars = [
+            {
+                "date": str(x[0])[:10],
+                "open": round(float(x[1]), 2),
+                "close": round(float(x[2]), 2),
+                "high": round(float(x[3]), 2),
+                "low": round(float(x[4]), 2),
+                "volume": int(float(x[5]) * 100),
+                "amount": 0.0,
+                "turnover": 0.0,
+            }
+            for x in raw
+            if len(x) >= 6
+        ]
+        if len(bars) >= 60:
+            return _cache_set("idx_sh000001", bars)
+    except Exception:
+        pass
+    return []
+
+
+def load_index_bars() -> tuple[list[dict], bool]:
+    """加载上证指数日线；优先本地CSV -> 在线腾讯 -> 离线演示"""
+    for p in (
+        INDEX_CSV,
+        os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "sh000001.csv"),
+    ):
+        if os.path.exists(p):
+            bars = _read_csv_bars(p)
+            if len(bars) >= 60:
+                return bars, False
+    live = fetch_tencent_index_bars(140)
+    if live:
+        return live, False
+    return _generate_demo_index(120), True
+
+
+def load_universe_map() -> dict[str, dict]:
+    """返回 {code: {code, name, ex, sector}}"""
+    out = {}
+    for p in (
+        UNIVERSE_CSV,
+        os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "universe.csv"),
+    ):
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                for r in csv.DictReader(f):
+                    code = str(r.get("code", "")).zfill(6)
+                    if code:
+                        out[code] = {
+                            "code": code,
+                            "name": r.get("name", code),
+                            "ex": r.get("ex", get_code_exchange(code)),
+                            "sector": r.get("sector", _DEMO_MAP.get(code, {}).get("sector", "沪深主板")),
+                        }
+            if out:
+                return out
+    for s in DEMO_STOCKS:
+        out[s["code"]] = {"code": s["code"], "name": s["name"], "ex": s["ex"], "sector": s["sector"]}
+    return out
+
+
+def load_fundamentals_map() -> dict[str, dict]:
+    """读取季度基本面缓存 {code: {ocf, deduct_yoy, pe, sector}}"""
+    out = {}
+    if os.path.exists(FUNDAMENTALS_CSV):
+        with open(FUNDAMENTALS_CSV, "r", encoding="utf-8", errors="ignore") as f:
+            for r in csv.DictReader(f):
+                code = str(r.get("code", "")).zfill(6)
+                if code:
+                    try:
+                        out[code] = {
+                            "ocf": float(r.get("ocf") or 0),
+                            "deduct_yoy": float(r.get("deduct_yoy") or 0),
+                            "pe": float(r.get("pe") or 0),
+                            "sector": r.get("sector") or "沪深主板",
+                        }
+                    except Exception:
+                        continue
+    for s in DEMO_STOCKS:
+        out.setdefault(
+            s["code"],
+            {"ocf": s["ocf"], "deduct_yoy": s["deduct_yoy"], "pe": 18.5, "sector": s["sector"]},
+        )
+    return out
+
+
+def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
+    """加载单只股票日线，优先本地 CSV，其次尝试腾讯在线，最后回退演示数据"""
+    c = str(code).zfill(6)
+    data_dir, has_real = resolve_data_dir()
+    if has_real:
+        p = os.path.join(data_dir, f"{c}.csv")
+        if os.path.exists(p):
+            bars = _read_csv_bars(p)
+            if bars:
+                return bars[-limit:], False
+
+    # 尝试直连腾讯日线接口（单只查询非常快）
+    live_bars = fetch_tencent_daily_bars(c, count=limit)
+    if live_bars:
+        return live_bars[-limit:], False
+
+    return _generate_demo_klines(c, min(limit, 120)), True
+
+
+def fetch_tencent_daily_bars(code: str, count: int = 120) -> list[dict]:
+    """直连腾讯免费前复权日线接口，无需 akshare 也能拉单只股票 K 线"""
+    c = str(code).zfill(6)
+    cache_key = f"day_{c}_{count}"
+    cached = _cache_get(cache_key, ttl=300.0)
+    if cached is not None:
+        return cached
+    sym = f"{get_code_exchange(c)}{c}"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{count},qfq"
+    try:
+        txt = _http_get(url, timeout=4.0)
+        obj = json.loads(txt)
+        node = obj.get("data", {}).get(sym, {})
+        raw_bars = node.get("qfqday") or node.get("day") or []
+        bars = []
+        for item in raw_bars:
+            if len(item) >= 6:
+                o, cl, hi, lo, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
+                bars.append(
+                    {
+                        "date": str(item[0])[:10],
+                        "open": round(o, 2),
+                        "close": round(cl, 2),
+                        "high": round(hi, 2),
+                        "low": round(lo, 2),
+                        "volume": int(vol * 100),
+                        "amount": round(vol * 100 * cl, 2),
+                        "turnover": 0.0,
+                    }
+                )
+        if bars:
+            return _cache_set(cache_key, bars)
+        return bars
+    except Exception:
+        return []
+
+
+def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
+    """批量拉取腾讯实时行情快照（一次 HTTP 查 40 只股票，毫秒级、极稳定）"""
+    if not codes:
+        return {}
+    clean_codes = [str(c).zfill(6) for c in dict.fromkeys(codes)]
+    syms = [f"{get_code_exchange(c)}{c}" for c in clean_codes]
+    url = "https://qt.gtimg.cn/q=" + ",".join(syms)
+    out = {}
+    try:
+        txt = _http_get(url, timeout=4.0, encoding="gbk")
+        for line in txt.strip().splitlines():
+            if "=\"" not in line:
+                continue
+            body = line.split("=\"", 1)[1].rstrip("\";")
+            parts = body.split("~")
+            if len(parts) < 46:
+                continue
+            code = str(parts[2]).zfill(6)
+            price = float(parts[3] or 0)
+            prev_close = float(parts[4] or 0)
+            open_p = float(parts[5] or 0)
+            vol_hand = float(parts[6] or 0)
+            out_vol = float(parts[7] or 0)  # 外盘（主动买入）
+            in_vol = float(parts[8] or 0)   # 内盘（主动卖出）
+            high_p = float(parts[33] or price)
+            low_p = float(parts[34] or price)
+            amt_wan = float(parts[37] or 0)
+            turnover = float(parts[38] or 0)
+            chg_pct = float(parts[32] or 0)
+            vwap = round((amt_wan * 10000.0) / (vol_hand * 100.0), 2) if vol_hand > 0 and amt_wan > 0 else price
+            out[code] = {
+                "code": code,
+                "name": parts[1],
+                "price": round(price, 2),
+                "prev_close": round(prev_close, 2),
+                "open": round(open_p, 2),
+                "high": round(high_p, 2),
+                "low": round(low_p, 2),
+                "chg_pct": round(chg_pct, 2),
+                "volume": int(vol_hand * 100),
+                "amount": round(amt_wan * 10000.0, 2),
+                "turnover": round(turnover, 2),
+                "outer_vol": int(out_vol),
+                "inner_vol": int(in_vol),
+                "vwap": vwap,
+                "is_live": True,
+                "time": parts[30] if len(parts) > 30 else "",
+            }
+    except Exception:
+        pass
+
+    # Fallback for any missing code (offline or non-trading demo)
+    u_map = load_universe_map()
+    for c in clean_codes:
+        if c not in out:
+            bars, is_demo = load_stock_bars(c, limit=5)
+            last = bars[-1] if bars else {"close": 10.0, "open": 10.0, "high": 10.2, "low": 9.8, "volume": 100000, "amount": 1e6, "turnover": 2.0}
+            prev = bars[-2] if len(bars) >= 2 else last
+            chg = (last["close"] / prev["close"] - 1) * 100 if prev["close"] > 0 else 0
+            out[c] = {
+                "code": c,
+                "name": u_map.get(c, {}).get("name", c),
+                "price": last["close"],
+                "prev_close": prev["close"],
+                "open": last["open"],
+                "high": last["high"],
+                "low": last["low"],
+                "chg_pct": round(chg, 2),
+                "volume": last["volume"],
+                "amount": last["amount"],
+                "turnover": last.get("turnover", 2.0),
+                "outer_vol": int(last["volume"] * 0.54),
+                "inner_vol": int(last["volume"] * 0.46),
+                "vwap": round((last["open"] + last["close"] + last["low"] + last["high"]) / 4.0, 2),
+                "is_live": False,
+                "is_demo": is_demo,
+                "time": last.get("date", ""),
+            }
+    return out
+
+
+def fetch_intraday_series(code: str) -> dict:
+    """获取当日分时数据（时间、现价、累计均价黄线 VWAP、分钟量），支持离线演示"""
+    c = str(code).zfill(6)
+    sym = f"{get_code_exchange(c)}{c}"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={sym}"
+    try:
+        txt = _http_get(url, timeout=4.0)
+        obj = json.loads(txt)
+        node = obj.get("data", {}).get(sym, {})
+        raw_lines = node.get("data", {}).get("data", [])
+        qt = node.get("qt", {}).get(sym, [])
+        prev_close = float(qt[4]) if len(qt) > 4 and qt[4] else 0.0
+        points = []
+        cum_vol = 0.0
+        cum_amt = 0.0
+        prev_cum_vol = 0.0
+        for row in raw_lines:
+            parts = row.split(" ")
+            if len(parts) < 3:
+                continue
+            t_raw = parts[0]
+            t_str = f"{t_raw[:2]}:{t_raw[2:4]}" if len(t_raw) >= 4 else t_raw
+            p = float(parts[1])
+            tot_v = float(parts[2])
+            bar_v = max(0.0, tot_v - prev_cum_vol)
+            prev_cum_vol = tot_v
+            cum_vol += bar_v
+            cum_amt += bar_v * p
+            vwap = round(cum_amt / cum_vol, 2) if cum_vol > 0 else round(p, 2)
+            points.append({"time": t_str, "price": round(p, 2), "vwap": vwap, "volume": int(bar_v * 100)})
+        if points:
+            if prev_close <= 0:
+                prev_close = points[0]["price"]
+            return {"code": c, "prev_close": round(prev_close, 2), "points": points, "is_live": True}
+    except Exception:
+        pass
+
+    # Demo intraday curve showing realistic morning dip -> 20min base -> volume lift above yellow VWAP line
+    bars, _ = load_stock_bars(c, limit=5)
+    prev_close = bars[-2]["close"] if len(bars) >= 2 else (bars[-1]["close"] if bars else 15.0)
+    rng = random.Random(int(c) + 99)
+    times = []
+    cur = dt.datetime(2026, 1, 1, 9, 30)
+    for _ in range(121):
+        times.append(cur.strftime("%H:%M"))
+        cur += dt.timedelta(minutes=1)
+    cur = dt.datetime(2026, 1, 1, 13, 0)
+    for _ in range(121):
+        times.append(cur.strftime("%H:%M"))
+        cur += dt.timedelta(minutes=1)
+
+    p = prev_close * (1 + rng.uniform(-0.004, 0.004))
+    points = []
+    cum_v = 0.0
+    cum_a = 0.0
+    for idx, t_str in enumerate(times):
+        if idx < 35:
+            drift = -0.00055
+            v = rng.uniform(450, 950)
+        elif idx < 68:
+            # 30 分钟不破前低缩量企稳
+            drift = 0.00005
+            v = rng.uniform(220, 460)
+        elif idx < 95:
+            # 主动买盘温和放量站上分时黄线
+            drift = 0.00075
+            v = rng.uniform(680, 1300)
+        else:
+            drift = 0.00012
+            v = rng.uniform(350, 720)
+        p = max(prev_close * 0.91, p * (1 + drift + rng.uniform(-0.0014, 0.0014)))
+        cum_v += v
+        cum_a += v * p
+        points.append(
+            {
+                "time": t_str,
+                "price": round(p, 2),
+                "vwap": round(cum_a / cum_v, 2),
+                "volume": int(v * 100),
+            }
+        )
+    return {"code": c, "prev_close": round(prev_close, 2), "points": points, "is_live": False}
+
+
+def fetch_recent_announcements(code: str, days: int = 30) -> dict:
+    """抓取个股近30天公告标题并用风险关键词初筛（支持东财公开公告接口 + 离线回退）"""
+    c = str(code).zfill(6)
+    risk_keywords = ["减持", "立案", "处罚", "警示函", "预亏", "亏损", "诉讼", "仲裁", "停牌", "退市", "质押", "解禁", "问询函"]
+    items = []
+    live = False
+    url = (
+        "https://np-anotice-stock.eastmoney.com/api/security/ann"
+        f"?sr=-1&page_size=20&page_index=1&ann_type=A&stock_list={c}&f_node=0&s_node=0"
+    )
+    try:
+        txt = _http_get(url, timeout=4.5)
+        obj = json.loads(txt)
+        cutoff = (dt.date.today() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+        for row in obj.get("data", {}).get("list", []):
+            title = str(row.get("title") or "").strip()
+            ndate = str(row.get("notice_date") or "")[:10]
+            if ndate and ndate < cutoff:
+                continue
+            hits = [kw for kw in risk_keywords if kw in title]
+            items.append({"date": ndate, "title": title, "risk_hits": hits})
+        live = True
+    except Exception:
+        pass
+
+    risk_items = [it for it in items if it["risk_hits"]]
+    return {
+        "code": c,
+        "days": days,
+        "live": live,
+        "total": len(items),
+        "risk_count": len(risk_items),
+        "has_risk": len(risk_items) > 0,
+        "items": items[:12],
+    }
+
+
+def _save_bars_csv(path: str, bars: list[dict]):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    existing = {}
+    if os.path.exists(path):
+        for b in _read_csv_bars(path):
+            existing[b["date"]] = b
+    for b in bars:
+        existing[b["date"]] = b
+    merged = sorted(existing.values(), key=lambda x: x["date"])
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["date", "open", "high", "low", "close", "volume", "amount", "turnover"])
+        w.writeheader()
+        for b in merged:
+            w.writerow(b)
+
+
+def start_full_data_update(scope: str = "watchlist") -> dict:
+    """后台异步更新行情（scope='watchlist' 极速更新自选/演示池；scope='all' 更新全主板）"""
+    with _UPDATE_LOCK:
+        if UPDATE_STATE["running"]:
+            return dict(UPDATE_STATE)
+        UPDATE_STATE.update(
+            {
+                "running": True,
+                "stage": "init",
+                "done": 0,
+                "total": 0,
+                "ok": 0,
+                "fail": 0,
+                "message": "正在准备更新行情...",
+                "started_at": dt.datetime.now().strftime("%H:%M:%S"),
+                "finished_at": "",
+            }
+        )
+
+    def _worker():
+        try:
+            # 1. Update SH index
+            UPDATE_STATE["stage"] = "index"
+            UPDATE_STATE["message"] = "正在更新上证指数日线..."
+            idx_bars = fetch_tencent_daily_bars("000001", count=160)
+            # Notice sh000001 uses sh exchange explicitly
+            try:
+                txt = _http_get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,,,160,qfq", timeout=5.0)
+                obj = json.loads(txt)
+                raw = obj.get("data", {}).get("sh000001", {}).get("day") or obj.get("data", {}).get("sh000001", {}).get("qfqday") or []
+                idx_bars = [
+                    {
+                        "date": str(x[0])[:10],
+                        "open": round(float(x[1]), 2),
+                        "close": round(float(x[2]), 2),
+                        "high": round(float(x[3]), 2),
+                        "low": round(float(x[4]), 2),
+                        "volume": int(float(x[5]) * 100),
+                        "amount": 0.0,
+                        "turnover": 0.0,
+                    }
+                    for x in raw
+                    if len(x) >= 6
+                ]
+            except Exception:
+                pass
+            if idx_bars:
+                _save_bars_csv(INDEX_CSV, idx_bars)
+
+            # 2. Decide stock list
+            codes = []
+            if scope == "all":
+                UPDATE_STATE["stage"] = "universe"
+                UPDATE_STATE["message"] = "正在获取沪深主板股票名单..."
+                u_map = load_universe_map()
+                if len(u_map) < 100:
+                    try:
+                        import akshare as ak
+
+                        sh = ak.stock_info_sh_name_code(symbol="主板A股")
+                        sz = ak.stock_info_sz_name_code(symbol="A股列表")
+                        sz = sz[sz["板块"] == "主板"]
+                        rows = []
+                        for _, r in sh.iterrows():
+                            nm = str(r["证券简称"])
+                            if "ST" not in nm and "退" not in nm:
+                                rows.append({"code": str(r["证券代码"]).zfill(6), "name": nm, "ex": "sh", "sector": "沪市主板"})
+                        for _, r in sz.iterrows():
+                            nm = str(r["A股简称"])
+                            if "ST" not in nm and "退" not in nm:
+                                rows.append({"code": str(r["A股代码"]).zfill(6), "name": nm, "ex": "sz", "sector": "深市主板"})
+                        if rows:
+                            os.makedirs(STORAGE_DIR, exist_ok=True)
+                            with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
+                                w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
+                                w.writeheader()
+                                w.writerows(rows)
+                            u_map = {r["code"]: r for r in rows}
+                    except Exception:
+                        pass
+                codes = list(u_map.keys())
+            else:
+                from backend.db import list_watchlist
+                w_codes = [w["code"] for w in list_watchlist()]
+                codes = list(dict.fromkeys(w_codes + [s["code"] for s in DEMO_STOCKS]))
+
+            UPDATE_STATE["stage"] = "klines"
+            UPDATE_STATE["total"] = len(codes)
+            UPDATE_STATE["message"] = f"正在增量更新 {len(codes)} 只股票日线..."
+
+            def _dl(c):
+                bars = fetch_tencent_daily_bars(c, count=140)
+                if bars:
+                    _save_bars_csv(os.path.join(LOCAL_DATA_DIR, f"{c}.csv"), bars)
+                    return True
+                return False
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = [ex.submit(_dl, c) for c in codes]
+                for fut in as_completed(futs):
+                    ok = fut.result()
+                    UPDATE_STATE["done"] += 1
+                    if ok:
+                        UPDATE_STATE["ok"] += 1
+                    else:
+                        UPDATE_STATE["fail"] += 1
+                    if UPDATE_STATE["done"] % 20 == 0 or UPDATE_STATE["done"] == UPDATE_STATE["total"]:
+                        UPDATE_STATE["message"] = f"已更新 {UPDATE_STATE['done']}/{UPDATE_STATE['total']}（成功 {UPDATE_STATE['ok']}）"
+
+            if UPDATE_STATE["ok"] > 0:
+                save_settings({"data": {"last_update_date": dt.date.today().strftime("%Y-%m-%d")}})
+                UPDATE_STATE["message"] = f"行情更新完成：成功 {UPDATE_STATE['ok']} 只，失败 {UPDATE_STATE['fail']} 只。"
+            else:
+                UPDATE_STATE["message"] = "当前网络无法直连外部行情源，继续使用本地/演示数据。"
+            UPDATE_STATE["stage"] = "done"
+        except Exception as e:
+            UPDATE_STATE["stage"] = "error"
+            UPDATE_STATE["message"] = f"更新出错：{e}"
+        finally:
+            UPDATE_STATE["running"] = False
+            UPDATE_STATE["finished_at"] = dt.datetime.now().strftime("%H:%M:%S")
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return dict(UPDATE_STATE)
+
+
+def get_update_status() -> dict:
+    return dict(UPDATE_STATE)

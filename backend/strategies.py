@@ -1,0 +1,497 @@
+"""策略选股引擎、市场温度计、5盏体检灯与仓位盈亏比测算"""
+import datetime as dt
+import glob
+import math
+import os
+import statistics
+
+from backend.db import calc_a_share_fee, get_settings, get_strategy, save_scan_history
+from backend.market_data import (
+    DEMO_STOCKS,
+    fetch_recent_announcements,
+    is_demo_mode,
+    load_fundamentals_map,
+    load_index_bars,
+    load_stock_bars,
+    load_universe_map,
+    resolve_data_dir,
+)
+
+
+def _sma(vals: list[float], period: int) -> float:
+    if len(vals) < period or period <= 0:
+        return vals[-1] if vals else 0.0
+    return sum(vals[-period:]) / period
+
+
+def _std_pct_change(closes: list[float], period: int = 20) -> float:
+    if len(closes) < period + 1:
+        return 0.0
+    sub = closes[-(period + 1) :]
+    rets = [(sub[i] / sub[i - 1] - 1.0) for i in range(1, len(sub)) if sub[i - 1] > 0]
+    if len(rets) < 2:
+        return 0.0
+    return statistics.stdev(rets) * 100.0
+
+
+def is_trading_day(d: dt.date | None = None) -> bool:
+    d = d or dt.date.today()
+    return d.weekday() < 5
+
+
+def get_market_session_info() -> dict:
+    now = dt.datetime.now()
+    t = now.hour * 60 + now.minute
+    weekday = now.weekday()
+    if weekday >= 5:
+        return {"status": "休市（周末）", "is_open": False, "morning_guard": False}
+    if 9 * 60 + 30 <= t < 9 * 60 + 55:
+        return {"status": "早盘观察期（前25分钟假动作多）", "is_open": True, "morning_guard": True}
+    if (9 * 60 + 55 <= t <= 11 * 60 + 30) or (13 * 60 <= t <= 15 * 60):
+        return {"status": "交易时段", "is_open": True, "morning_guard": False}
+    if 11 * 60 + 30 < t < 13 * 60:
+        return {"status": "午间休市", "is_open": False, "morning_guard": False}
+    return {"status": "已收盘（适合晚间选股与复盘）", "is_open": False, "morning_guard": False}
+
+
+def get_market_thermometer() -> dict:
+    bars, demo = load_index_bars()
+    closes = [b["close"] for b in bars]
+    last = bars[-1]
+    prev = bars[-2] if len(bars) >= 2 else last
+    ma20 = round(_sma(closes, 20), 2)
+    ma60 = round(_sma(closes, 60), 2)
+    chg_pct = round((last["close"] / prev["close"] - 1.0) * 100.0, 2) if prev["close"] > 0 else 0.0
+    ok20 = last["close"] >= ma20
+    ok60 = last["close"] >= ma60
+
+    if ok20:
+        light = "绿灯"
+        level = "green"
+        mode_suggest = "建议策略：V2.1 低波波段 / VCP 缩量蓄势"
+        advice = "上证站稳 20 日线，趋势健康，可按计划仓位正常执行波段或强势回调。"
+    elif ok60:
+        light = "黄灯"
+        level = "yellow"
+        mode_suggest = "建议策略：V1 震荡短线（控制出手频率，见好就收）"
+        advice = "上证跌破 20 日线但在 60 日线上方，属存量震荡市，严控追高，只做高胜率缩量回踩。"
+    else:
+        light = "红灯"
+        level = "red"
+        mode_suggest = "建议策略：防守轻仓 / 空仓观望"
+        advice = "上证跌破 20 日与 60 日线，弱势环境下超短线易遭隔日低开闷杀，优先管好持仓、少开新仓。"
+
+    session = get_market_session_info()
+    return {
+        "date": last["date"],
+        "close": last["close"],
+        "chg_pct": chg_pct,
+        "ma20": ma20,
+        "ma60": ma60,
+        "light": light,
+        "level": level,
+        "mode_suggest": mode_suggest,
+        "advice": advice,
+        "is_demo": demo,
+        "session": session,
+    }
+
+
+def calculate_position_plan(
+    buy_price: float,
+    soft_stop: float,
+    hard_stop: float,
+    target_price: float,
+    acct_cfg: dict,
+    used_mv: float = 0.0,
+    custom_shares: int | None = None,
+) -> dict:
+    total_asset = float(acct_cfg.get("total_asset", 7700))
+    max_risk = float(acct_cfg.get("max_risk_yuan", 80))
+    min_rr = float(acct_cfg.get("min_rr", 1.5))
+    comm_wan = float(acct_cfg.get("commission_wan", 2.5))
+    min5 = bool(acct_cfg.get("min_commission_5", True))
+    max_single_pct = float(acct_cfg.get("max_single_pos_pct", 40.0)) / 100.0
+    max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
+
+    cap = min(max(0.0, total_asset * max_total_pct - used_mv), total_asset * max_single_pct)
+    rec_shares = 100
+    if buy_price > 0 and soft_stop < buy_price:
+        for sh in range(100, 100000, 100):
+            if buy_price * sh > cap:
+                break
+            fee_b = calc_a_share_fee(buy_price * sh, False, comm_wan, min5)
+            fee_s = calc_a_share_fee(soft_stop * sh, True, comm_wan, min5)
+            loss = (buy_price - soft_stop) * sh + fee_b + fee_s
+            if loss <= max_risk:
+                rec_shares = sh
+            else:
+                break
+
+    shares = int(custom_shares) if (custom_shares and custom_shares >= 100) else rec_shares
+    buy_amt = round(buy_price * shares, 2)
+    buy_fee = calc_a_share_fee(buy_amt, False, comm_wan, min5)
+    sell_fee_stop = calc_a_share_fee(soft_stop * shares, True, comm_wan, min5)
+    sell_fee_hard = calc_a_share_fee(hard_stop * shares, True, comm_wan, min5)
+    sell_fee_target = calc_a_share_fee(target_price * shares, True, comm_wan, min5)
+
+    total_fee_round = round(buy_fee + sell_fee_target, 2)
+    soft_net_loss = round((buy_price - soft_stop) * shares + buy_fee + sell_fee_stop, 2)
+    hard_net_loss = round((buy_price - hard_stop) * shares + buy_fee + sell_fee_hard, 2)
+    target_net_profit = round((target_price - buy_price) * shares - buy_fee - sell_fee_target, 2)
+    net_rr = round(target_net_profit / soft_net_loss, 2) if soft_net_loss > 0 else 0.0
+    breakeven = round((buy_amt + buy_fee + sell_fee_stop) / shares, 3) if shares > 0 else buy_price
+    fee_pct = round((total_fee_round / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
+    pos_pct = round((buy_amt / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
+
+    risk_ok = soft_net_loss <= max_risk
+    rr_ok = net_rr >= min_rr
+    return {
+        "buy_price": round(buy_price, 2),
+        "soft_stop": round(soft_stop, 2),
+        "hard_stop": round(hard_stop, 2),
+        "target_price": round(target_price, 2),
+        "rec_shares": rec_shares,
+        "shares": shares,
+        "buy_amt": buy_amt,
+        "pos_pct": pos_pct,
+        "total_fee": total_fee_round,
+        "fee_pct": fee_pct,
+        "soft_net_loss": soft_net_loss,
+        "hard_net_loss": hard_net_loss,
+        "target_net_profit": target_net_profit,
+        "net_rr": net_rr,
+        "breakeven": breakeven,
+        "risk_ok": risk_ok,
+        "rr_ok": rr_ok,
+        "verdict": "符合纪律，可纳入执行" if (risk_ok and rr_ok) else ("亏损超预算" if not risk_ok else "扣费盈亏比偏低"),
+    }
+
+
+def compute_indicators(bars: list[dict]) -> dict:
+    """计算单只股票所有技术指标与关键价位"""
+    closes = [b["close"] for b in bars]
+    highs = [b["high"] for b in bars]
+    lows = [b["low"] for b in bars]
+    vols = [b["volume"] for b in bars]
+    amts = [b["amount"] for b in bars]
+    last = bars[-1]
+    prev = bars[-2] if len(bars) >= 2 else last
+
+    ma5 = round(_sma(closes, 5), 2)
+    ma10 = round(_sma(closes, 10), 2)
+    ma20 = round(_sma(closes, 20), 2)
+    ma60 = round(_sma(closes, 60), 2)
+    vol20_pct = round(_std_pct_change(closes, 20), 2)
+    amt20_yi = round((sum(amts[-20:]) / min(len(amts), 20)) / 1e8, 2)
+    v20 = sum(vols[-20:]) / min(len(vols), 20)
+    v_ratio = round(last["volume"] / v20, 2) if v20 > 0 else 1.0
+    chg_pct = round((last["close"] / prev["close"] - 1.0) * 100.0, 2) if prev["close"] > 0 else 0.0
+    body_pct = round((last["close"] / last["open"] - 1.0) * 100.0, 2) if last["open"] > 0 else 0.0
+
+    # Key support & resistance
+    hi20_prev = max(highs[-21:-1]) if len(highs) >= 21 else max(highs)
+    hi60 = max(highs[-60:]) if len(highs) >= 60 else max(highs)
+    lo10 = min(lows[-10:]) if len(lows) >= 10 else min(lows)
+    support = round(max(min(ma10, ma20), lo10 * 0.995), 2)
+    if support >= last["close"]:
+        support = round(min(ma20, lo10), 2)
+    resistance = round(max(hi20_prev, hi60), 2)
+    if resistance <= last["close"] * 1.015:
+        resistance = round(last["close"] * 1.08, 2)
+    dist_to_high_pct = round((resistance / last["close"] - 1.0) * 100.0, 2) if last["close"] > 0 else 0.0
+
+    # VCP volatility contraction check: last 10d amplitude vs previous 20d amplitude
+    if len(bars) >= 30:
+        r_recent = (max(highs[-10:]) - min(lows[-10:])) / max(min(lows[-10:]), 0.01)
+        r_prev = (max(highs[-30:-10]) - min(lows[-30:-10])) / max(min(lows[-30:-10]), 0.01)
+        vcp_ratio = round(r_recent / r_prev, 2) if r_prev > 0 else 1.0
+    else:
+        vcp_ratio = 1.0
+
+    ret60 = round((closes[-1] / closes[-60] - 1.0) * 100.0, 2) if len(closes) >= 60 and closes[-60] > 0 else 0.0
+    turnover = last.get("turnover", 0.0)
+    if turnover <= 0:
+        # Approximate reasonable turnover if CSV didn't include it
+        turnover = round(min(12.0, max(0.8, v_ratio * 2.1)), 2)
+
+    return {
+        "date": last["date"],
+        "close": last["close"],
+        "open": last["open"],
+        "high": last["high"],
+        "low": last["low"],
+        "chg_pct": chg_pct,
+        "body_pct": body_pct,
+        "ma5": ma5,
+        "ma10": ma10,
+        "ma20": ma20,
+        "ma60": ma60,
+        "vol20_pct": vol20_pct,
+        "amt20_yi": amt20_yi,
+        "v_ratio": v_ratio,
+        "turnover": turnover,
+        "hi20_prev": round(hi20_prev, 2),
+        "support": support,
+        "resistance": resistance,
+        "dist_to_high_pct": dist_to_high_pct,
+        "vcp_ratio": vcp_ratio,
+        "ret60": ret60,
+    }
+
+
+def build_health_lights(code: str, ind: dict, fund: dict, plan: dict, market: dict, ann: dict | None = None) -> list[dict]:
+    """5 盏体检灯：大盘环境 / 基本面 / 压力空间 / 扣费盈亏比 / 公告排雷"""
+    # 1. Market
+    m_color = market["level"]
+    m_desc = f"{market['light']}（上证 {market['close']}）"
+
+    # 2. Fundamentals
+    ocf = fund.get("ocf")
+    yoy = fund.get("deduct_yoy")
+    if ocf is None or yoy is None:
+        f_color, f_desc = "gray", "暂无财报缓存，建议点「更新财务」"
+    elif ocf > 0 and yoy >= 10:
+        f_color, f_desc = "green", f"现金流为正，扣非同比 +{yoy:.1f}%"
+    elif ocf > 0:
+        f_color, f_desc = "yellow", f"现金流为正，扣非同比 {yoy:+.1f}%（偏弱）"
+    else:
+        f_color, f_desc = "red", f"经营现金流为负（{ocf:.1f}），注意质量风险"
+
+    # 3. Distance to resistance / chasing check
+    if ind["chg_pct"] > 3.5:
+        p_color, p_desc = "red", f"当日已涨 +{ind['chg_pct']:.2f}%，不宜追高"
+    elif ind["dist_to_high_pct"] < 2.0:
+        p_color, p_desc = "yellow", f"距前高压力位仅 {ind['dist_to_high_pct']:.1f}%，空间偏窄"
+    else:
+        p_color, p_desc = "green", f"距前高空间 {ind['dist_to_high_pct']:.1f}%，位置合理"
+
+    # 4. Net Risk-Reward after fees
+    if plan["risk_ok"] and plan["rr_ok"]:
+        r_color, r_desc = "green", f"扣费盈亏比 {plan['net_rr']}:1，预估亏 {plan['soft_net_loss']}元"
+    elif not plan["risk_ok"]:
+        r_color, r_desc = "red", f"软止损净亏 {plan['soft_net_loss']}元，超预算上限"
+    else:
+        r_color, r_desc = "yellow", f"扣费盈亏比 {plan['net_rr']}:1，低于目标门槛"
+
+    # 5. Announcements / Risk check
+    if ann is None:
+        a_color, a_desc = "gray", "点击「一键排雷」查近30天公告与AI审风险"
+    elif ann.get("has_risk"):
+        a_color, a_desc = "red", f"发现 {ann['risk_count']} 条含风险关键词公告，务必核查"
+    elif ann.get("live"):
+        a_color, a_desc = "green", f"近30天共 {ann['total']} 条公告，未命中高危关键词"
+    else:
+        a_color, a_desc = "gray", "离线状态，点击「一键排雷」生成AI核查词"
+
+    return [
+        {"key": "market", "label": "大盘环境", "color": m_color, "desc": m_desc},
+        {"key": "fundamental", "label": "基本面", "color": f_color, "desc": f_desc},
+        {"key": "position", "label": "位置与空间", "color": p_color, "desc": p_desc},
+        {"key": "rr", "label": "扣费盈亏比", "color": r_color, "desc": r_desc},
+        {"key": "news", "label": "消息排雷", "color": a_color, "desc": a_desc},
+    ]
+
+
+def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
+    c = str(code).zfill(6)
+    bars, is_demo = load_stock_bars(c, limit=160)
+    u_map = load_universe_map()
+    f_map = load_fundamentals_map()
+    meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
+    fund = f_map.get(c, {"ocf": None, "deduct_yoy": None, "pe": None, "sector": meta.get("sector", "沪深主板")})
+    ind = compute_indicators(bars)
+    market = get_market_thermometer()
+    acct = get_settings()["account"]
+
+    buy_p = ind["close"]
+    soft_s = round(min(ind["support"], buy_p * (1 - acct["soft_stop_pct"] / 100.0)), 2)
+    if soft_s >= buy_p * 0.99:
+        soft_s = round(buy_p * (1 - acct["soft_stop_pct"] / 100.0), 2)
+    hard_s = round(buy_p * (1 - acct["hard_stop_pct"] / 100.0), 2)
+    target_p = round(max(ind["resistance"] * 0.99, buy_p * (1 + acct["target_pct"] / 100.0)), 2)
+
+    plan = calculate_position_plan(buy_p, soft_s, hard_s, target_p, acct)
+    ann = fetch_recent_announcements(c, days=30) if with_announcements else None
+    lights = build_health_lights(c, ind, fund, plan, market, ann)
+
+    # Precompute MA series for chart
+    closes = [b["close"] for b in bars]
+    ma_series = {"ma5": [], "ma10": [], "ma20": [], "ma60": []}
+    for i in range(len(bars)):
+        for p, key in ((5, "ma5"), (10, "ma10"), (20, "ma20"), (60, "ma60")):
+            if i + 1 >= p:
+                ma_series[key].append(round(sum(closes[i + 1 - p : i + 1]) / p, 2))
+            else:
+                ma_series[key].append(None)
+
+    return {
+        "code": c,
+        "name": meta.get("name", c),
+        "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
+        "is_demo": is_demo,
+        "indicators": ind,
+        "fundamentals": fund,
+        "plan": plan,
+        "lights": lights,
+        "announcements": ann,
+        "bars": bars,
+        "ma": ma_series,
+    }
+
+
+def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> dict:
+    st = get_strategy(strategy_id)
+    if not st:
+        raise ValueError(f"未找到策略模板: {strategy_id}")
+    params = {**st["params"], **(override_params or {})}
+    market = get_market_thermometer()
+    acct = get_settings()["account"]
+    u_map = load_universe_map()
+    f_map = load_fundamentals_map()
+
+    data_dir, has_real = resolve_data_dir()
+    if has_real:
+        csv_files = sorted(glob.glob(os.path.join(data_dir, "*.csv")))
+        codes = [os.path.basename(f)[:-4].zfill(6) for f in csv_files]
+    else:
+        codes = [s["code"] for s in DEMO_STOCKS]
+
+    # Step 1: Load & compute indicators for all candidates
+    analyzed = []
+    for c in codes:
+        bars, _ = load_stock_bars(c, limit=120)
+        if len(bars) < 60:
+            continue
+        ind = compute_indicators(bars)
+        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
+        fund = f_map.get(c, {})
+        analyzed.append((c, meta, fund, ind))
+
+    # Step 2: Compute RPS percentile (0~100) based on 60-day return
+    rets_sorted = sorted(x[3]["ret60"] for x in analyzed)
+    total_n = max(len(rets_sorted), 1)
+    rps_lookup = {}
+    for c, _, _, ind in analyzed:
+        # binary/linear rank
+        rank = sum(1 for r in rets_sorted if r <= ind["ret60"])
+        rps_lookup[c] = round((rank / total_n) * 100.0, 1)
+
+    # Step 3: Filter according to customizable parameters
+    candidates = []
+    for c, meta, fund, ind in analyzed:
+        close = ind["close"]
+        if not (params.get("min_price", 0) <= close <= params.get("max_price", 9999)):
+            continue
+        if ind["amt20_yi"] < params.get("min_amt20_yi", 0):
+            continue
+        if not (params.get("min_turnover", 0) <= ind["turnover"] <= params.get("max_turnover", 100)):
+            continue
+        if not (params.get("min_day_chg", -20) <= ind["chg_pct"] <= params.get("max_day_chg", 20)):
+            continue
+        if params.get("require_above_ma60", True) and close < ind["ma60"]:
+            continue
+        if ind["vol20_pct"] > params.get("max_vol20_pct", 100):
+            continue
+        if ind["v_ratio"] > params.get("max_vol_ratio", 100):
+            continue
+        if ind["dist_to_high_pct"] < params.get("min_dist_to_high_pct", 0):
+            continue
+
+        rps = rps_lookup.get(c, 50.0)
+        if rps < params.get("min_rps", 0):
+            continue
+
+        # Fundamental gates (skip gracefully if real market hasn't cached fundamentals yet)
+        if fund:
+            if params.get("require_ocf_pos", False) and fund.get("ocf", 0) <= 0:
+                continue
+            if fund.get("deduct_yoy", 0) < params.get("min_deduct_profit_yoy", -999):
+                continue
+
+        # Strategy-specific pattern scoring & tagging
+        ma_ref = ind["ma10"] if int(params.get("pullback_ma", 10)) <= 10 else ind["ma20"]
+        band = float(params.get("pullback_band_pct", 3.0)) / 100.0
+        near_ma = (ma_ref * (1 - band * 0.6)) <= close <= (ma_ref * (1 + band))
+
+        pattern_tag = "上升回踩"
+        score = 60.0
+        if strategy_id == "v1_ultrashort":
+            if not (ind["ma20"] >= ind["ma60"] * 0.98 and (near_ma or ind["v_ratio"] <= 1.05)):
+                continue
+            pattern_tag = "突破后缩量回踩" if ind["v_ratio"] < 0.9 else "上升趋势回踩企稳"
+            score = 70 + max(0, 1.2 - ind["v_ratio"]) * 20 + min(15, ind["dist_to_high_pct"])
+        elif strategy_id == "v2_slowbull":
+            is_mode_a = ind["ma20"] > ind["ma60"] and near_ma and close >= ind["open"]
+            is_mode_b = close > ind["hi20_prev"] and 1.2 <= ind["v_ratio"] <= 2.5
+            if not (is_mode_a or is_mode_b):
+                continue
+            pattern_tag = "模式A·回踩20日收阳" if is_mode_a else "模式B·温和放量突破"
+            score = 80 - ind["vol20_pct"] * 5 + (5 if is_mode_b else 0)
+        elif strategy_id == "minervini_vcp":
+            if ind["vcp_ratio"] > 0.85 or ind["ma20"] < ind["ma60"]:
+                continue
+            pattern_tag = f"VCP 收缩比 {ind['vcp_ratio']}"
+            score = 85 + (1.0 - ind["vcp_ratio"]) * 30 + (1.0 - min(ind["v_ratio"], 1.0)) * 20
+        elif strategy_id == "rps_leader_dip":
+            if ind["ma10"] < ind["ma20"] * 0.98:
+                continue
+            pattern_tag = f"RPS {rps:.0f} 强势低吸"
+            score = rps * 0.8 + max(0, 1.1 - ind["v_ratio"]) * 20
+        else:
+            if not near_ma and ind["v_ratio"] > 1.2:
+                continue
+            pattern_tag = "自定义条件命中"
+            score = 70 + rps * 0.2
+
+        soft_s = round(min(ind["support"], close * (1 - acct["soft_stop_pct"] / 100.0)), 2)
+        if soft_s >= close * 0.99:
+            soft_s = round(close * (1 - acct["soft_stop_pct"] / 100.0), 2)
+        hard_s = round(close * (1 - acct["hard_stop_pct"] / 100.0), 2)
+        target_p = round(max(ind["resistance"] * 0.99, close * (1 + acct["target_pct"] / 100.0)), 2)
+        plan = calculate_position_plan(close, soft_s, hard_s, target_p, acct)
+
+        candidates.append(
+            {
+                "code": c,
+                "name": meta.get("name", c),
+                "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
+                "close": close,
+                "chg_pct": ind["chg_pct"],
+                "turnover": ind["turnover"],
+                "amt20_yi": ind["amt20_yi"],
+                "v_ratio": ind["v_ratio"],
+                "vol20_pct": ind["vol20_pct"],
+                "rps": rps,
+                "vcp_ratio": ind["vcp_ratio"],
+                "support": ind["support"],
+                "resistance": ind["resistance"],
+                "dist_to_high_pct": ind["dist_to_high_pct"],
+                "soft_stop": soft_s,
+                "hard_stop": hard_s,
+                "target_price": target_p,
+                "net_rr": plan["net_rr"],
+                "rec_shares": plan["rec_shares"],
+                "soft_net_loss": plan["soft_net_loss"],
+                "pattern_tag": pattern_tag,
+                "score": round(score, 1),
+                "ocf": fund.get("ocf"),
+                "deduct_yoy": fund.get("deduct_yoy"),
+            }
+        )
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    max_res = int(params.get("max_results", 25))
+    top_candidates = candidates[:max_res]
+
+    save_scan_history(strategy_id, st["name"], market["date"], market["light"], top_candidates)
+    return {
+        "strategy_id": strategy_id,
+        "strategy_name": st["name"],
+        "scan_date": market["date"],
+        "market_light": market["light"],
+        "is_demo": is_demo_mode(),
+        "scanned_count": len(analyzed),
+        "matched_count": len(candidates),
+        "results": top_candidates,
+    }
