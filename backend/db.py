@@ -240,6 +240,7 @@ def init_db():
                 code TEXT NOT NULL,
                 name TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'open', -- open | closed
+                account_type TEXT NOT NULL DEFAULT 'real', -- real | paper
                 strategy_id TEXT DEFAULT '',
                 strategy_name TEXT DEFAULT '',
                 buy_date TEXT NOT NULL,
@@ -287,6 +288,11 @@ def init_db():
             );
             """
         )
+        # Safe backwards-compatible migration for existing SQLite databases
+        trade_cols = [r["name"] for r in conn.execute("PRAGMA table_info(trades)").fetchall()]
+        if "account_type" not in trade_cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN account_type TEXT NOT NULL DEFAULT 'real'")
+
         now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         # Seed default settings if missing
@@ -591,16 +597,19 @@ def calc_a_share_fee(amount: float, is_sell: bool, comm_wan: float = 2.5, min5: 
     return round(comm + transfer + stamp, 2)
 
 
-def list_trades(status: str | None = None) -> list:
+def list_trades(status: str | None = None, account_type: str | None = None) -> list:
     with get_conn() as conn:
+        conds = []
+        params = []
         if status:
-            rows = conn.execute(
-                "SELECT * FROM trades WHERE status = ? ORDER BY buy_date DESC, id DESC", (status,)
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM trades ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, buy_date DESC, id DESC"
-            ).fetchall()
+            conds.append("status = ?")
+            params.append(status)
+        if account_type in ("real", "paper"):
+            conds.append("account_type = ?")
+            params.append(account_type)
+        where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
+        order_sql = "ORDER BY buy_date DESC, id DESC" if status else "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, buy_date DESC, id DESC"
+        rows = conn.execute(f"SELECT * FROM trades{where_sql} {order_sql}", tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -609,6 +618,7 @@ def create_trade(payload: dict) -> dict:
     cfg = get_settings()["account"]
     code = str(payload["code"]).zfill(6)
     name = payload.get("name", code)
+    account_type = "paper" if str(payload.get("account_type") or "real").strip().lower() == "paper" else "real"
     buy_price = float(payload["buy_price"])
     shares = int(payload["shares"])
     buy_amt = buy_price * shares
@@ -620,15 +630,16 @@ def create_trade(payload: dict) -> dict:
         cur = conn.execute(
             """
             INSERT INTO trades (
-                code, name, status, strategy_id, strategy_name,
+                code, name, status, account_type, strategy_id, strategy_name,
                 buy_date, buy_price, shares, buy_fee,
                 soft_stop, hard_stop, target_price, planned_hold_days,
                 buy_reason, emotion_score, created_at, updated_at
-            ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 code,
                 name,
+                account_type,
                 payload.get("strategy_id", "v1_ultrashort"),
                 payload.get("strategy_name", "V1 超短缩量回踩企稳"),
                 payload.get("buy_date") or dt.date.today().strftime("%Y-%m-%d"),
@@ -647,19 +658,20 @@ def create_trade(payload: dict) -> dict:
         )
         tid = cur.lastrowid
         row = conn.execute("SELECT * FROM trades WHERE id = ?", (tid,)).fetchone()
-    # Sync watchlist status to holding
-    upsert_watchlist(
-        {
-            "code": code,
-            "name": name,
-            "status": "holding",
-            "strategy_id": payload.get("strategy_id", "v1_ultrashort"),
-            "buy_plan_price": buy_price,
-            "soft_stop_price": row["soft_stop"],
-            "hard_stop_price": row["hard_stop"],
-            "target_price": row["target_price"],
-        }
-    )
+    # Only sync watchlist status to holding for real trades; paper trades stay isolated
+    if account_type == "real":
+        upsert_watchlist(
+            {
+                "code": code,
+                "name": name,
+                "status": "holding",
+                "strategy_id": payload.get("strategy_id", "v1_ultrashort"),
+                "buy_plan_price": buy_price,
+                "soft_stop_price": row["soft_stop"],
+                "hard_stop_price": row["hard_stop"],
+                "target_price": row["target_price"],
+            }
+        )
     return dict(row)
 
 
@@ -698,15 +710,17 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
             ),
         )
         updated = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
-        # Check if user still holds other open trades for the same code
-        others = conn.execute(
-            "SELECT COUNT(*) AS c FROM trades WHERE code = ? AND status = 'open'", (row["code"],)
-        ).fetchone()["c"]
-        if others == 0:
-            conn.execute(
-                "UPDATE watchlist SET status='watch', updated_at=? WHERE code=? AND status='holding'",
-                (now, row["code"]),
-            )
+        # Check if user still holds other open real trades for the same code
+        if (row["account_type"] or "real") == "real":
+            others = conn.execute(
+                "SELECT COUNT(*) AS c FROM trades WHERE code = ? AND status = 'open' AND account_type = 'real'",
+                (row["code"],),
+            ).fetchone()["c"]
+            if others == 0:
+                conn.execute(
+                    "UPDATE watchlist SET status='watch', updated_at=? WHERE code=? AND status='holding'",
+                    (now, row["code"]),
+                )
         return dict(updated)
 
 
@@ -794,10 +808,39 @@ def get_latest_scan(strategy_id: str | None = None) -> dict | None:
         return d
 
 
+def update_latest_scan_risks(risk_map: dict, strategy_id: str | None = None) -> bool:
+    """将批量公告排雷结果回写到最近一次选股记录中，使「今日作战台」与「策略选股」完全同步"""
+    if not risk_map:
+        return False
+    with get_conn() as conn:
+        if strategy_id:
+            r = conn.execute(
+                "SELECT id, results_json FROM scan_history WHERE strategy_id = ? ORDER BY id DESC LIMIT 1",
+                (strategy_id,),
+            ).fetchone()
+        else:
+            r = conn.execute("SELECT id, results_json FROM scan_history ORDER BY id DESC LIMIT 1").fetchone()
+        if not r:
+            return False
+        results = json.loads(r["results_json"])
+        changed = False
+        for item in results:
+            c = str(item.get("code") or "").zfill(6)
+            if c in risk_map:
+                item["risk"] = risk_map[c]
+                changed = True
+        if changed:
+            conn.execute(
+                "UPDATE scan_history SET results_json = ? WHERE id = ?",
+                (json.dumps(results, ensure_ascii=False), r["id"]),
+            )
+        return changed
+
+
 def export_backup() -> dict:
     return {
         "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.0",
+        "version": "1.3",
         "settings": get_settings(),
         "strategies": list_strategies(),
         "watchlist": list_watchlist(),
@@ -818,20 +861,22 @@ def import_backup(data: dict) -> dict:
         with get_conn() as conn:
             conn.execute("DELETE FROM trades")
             for t in data["trades"]:
+                acct_type = "paper" if str(t.get("account_type") or "real").strip().lower() == "paper" else "real"
                 conn.execute(
                     """
                     INSERT INTO trades (
-                        code, name, status, strategy_id, strategy_name,
+                        code, name, status, account_type, strategy_id, strategy_name,
                         buy_date, buy_price, shares, buy_fee,
                         soft_stop, hard_stop, target_price, planned_hold_days,
                         buy_reason, emotion_score, sell_date, sell_price, sell_fee,
                         sell_reason, net_pnl, net_pnl_pct, review_note, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         str(t["code"]).zfill(6),
                         t.get("name", ""),
                         t.get("status", "open"),
+                        acct_type,
                         t.get("strategy_id", ""),
                         t.get("strategy_name", ""),
                         t.get("buy_date", dt.date.today().strftime("%Y-%m-%d")),

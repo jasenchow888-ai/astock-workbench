@@ -21,6 +21,7 @@ from backend.db import BASE_DIR, STORAGE_DIR, get_settings, save_settings
 LOCAL_DATA_DIR = os.path.join(STORAGE_DIR, "data")
 UNIVERSE_CSV = os.path.join(STORAGE_DIR, "universe.csv")
 FUNDAMENTALS_CSV = os.path.join(STORAGE_DIR, "fundamentals_cache.csv")
+FLOAT_SHARES_CSV = os.path.join(STORAGE_DIR, "float_shares_cache.csv")
 INDEX_CSV = os.path.join(STORAGE_DIR, "sh000001.csv")
 
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -383,29 +384,160 @@ def load_universe_map() -> dict[str, dict]:
     return out
 
 
+def _parse_optional_float(val) -> float | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if s == "" or s.lower() in ("none", "nan", "null", "--", "-"):
+        return None
+    try:
+        v = float(s)
+        return None if math.isnan(v) or math.isinf(v) else v
+    except Exception:
+        return None
+
+
 def load_fundamentals_map() -> dict[str, dict]:
-    """读取季度基本面缓存 {code: {ocf, deduct_yoy, pe, sector}}"""
+    """读取季度基本面缓存 {code: {ocf, deduct_yoy, pe, sector}}。
+    绝不向真实模式混入演示股假数据，缺失字段保留为 None（绝不伪造 0.0）。
+    """
     out = {}
     if os.path.exists(FUNDAMENTALS_CSV):
         with open(FUNDAMENTALS_CSV, "r", encoding="utf-8", errors="ignore") as f:
             for r in csv.DictReader(f):
                 code = str(r.get("code", "")).zfill(6)
                 if code:
-                    try:
-                        out[code] = {
-                            "ocf": float(r.get("ocf") or 0),
-                            "deduct_yoy": float(r.get("deduct_yoy") or 0),
-                            "pe": float(r.get("pe") or 0),
-                            "sector": r.get("sector") or "沪深主板",
-                        }
-                    except Exception:
-                        continue
-    for s in DEMO_STOCKS:
-        out.setdefault(
-            s["code"],
-            {"ocf": s["ocf"], "deduct_yoy": s["deduct_yoy"], "pe": 18.5, "sector": s["sector"]},
-        )
+                    out[code] = {
+                        "ocf": _parse_optional_float(r.get("ocf")),
+                        "deduct_yoy": _parse_optional_float(r.get("deduct_yoy")),
+                        "pe": _parse_optional_float(r.get("pe")),
+                        "sector": (r.get("sector") or "").strip() or "沪深主板",
+                    }
+        return out
+    if is_demo_mode():
+        for s in DEMO_STOCKS:
+            out[s["code"]] = {
+                "ocf": s["ocf"],
+                "deduct_yoy": s["deduct_yoy"],
+                "pe": 18.5,
+                "sector": s["sector"],
+            }
     return out
+
+
+_FLOAT_LOCK = threading.Lock()
+
+
+def load_float_shares_map() -> dict[str, float]:
+    """读取本地缓存的真实流通股本（股）{code: float_shares}"""
+    out = {}
+    if not os.path.exists(FLOAT_SHARES_CSV):
+        return out
+    try:
+        with open(FLOAT_SHARES_CSV, "r", encoding="utf-8", errors="ignore") as f:
+            for r in csv.DictReader(f):
+                code = str(r.get("code", "")).zfill(6)
+                fs = _parse_optional_float(r.get("float_shares"))
+                if code and fs and fs > 0:
+                    out[code] = fs
+    except Exception:
+        pass
+    return out
+
+
+def _save_float_shares_updates(updates: dict[str, float]) -> None:
+    if not updates:
+        return
+    with _FLOAT_LOCK:
+        cur = load_float_shares_map()
+        changed = False
+        for c, fs in updates.items():
+            if fs and fs > 0 and abs(cur.get(c, 0.0) - fs) > 1.0:
+                cur[c] = round(fs, 2)
+                changed = True
+        if not changed and os.path.exists(FLOAT_SHARES_CSV):
+            return
+        os.makedirs(STORAGE_DIR, exist_ok=True)
+        with open(FLOAT_SHARES_CSV, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["code", "float_shares"])
+            w.writeheader()
+            for c in sorted(cur.keys()):
+                w.writerow({"code": c, "float_shares": cur[c]})
+
+
+def fetch_batch_real_turnovers(codes: list[str], progress_cb=None) -> dict[str, dict]:
+    """通过腾讯实时快照批量获取真实换手率与真实流通股本（每批60只，4线程，5分钟缓存）。
+    绝不估算，抓不到则 turnover 为 None。
+    """
+    clean_codes = list(dict.fromkeys(str(c).zfill(6) for c in codes if c))
+    if not clean_codes:
+        return {}
+    out: dict[str, dict] = {}
+    missing: list[str] = []
+    for c in clean_codes:
+        cached = _cache_get(f"qt_turn_{c}", ttl=300.0)
+        if cached is not None:
+            out[c] = cached
+        else:
+            missing.append(c)
+
+    if not missing:
+        return out
+
+    chunks = [missing[i : i + 60] for i in range(0, len(missing), 60)]
+    float_updates: dict[str, float] = {}
+
+    def _fetch_chunk(chunk: list[str]) -> dict[str, dict]:
+        syms = [f"{get_code_exchange(c)}{c}" for c in chunk]
+        url = "https://qt.gtimg.cn/q=" + ",".join(syms)
+        res = {}
+        try:
+            txt = _http_get(url, timeout=5.0, encoding="gbk")
+            for line in txt.strip().splitlines():
+                if '="' not in line:
+                    continue
+                body = line.split('="', 1)[1].rstrip('";')
+                parts = body.split("~")
+                if len(parts) < 46:
+                    continue
+                code = str(parts[2]).zfill(6)
+                price = _parse_optional_float(parts[3]) or 0.0
+                chg_pct = _parse_optional_float(parts[32]) or 0.0
+                turn_val = _parse_optional_float(parts[38])
+                turnover = round(turn_val, 2) if (turn_val is not None and turn_val > 0) else None
+                fcap_yi = _parse_optional_float(parts[44])
+                float_shares = round((fcap_yi * 1e8) / price, 2) if (fcap_yi and fcap_yi > 0 and price > 0) else None
+                res[code] = {
+                    "turnover": turnover,
+                    "float_shares": float_shares,
+                    "price": round(price, 2),
+                    "chg_pct": round(chg_pct, 2),
+                }
+        except Exception:
+            pass
+        return res
+
+    done_chunks = 0
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_fetch_chunk, ch) for ch in chunks]
+        for fut in as_completed(futs):
+            chunk_res = fut.result()
+            for code, item in chunk_res.items():
+                out[code] = item
+                _cache_set(f"qt_turn_{code}", item)
+                if item.get("float_shares"):
+                    float_updates[code] = item["float_shares"]
+            done_chunks += 1
+            if progress_cb:
+                progress_cb(done_chunks, len(chunks), len(out))
+
+    if float_updates:
+        try:
+            _save_float_shares_updates(float_updates)
+        except Exception:
+            pass
+    return out
+
 
 
 def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
@@ -465,64 +597,90 @@ def fetch_tencent_daily_bars(code: str, count: int = 120) -> list[dict]:
 
 
 def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
-    """批量拉取腾讯实时行情快照（一次 HTTP 查 40 只股票，毫秒级、极稳定）"""
+    """批量拉取腾讯实时行情快照（一次 HTTP 查 40~60 只股票，毫秒级、极稳定）"""
     if not codes:
         return {}
     clean_codes = [str(c).zfill(6) for c in dict.fromkeys(codes)]
-    syms = [f"{get_code_exchange(c)}{c}" for c in clean_codes]
-    url = "https://qt.gtimg.cn/q=" + ",".join(syms)
     out = {}
-    try:
-        txt = _http_get(url, timeout=4.0, encoding="gbk")
-        for line in txt.strip().splitlines():
-            if "=\"" not in line:
-                continue
-            body = line.split("=\"", 1)[1].rstrip("\";")
-            parts = body.split("~")
-            if len(parts) < 46:
-                continue
-            code = str(parts[2]).zfill(6)
-            price = float(parts[3] or 0)
-            prev_close = float(parts[4] or 0)
-            open_p = float(parts[5] or 0)
-            vol_hand = float(parts[6] or 0)
-            out_vol = float(parts[7] or 0)  # 外盘（主动买入）
-            in_vol = float(parts[8] or 0)   # 内盘（主动卖出）
-            high_p = float(parts[33] or price)
-            low_p = float(parts[34] or price)
-            amt_wan = float(parts[37] or 0)
-            turnover = float(parts[38] or 0)
-            chg_pct = float(parts[32] or 0)
-            vwap = round((amt_wan * 10000.0) / (vol_hand * 100.0), 2) if vol_hand > 0 and amt_wan > 0 else price
-            out[code] = {
-                "code": code,
-                "name": parts[1],
-                "price": round(price, 2),
-                "prev_close": round(prev_close, 2),
-                "open": round(open_p, 2),
-                "high": round(high_p, 2),
-                "low": round(low_p, 2),
-                "chg_pct": round(chg_pct, 2),
-                "volume": int(vol_hand * 100),
-                "amount": round(amt_wan * 10000.0, 2),
-                "turnover": round(turnover, 2),
-                "outer_vol": int(out_vol),
-                "inner_vol": int(in_vol),
-                "vwap": vwap,
-                "is_live": True,
-                "time": parts[30] if len(parts) > 30 else "",
-            }
-    except Exception:
-        pass
+    float_updates: dict[str, float] = {}
+    for i in range(0, len(clean_codes), 60):
+        chunk = clean_codes[i : i + 60]
+        syms = [f"{get_code_exchange(c)}{c}" for c in chunk]
+        url = "https://qt.gtimg.cn/q=" + ",".join(syms)
+        try:
+            txt = _http_get(url, timeout=4.5, encoding="gbk")
+            for line in txt.strip().splitlines():
+                if '="' not in line:
+                    continue
+                body = line.split('="', 1)[1].rstrip('";')
+                parts = body.split("~")
+                if len(parts) < 46:
+                    continue
+                code = str(parts[2]).zfill(6)
+                price = _parse_optional_float(parts[3]) or 0.0
+                prev_close = _parse_optional_float(parts[4]) or 0.0
+                open_p = _parse_optional_float(parts[5]) or 0.0
+                vol_hand = _parse_optional_float(parts[6]) or 0.0
+                out_vol = _parse_optional_float(parts[7]) or 0.0  # 外盘（主动买入）
+                in_vol = _parse_optional_float(parts[8]) or 0.0   # 内盘（主动卖出）
+                high_p = _parse_optional_float(parts[33]) or price
+                low_p = _parse_optional_float(parts[34]) or price
+                amt_wan = _parse_optional_float(parts[37]) or 0.0
+                turn_val = _parse_optional_float(parts[38])
+                turnover = round(turn_val, 2) if (turn_val is not None and turn_val > 0) else None
+                fcap_yi = _parse_optional_float(parts[44])
+                float_shares = round((fcap_yi * 1e8) / price, 2) if (fcap_yi and fcap_yi > 0 and price > 0) else None
+                if float_shares:
+                    float_updates[code] = float_shares
+                chg_pct = _parse_optional_float(parts[32]) or 0.0
+                vwap = round((amt_wan * 10000.0) / (vol_hand * 100.0), 2) if vol_hand > 0 and amt_wan > 0 else price
+                out[code] = {
+                    "code": code,
+                    "name": parts[1],
+                    "price": round(price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "open": round(open_p, 2),
+                    "high": round(high_p, 2),
+                    "low": round(low_p, 2),
+                    "chg_pct": round(chg_pct, 2),
+                    "volume": int(vol_hand * 100),
+                    "amount": round(amt_wan * 10000.0, 2),
+                    "turnover": turnover,
+                    "float_shares": float_shares,
+                    "outer_vol": int(out_vol),
+                    "inner_vol": int(in_vol),
+                    "vwap": vwap,
+                    "is_live": True,
+                    "time": parts[30] if len(parts) > 30 else "",
+                }
+                _cache_set(
+                    f"qt_turn_{code}",
+                    {
+                        "turnover": turnover,
+                        "float_shares": float_shares,
+                        "price": round(price, 2),
+                        "chg_pct": round(chg_pct, 2),
+                    },
+                )
+        except Exception:
+            pass
+
+    if float_updates:
+        try:
+            _save_float_shares_updates(float_updates)
+        except Exception:
+            pass
 
     # Fallback for any missing code (offline or non-trading demo)
     u_map = load_universe_map()
     for c in clean_codes:
         if c not in out:
             bars, is_demo = load_stock_bars(c, limit=5)
-            last = bars[-1] if bars else {"close": 10.0, "open": 10.0, "high": 10.2, "low": 9.8, "volume": 100000, "amount": 1e6, "turnover": 2.0}
+            last = bars[-1] if bars else {"close": 10.0, "open": 10.0, "high": 10.2, "low": 9.8, "volume": 100000, "amount": 1e6, "turnover": 0.0}
             prev = bars[-2] if len(bars) >= 2 else last
             chg = (last["close"] / prev["close"] - 1) * 100 if prev["close"] > 0 else 0
+            bar_turn = last.get("turnover")
+            real_turn = round(float(bar_turn), 2) if (bar_turn is not None and float(bar_turn) > 0) else None
             out[c] = {
                 "code": c,
                 "name": u_map.get(c, {}).get("name", c),
@@ -534,7 +692,8 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
                 "chg_pct": round(chg, 2),
                 "volume": last["volume"],
                 "amount": last["amount"],
-                "turnover": last.get("turnover", 2.0),
+                "turnover": real_turn,
+                "float_shares": None,
                 "outer_vol": int(last["volume"] * 0.54),
                 "inner_vol": int(last["volume"] * 0.46),
                 "vwap": round((last["open"] + last["close"] + last["low"] + last["high"]) / 4.0, 2),
@@ -629,41 +788,79 @@ def fetch_intraday_series(code: str) -> dict:
     return {"code": c, "prev_close": round(prev_close, 2), "points": points, "is_live": False}
 
 
-def fetch_recent_announcements(code: str, days: int = 30) -> dict:
-    """抓取个股近30天公告标题并用风险关键词初筛（支持东财公开公告接口 + 离线回退）"""
+def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = False) -> dict:
+    """抓取个股近30天公告标题并用风险关键词初筛（统一缓存接口：status 为 risk | clean | error，严禁将拉取失败误判为无高危）"""
     c = str(code).zfill(6)
+    cache_key = f"ann_{c}_{days}"
+    if not force_refresh:
+        cached = _cache_get(cache_key, ttl=600.0)
+        if cached is not None:
+            return cached
+
     risk_keywords = ["减持", "立案", "处罚", "警示函", "预亏", "亏损", "诉讼", "仲裁", "停牌", "退市", "质押", "解禁", "问询函"]
     items = []
     live = False
+    error_msg = ""
     url = (
         "https://np-anotice-stock.eastmoney.com/api/security/ann"
-        f"?sr=-1&page_size=20&page_index=1&ann_type=A&stock_list={c}&f_node=0&s_node=0"
+        f"?sr=-1&page_size=30&page_index=1&ann_type=A&stock_list={c}&f_node=0&s_node=0"
     )
-    try:
-        txt = _http_get(url, timeout=4.5)
-        obj = json.loads(txt)
-        cutoff = (dt.date.today() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
-        for row in obj.get("data", {}).get("list", []):
-            title = str(row.get("title") or "").strip()
-            ndate = str(row.get("notice_date") or "")[:10]
-            if ndate and ndate < cutoff:
-                continue
-            hits = [kw for kw in risk_keywords if kw in title]
-            items.append({"date": ndate, "title": title, "risk_hits": hits})
-        live = True
-    except Exception:
-        pass
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Referer": "https://data.eastmoney.com/",
+                },
+            )
+            with _OPENER.open(req, timeout=8.0) as resp:
+                txt = resp.read().decode("utf-8", errors="ignore")
+            obj = json.loads(txt)
+            data_node = obj.get("data") if isinstance(obj, dict) else None
+            raw_list = data_node.get("list") if isinstance(data_node, dict) else None
+            if not isinstance(raw_list, list):
+                raise ValueError("公告接口返回结构异常")
+            cutoff = (dt.date.today() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
+            items = []
+            for row in raw_list:
+                title = str(row.get("title") or "").strip()
+                ndate = str(row.get("notice_date") or "")[:10]
+                if ndate and ndate < cutoff:
+                    continue
+                hits = [kw for kw in risk_keywords if kw in title]
+                items.append({"date": ndate, "title": title, "risk_hits": hits})
+            live = True
+            error_msg = ""
+            break
+        except Exception as e:
+            error_msg = str(e)
+            if attempt == 0:
+                time.sleep(0.4)
 
     risk_items = [it for it in items if it["risk_hits"]]
-    return {
+    if not live:
+        status = "error"
+    elif risk_items:
+        status = "risk"
+    else:
+        status = "clean"
+
+    result = {
         "code": c,
         "days": days,
         "live": live,
+        "status": status,
+        "error_msg": error_msg,
         "total": len(items),
         "risk_count": len(risk_items),
         "has_risk": len(risk_items) > 0,
-        "items": items[:12],
+        "items": items[:25],
+        "fetched_at": dt.datetime.now().strftime("%H:%M:%S"),
     }
+    if live:
+        _cache_set(cache_key, result)
+    return result
 
 
 def _save_bars_csv(path: str, bars: list[dict]):
@@ -789,8 +986,13 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                         UPDATE_STATE["message"] = f"已更新 {UPDATE_STATE['done']}/{UPDATE_STATE['total']}（成功 {UPDATE_STATE['ok']}）"
 
             if UPDATE_STATE["ok"] > 0:
+                UPDATE_STATE["message"] = f"日线已更新 {UPDATE_STATE['ok']} 只，正在同步真实流通股本缓存..."
+                try:
+                    fetch_batch_real_turnovers(codes)
+                except Exception:
+                    pass
                 save_settings({"data": {"last_update_date": dt.date.today().strftime("%Y-%m-%d")}})
-                UPDATE_STATE["message"] = f"行情更新完成：成功 {UPDATE_STATE['ok']} 只，失败 {UPDATE_STATE['fail']} 只。"
+                UPDATE_STATE["message"] = f"行情更新完成：成功 {UPDATE_STATE['ok']} 只，失败 {UPDATE_STATE['fail']} 只（已同步真实流通股本）。"
             else:
                 UPDATE_STATE["message"] = "当前网络无法直连外部行情源，继续使用本地/演示数据。"
             UPDATE_STATE["stage"] = "done"
@@ -819,18 +1021,29 @@ FUND_STATE = {
 _FUND_LOCK = threading.Lock()
 
 
-def batch_fetch_announcements(codes: list[str], days: int = 30) -> dict[str, dict]:
+def batch_fetch_announcements(codes: list[str], days: int = 30, force_refresh: bool = False) -> dict[str, dict]:
     """并发批量扫描一组股票近 30 天公告风险（10~25只仅需约 1~2 秒）"""
     clean = list(dict.fromkeys(str(c).zfill(6) for c in codes if c))
     out = {}
     with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = {ex.submit(fetch_recent_announcements, c, days): c for c in clean}
+        futs = {ex.submit(fetch_recent_announcements, c, days, force_refresh): c for c in clean}
         for fut in as_completed(futs):
             c = futs[fut]
             try:
                 out[c] = fut.result()
-            except Exception:
-                out[c] = {"code": c, "days": days, "live": False, "total": 0, "risk_count": 0, "has_risk": False, "items": []}
+            except Exception as e:
+                out[c] = {
+                    "code": c,
+                    "days": days,
+                    "live": False,
+                    "status": "error",
+                    "error_msg": str(e),
+                    "total": 0,
+                    "risk_count": 0,
+                    "has_risk": False,
+                    "items": [],
+                    "fetched_at": dt.datetime.now().strftime("%H:%M:%S"),
+                }
     return out
 
 
@@ -866,11 +1079,13 @@ def get_data_inventory() -> dict:
                 fund_count = max(0, sum(1 for _ in f) - 1)
         except Exception:
             fund_count = 0
+    float_count = len(load_float_shares_map())
     cfg_data = get_settings().get("data", {})
     return {
         "has_real_klines": has_real,
         "kline_count": kline_count,
         "fund_count": fund_count,
+        "float_count": float_count,
         "data_dir": data_dir,
         "last_update_date": cfg_data.get("last_update_date", ""),
         "last_fundamentals_date": cfg_data.get("last_fundamentals_date", ""),
@@ -922,9 +1137,9 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
                 "name": nm,
                 "ex": get_code_exchange(c),
                 "sector": sec,
-                "ocf": round(float(ocf_v), 3) if isinstance(ocf_v, (int, float)) else 0.0,
-                "deduct_yoy": round(float(yoy_v), 2) if isinstance(yoy_v, (int, float)) else 0.0,
-                "pe": round(float(roe_v), 2) if isinstance(roe_v, (int, float)) else 0.0,
+                "ocf": round(float(ocf_v), 3) if isinstance(ocf_v, (int, float)) else "",
+                "deduct_yoy": round(float(yoy_v), 2) if isinstance(yoy_v, (int, float)) else "",
+                "pe": round(float(roe_v), 2) if isinstance(roe_v, (int, float)) else "",
             }
 
     for rdate in _latest_report_dates():
@@ -935,7 +1150,7 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
         total_pages = min(total_pages, 18)
         done_pages = 1
         if progress_cb:
-            progress_cb(min(95, int((done_pages / max(1, total_pages)) * 95)), f"正在同步 {rdate} 季报与行业（第 1/{total_pages} 页，已获取主板 {len(merged)} 只）...")
+            progress_cb(min(75, int((done_pages / max(1, total_pages)) * 75)), f"正在同步 {rdate} 季报与行业（第 1/{total_pages} 页，已获取主板 {len(merged)} 只）...")
 
         if total_pages > 1:
             with ThreadPoolExecutor(max_workers=4) as ex:
@@ -945,7 +1160,7 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
                     _ingest(rows)
                     done_pages += 1
                     if progress_cb:
-                        pct = min(95, int((done_pages / max(1, total_pages)) * 95))
+                        pct = min(75, int((done_pages / max(1, total_pages)) * 75))
                         progress_cb(pct, f"正在同步 {rdate} 季报与行业（第 {done_pages}/{total_pages} 页，已获取主板 {len(merged)} 只）...")
         if len(merged) >= 500:
             used_rdate = rdate
@@ -954,7 +1169,7 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
 
 
 def start_fundamentals_update() -> dict:
-    """后台一键抓取全沪深主板行业分类、每股经营现金流与净利同比并缓存到本地 CSV"""
+    """后台一键抓取全沪深主板行业分类、每股经营现金流、净利同比与真实流通股本并缓存到本地 CSV"""
     with _FUND_LOCK:
         if FUND_STATE["running"]:
             return dict(FUND_STATE)
@@ -980,9 +1195,21 @@ def start_fundamentals_update() -> dict:
                     for item in merged.values():
                         w.writerow({k: item[k] for k in ("code", "name", "ex", "sector")})
 
+                FUND_STATE["done"] = 78
+                FUND_STATE["message"] = f"季报同步完成（{len(merged)} 只），正在同步真实流通股本用于精准换手率..."
+
+                def _on_float_prog(done_c, tot_c, got_n):
+                    FUND_STATE["done"] = min(98, 78 + int((done_c / max(1, tot_c)) * 20))
+                    FUND_STATE["message"] = f"正在同步真实流通股本（{got_n}/{len(merged)} 只）..."
+
+                try:
+                    fetch_batch_real_turnovers(list(merged.keys()), progress_cb=_on_float_prog)
+                except Exception:
+                    pass
+
                 save_settings({"data": {"last_fundamentals_date": dt.date.today().strftime("%Y-%m-%d")}})
                 FUND_STATE["done"] = 100
-                FUND_STATE["message"] = f"✅ 季报与行业缓存完成（报告期 {rdate}）：共 {len(merged)} 只沪深主板股！"
+                FUND_STATE["message"] = f"✅ 季报、行业与真实流通股本缓存完成（报告期 {rdate}）：共 {len(merged)} 只沪深主板股！"
             else:
                 FUND_STATE["done"] = 0
                 FUND_STATE["message"] = "⚠ 未能获取到季报数据，请检查网络后重试。"

@@ -1,4 +1,5 @@
 """策略选股引擎、市场温度计、5盏体检灯与仓位盈亏比测算"""
+import bisect
 import datetime as dt
 import glob
 import math
@@ -8,8 +9,12 @@ import statistics
 from backend.db import calc_a_share_fee, get_settings, get_strategy, save_scan_history
 from backend.market_data import (
     DEMO_STOCKS,
+    batch_fetch_announcements,
+    fetch_batch_real_turnovers,
+    fetch_realtime_quotes,
     fetch_recent_announcements,
     is_demo_mode,
+    load_float_shares_map,
     load_fundamentals_map,
     load_index_bars,
     load_stock_bars,
@@ -105,6 +110,7 @@ def calculate_position_plan(
     acct_cfg: dict,
     used_mv: float = 0.0,
     custom_shares: int | None = None,
+    market: dict | None = None,
 ) -> dict:
     total_asset = float(acct_cfg.get("total_asset", 7700))
     max_risk = float(acct_cfg.get("max_risk_yuan", 80))
@@ -143,14 +149,32 @@ def calculate_position_plan(
     breakeven = round((buy_amt + buy_fee + sell_fee_stop) / shares, 3) if shares > 0 else buy_price
     fee_pct = round((total_fee_round / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
     pos_pct = round((buy_amt / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
+    trail_start = round(buy_price * 1.06, 2) if buy_price > 0 else 0.0
+
+    mkt = market if market is not None else get_market_thermometer()
+    market_level = mkt.get("level", "green")
+    market_light = mkt.get("light", "绿灯")
+    market_blocked = market_level == "red"
 
     risk_ok = soft_net_loss <= max_risk
     rr_ok = net_rr >= min_rr
+
+    if market_blocked:
+        verdict_level = "red"
+        verdict = "大盘红灯：纪律禁止实盘开新仓，仅可记入模拟盘观察"
+    elif risk_ok and rr_ok:
+        verdict_level = "ok"
+        verdict = "符合纪律，可纳入执行"
+    else:
+        verdict_level = "bad"
+        verdict = "亏损超预算" if not risk_ok else "扣费盈亏比偏低"
+
     return {
         "buy_price": round(buy_price, 2),
         "soft_stop": round(soft_stop, 2),
         "hard_stop": round(hard_stop, 2),
         "target_price": round(target_price, 2),
+        "trail_start": trail_start,
         "rec_shares": rec_shares,
         "shares": shares,
         "buy_amt": buy_amt,
@@ -164,12 +188,20 @@ def calculate_position_plan(
         "breakeven": breakeven,
         "risk_ok": risk_ok,
         "rr_ok": rr_ok,
-        "verdict": "符合纪律，可纳入执行" if (risk_ok and rr_ok) else ("亏损超预算" if not risk_ok else "扣费盈亏比偏低"),
+        "market_level": market_level,
+        "market_light": market_light,
+        "market_blocked": market_blocked,
+        "verdict_level": verdict_level,
+        "verdict": verdict,
     }
 
 
-def compute_indicators(bars: list[dict]) -> dict:
-    """计算单只股票所有技术指标与关键价位"""
+def compute_indicators(
+    bars: list[dict],
+    float_shares: float | None = None,
+    live_turnover: float | None = None,
+) -> dict:
+    """计算单只股票所有技术指标与关键价位（换手率仅使用真实行情/流通股本，严禁公式估算）"""
     closes = [b["close"] for b in bars]
     highs = [b["high"] for b in bars]
     lows = [b["low"] for b in bars]
@@ -210,10 +242,17 @@ def compute_indicators(bars: list[dict]) -> dict:
         vcp_ratio = 1.0
 
     ret60 = round((closes[-1] / closes[-60] - 1.0) * 100.0, 2) if len(closes) >= 60 and closes[-60] > 0 else 0.0
-    turnover = last.get("turnover", 0.0)
-    if turnover <= 0:
-        # Approximate reasonable turnover if CSV didn't include it
-        turnover = round(min(12.0, max(0.8, v_ratio * 2.1)), 2)
+
+    # Real turnover priority: live quote turnover -> real CSV turnover -> real volume/float_shares -> None (NEVER estimate!)
+    turnover: float | None = None
+    if live_turnover is not None and live_turnover > 0:
+        turnover = round(float(live_turnover), 2)
+    else:
+        csv_turn = last.get("turnover")
+        if csv_turn is not None and float(csv_turn) > 0:
+            turnover = round(float(csv_turn), 2)
+        elif float_shares and float_shares > 0 and last.get("volume", 0) > 0:
+            turnover = round((float(last["volume"]) / float(float_shares)) * 100.0, 2)
 
     return {
         "date": last["date"],
@@ -267,22 +306,24 @@ def build_health_lights(code: str, ind: dict, fund: dict, plan: dict, market: di
         p_color, p_desc = "green", f"距前高空间 {ind['dist_to_high_pct']:.1f}%，位置合理"
 
     # 4. Net Risk-Reward after fees
-    if plan["risk_ok"] and plan["rr_ok"]:
+    if plan.get("market_blocked"):
+        r_color, r_desc = "red", f"大盘红灯禁止实盘新仓（扣费盈亏比 {plan['net_rr']}:1）"
+    elif plan["risk_ok"] and plan["rr_ok"]:
         r_color, r_desc = "green", f"扣费盈亏比 {plan['net_rr']}:1，预估亏 {plan['soft_net_loss']}元"
     elif not plan["risk_ok"]:
         r_color, r_desc = "red", f"软止损净亏 {plan['soft_net_loss']}元，超预算上限"
     else:
         r_color, r_desc = "yellow", f"扣费盈亏比 {plan['net_rr']}:1，低于目标门槛"
 
-    # 5. Announcements / Risk check
+    # 5. Announcements / Risk check (strictly distinguish error vs clean vs risk)
     if ann is None:
         a_color, a_desc = "gray", "点击「一键排雷」查近30天公告与AI审风险"
+    elif ann.get("status") == "error" or not ann.get("live"):
+        a_color, a_desc = "yellow", "公告拉取失败/待核查，请点击重试或人工核查"
     elif ann.get("has_risk"):
         a_color, a_desc = "red", f"发现 {ann['risk_count']} 条含风险关键词公告，务必核查"
-    elif ann.get("live"):
-        a_color, a_desc = "green", f"近30天共 {ann['total']} 条公告，未命中高危关键词"
     else:
-        a_color, a_desc = "gray", "离线状态，点击「一键排雷」生成AI核查词"
+        a_color, a_desc = "green", f"近30天共 {ann['total']} 条公告，未命中高危关键词"
 
     return [
         {"key": "market", "label": "大盘环境", "color": m_color, "desc": m_desc},
@@ -298,9 +339,14 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
     bars, is_demo = load_stock_bars(c, limit=160)
     u_map = load_universe_map()
     f_map = load_fundamentals_map()
-    meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
+    float_map = load_float_shares_map()
+    live_q = fetch_realtime_quotes([c]).get(c, {})
+    live_turn = live_q.get("turnover") if live_q.get("is_live") else None
+    fs = live_q.get("float_shares") or float_map.get(c)
+
+    meta = u_map.get(c, {"code": c, "name": live_q.get("name") or c, "sector": "沪深主板"})
     fund = f_map.get(c, {"ocf": None, "deduct_yoy": None, "pe": None, "sector": meta.get("sector", "沪深主板")})
-    ind = compute_indicators(bars)
+    ind = compute_indicators(bars, float_shares=fs, live_turnover=live_turn)
     market = get_market_thermometer()
     acct = get_settings()["account"]
 
@@ -311,7 +357,7 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
     hard_s = round(buy_p * (1 - acct["hard_stop_pct"] / 100.0), 2)
     target_p = round(max(ind["resistance"] * 0.99, buy_p * (1 + acct["target_pct"] / 100.0)), 2)
 
-    plan = calculate_position_plan(buy_p, soft_s, hard_s, target_p, acct)
+    plan = calculate_position_plan(buy_p, soft_s, hard_s, target_p, acct, market=market)
     ann = fetch_recent_announcements(c, days=30) if with_announcements else None
     lights = build_health_lights(c, ind, fund, plan, market, ann)
 
@@ -370,6 +416,7 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     acct = get_settings()["account"]
     u_map = load_universe_map()
     f_map = load_fundamentals_map()
+    float_map = load_float_shares_map()
 
     inc_sectors = [s.strip() for s in (params.get("include_sectors") or []) if s and s.strip()]
     exc_sectors = [s.strip() for s in (params.get("exclude_sectors") or []) if s and s.strip()]
@@ -381,27 +428,32 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     else:
         codes = [s["code"] for s in DEMO_STOCKS]
 
-    # Step 1: Load & compute indicators for all candidates
+    # Step 1: Load & compute real indicators for all candidates
     analyzed = []
     for c in codes:
         bars, _ = load_stock_bars(c, limit=120)
         if len(bars) < 60:
             continue
-        ind = compute_indicators(bars)
+        ind = compute_indicators(bars, float_shares=float_map.get(c))
         meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         fund = f_map.get(c, {})
         analyzed.append((c, meta, fund, ind))
 
-    # Step 2: Compute RPS percentile (0~100) based on 60-day return
+    # Step 2: Compute real RPS percentile (0~100) based on 60-day return across all loaded stocks
     rets_sorted = sorted(x[3]["ret60"] for x in analyzed)
     total_n = max(len(rets_sorted), 1)
     rps_lookup = {}
     for c, _, _, ind in analyzed:
-        rank = sum(1 for r in rets_sorted if r <= ind["ret60"])
+        rank = bisect.bisect_right(rets_sorted, ind["ret60"])
         rps_lookup[c] = round((rank / total_n) * 100.0, 1)
 
-    # Step 3: Filter according to customizable parameters
-    candidates = []
+    has_fund_cache = len(f_map) > 0
+    min_turn = float(params.get("min_turnover", 0) or 0)
+    max_turn = float(params.get("max_turnover", 100) or 100)
+    need_turnover_gate = (min_turn > 0) or (max_turn < 100)
+
+    # Step 3: Filter non-turnover gates & strategy patterns first so we can fetch real live turnover cleanly
+    pre_candidates = []
     for c, meta, fund, ind in analyzed:
         sector_name = fund.get("sector") or meta.get("sector", "沪深主板")
         if inc_sectors and sector_name not in inc_sectors:
@@ -413,8 +465,6 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         if not (params.get("min_price", 0) <= close <= params.get("max_price", 9999)):
             continue
         if ind["amt20_yi"] < params.get("min_amt20_yi", 0):
-            continue
-        if not (params.get("min_turnover", 0) <= ind["turnover"] <= params.get("max_turnover", 100)):
             continue
         if not (params.get("min_day_chg", -20) <= ind["chg_pct"] <= params.get("max_day_chg", 20)):
             continue
@@ -431,12 +481,17 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         if rps < params.get("min_rps", 0):
             continue
 
-        # Fundamental gates (skip gracefully if real market hasn't cached fundamentals yet)
-        if fund:
-            if params.get("require_ocf_pos", False) and fund.get("ocf", 0) <= 0:
-                continue
-            if fund.get("deduct_yoy", 0) < params.get("min_deduct_profit_yoy", -999):
-                continue
+        # Real fundamental gates (skip gracefully only if user has not downloaded fundamentals cache yet)
+        if has_fund_cache:
+            ocf_v = fund.get("ocf")
+            yoy_v = fund.get("deduct_yoy")
+            if params.get("require_ocf_pos", False):
+                if ocf_v is None or ocf_v <= 0:
+                    continue
+            min_yoy = float(params.get("min_deduct_profit_yoy", -999))
+            if min_yoy > -900:
+                if yoy_v is None or yoy_v < min_yoy:
+                    continue
 
         # Strategy-specific pattern scoring & tagging
         ma_ref = ind["ma10"] if int(params.get("pullback_ma", 10)) <= 10 else ind["ma20"]
@@ -473,12 +528,31 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             pattern_tag = "自定义条件命中"
             score = 70 + rps * 0.2
 
+        pre_candidates.append((c, meta, fund, ind, rps, pattern_tag, score))
+
+    # Step 4: Batch fetch real live turnover & float_shares for pre-candidates (never estimate!)
+    live_turn_map = fetch_batch_real_turnovers([x[0] for x in pre_candidates]) if pre_candidates else {}
+
+    candidates = []
+    for c, meta, fund, ind, rps, pattern_tag, score in pre_candidates:
+        lt_info = live_turn_map.get(c, {})
+        real_turnover = lt_info.get("turnover")
+        if real_turnover is None:
+            real_turnover = ind["turnover"]
+        if need_turnover_gate:
+            if real_turnover is None:
+                # 缺失真实流通股本与换手率时直接跳过，绝不估算
+                continue
+            if not (min_turn <= real_turnover <= max_turn):
+                continue
+
+        close = ind["close"]
         soft_s = round(min(ind["support"], close * (1 - acct["soft_stop_pct"] / 100.0)), 2)
         if soft_s >= close * 0.99:
             soft_s = round(close * (1 - acct["soft_stop_pct"] / 100.0), 2)
         hard_s = round(close * (1 - acct["hard_stop_pct"] / 100.0), 2)
         target_p = round(max(ind["resistance"] * 0.99, close * (1 + acct["target_pct"] / 100.0)), 2)
-        plan = calculate_position_plan(close, soft_s, hard_s, target_p, acct)
+        plan = calculate_position_plan(close, soft_s, hard_s, target_p, acct, market=market)
 
         candidates.append(
             {
@@ -487,7 +561,7 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
                 "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
                 "close": close,
                 "chg_pct": ind["chg_pct"],
-                "turnover": ind["turnover"],
+                "turnover": real_turnover,
                 "amt20_yi": ind["amt20_yi"],
                 "v_ratio": ind["v_ratio"],
                 "vol20_pct": ind["vol20_pct"],
@@ -512,6 +586,12 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     candidates.sort(key=lambda x: x["score"], reverse=True)
     max_res = int(params.get("max_results", 25))
     top_candidates = candidates[:max_res]
+
+    # Step 5: Automatically scan 30-day announcements for final candidates so Screener & Dashboard stay 100% synced
+    if top_candidates:
+        ann_map = batch_fetch_announcements([x["code"] for x in top_candidates], days=30)
+        for item in top_candidates:
+            item["risk"] = ann_map.get(item["code"])
 
     save_scan_history(strategy_id, st["name"], market["date"], market["light"], top_candidates)
     return {

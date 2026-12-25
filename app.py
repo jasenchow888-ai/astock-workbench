@@ -15,7 +15,7 @@ import time
 import webbrowser
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -40,6 +40,7 @@ from backend.db import (
     reset_builtin_strategy,
     save_settings,
     save_strategy,
+    update_latest_scan_risks,
     update_trade_note,
     upsert_watchlist,
 )
@@ -47,6 +48,7 @@ from backend.market_data import (
     batch_fetch_announcements,
     fetch_intraday_series,
     fetch_realtime_quotes,
+    fetch_recent_announcements,
     get_data_inventory,
     get_fundamentals_status,
     get_update_status,
@@ -74,8 +76,17 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.2.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.3.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.middleware("http")
+async def _no_store_api_cache(request: Request, call_next):
+    resp = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+    return resp
 
 
 @app.on_event("startup")
@@ -103,13 +114,15 @@ def api_overview():
     market = get_market_thermometer()
     settings = get_settings()
     watchlist = list_watchlist()
-    open_trades = list_trades("open")
-    closed_trades = list_trades("closed")
+    open_trades = list_trades("open", account_type="real")
+    closed_trades = list_trades("closed", account_type="real")
+    paper_open = list_trades("open", account_type="paper")
+    paper_closed = list_trades("closed", account_type="paper")
     alerts = list_alerts(20)
     latest_scan = get_latest_scan()
     data_dir, has_real = resolve_data_dir()
 
-    # Enrich open trades with latest quotes
+    # Enrich open real trades with latest quotes
     codes = list(dict.fromkeys([t["code"] for t in open_trades] + [w["code"] for w in watchlist[:20]]))
     quotes = fetch_realtime_quotes(codes) if codes else {}
 
@@ -148,11 +161,16 @@ def api_overview():
             }
         )
 
-    # Journal quick stats
+    # Real journal quick stats
     win_cnt = sum(1 for t in closed_trades if t["net_pnl"] > 0)
     total_net_pnl = round(sum(t["net_pnl"] for t in closed_trades), 2)
     total_fees = round(sum(t["buy_fee"] + t["sell_fee"] for t in closed_trades), 2)
     win_rate = round((win_cnt / len(closed_trades)) * 100.0, 1) if closed_trades else 0.0
+
+    # Paper ledger quick stats
+    p_win_cnt = sum(1 for t in paper_closed if t["net_pnl"] > 0)
+    p_total_pnl = round(sum(t["net_pnl"] for t in paper_closed), 2)
+    p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
         "market": market,
@@ -174,6 +192,12 @@ def api_overview():
             "win_rate": win_rate,
             "total_net_pnl": total_net_pnl,
             "total_fees": total_fees,
+        },
+        "paper_summary": {
+            "open_count": len(paper_open),
+            "closed_count": len(paper_closed),
+            "win_rate": p_win_rate,
+            "total_net_pnl": p_total_pnl,
         },
         "data_info": {
             "is_demo": not has_real,
@@ -249,6 +273,11 @@ def api_stock_detail(code: str, announcements: bool = False):
     return get_stock_detail(code, with_announcements=announcements)
 
 
+@app.get("/api/stocks/{code}/announcements")
+def api_stock_announcements(code: str, days: int = 30, force: bool = False):
+    return fetch_recent_announcements(code, days=days, force_refresh=force)
+
+
 @app.get("/api/stocks/{code}/intraday")
 def api_stock_intraday(code: str):
     return fetch_intraday_series(code)
@@ -265,6 +294,7 @@ def api_calc_eval(payload: dict):
         acct_cfg=acct,
         used_mv=float(payload.get("used_mv") or 0.0),
         custom_shares=payload.get("shares"),
+        market=get_market_thermometer(),
     )
 
 
@@ -283,7 +313,7 @@ def api_get_watchlist(status: str | None = None):
                 "price": q.get("price", it["buy_plan_price"] or 0),
                 "chg_pct": q.get("chg_pct", 0.0),
                 "vwap": q.get("vwap", 0.0),
-                "turnover": q.get("turnover", 0.0),
+                "turnover": q.get("turnover"),
             }
         )
     return {"items": enriched}
@@ -301,10 +331,11 @@ def api_delete_watchlist(code: str):
     return {"ok": remove_watchlist(code)}
 
 
-# ---------------- 5. 实盘操盘日记与复盘统计 ----------------
+# ---------------- 5. 实盘 / 模拟盘双账本操盘日记与复盘统计 ----------------
 @app.get("/api/trades")
-def api_list_trades():
-    trades = list_trades()
+def api_list_trades(account_type: str = Query("real")):
+    acct_type = "paper" if account_type == "paper" else "real"
+    trades = list_trades(account_type=acct_type)
     open_t = [t for t in trades if t["status"] == "open"]
     closed_t = [t for t in trades if t["status"] == "closed"]
     quotes = fetch_realtime_quotes([t["code"] for t in open_t]) if open_t else {}
@@ -326,7 +357,7 @@ def api_list_trades():
         else:
             enriched.append(t)
 
-    # Strategy attribution summary
+    # Strategy attribution summary (strictly isolated to current ledger)
     by_strategy = {}
     for t in closed_t:
         sn = t["strategy_name"] or "未分类"
@@ -347,8 +378,23 @@ def api_list_trades():
     total_pnl = round(sum(t["net_pnl"] for t in closed_t), 2)
     total_fees = round(sum(t["buy_fee"] + t["sell_fee"] for t in closed_t), 2)
 
+    all_trades = list_trades()
+    real_open_cnt = sum(1 for x in all_trades if (x.get("account_type") or "real") == "real" and x["status"] == "open")
+    real_closed_cnt = sum(1 for x in all_trades if (x.get("account_type") or "real") == "real" and x["status"] == "closed")
+    paper_open_cnt = sum(1 for x in all_trades if x.get("account_type") == "paper" and x["status"] == "open")
+    paper_closed_cnt = sum(1 for x in all_trades if x.get("account_type") == "paper" and x["status"] == "closed")
+
     return {
+        "account_type": acct_type,
         "trades": enriched,
+        "counts": {
+            "real_total": real_open_cnt + real_closed_cnt,
+            "real_open": real_open_cnt,
+            "real_closed": real_closed_cnt,
+            "paper_total": paper_open_cnt + paper_closed_cnt,
+            "paper_open": paper_open_cnt,
+            "paper_closed": paper_closed_cnt,
+        },
         "stats": {
             "open_count": len(open_t),
             "closed_count": len(closed_t),
@@ -393,12 +439,13 @@ def api_delete_trade(trade_id: int):
 
 
 @app.get("/api/trades/export-csv")
-def api_export_trades_csv():
-    trades = list_trades()
+def api_export_trades_csv(account_type: str = Query("real")):
+    acct_filter = account_type if account_type in ("real", "paper") else None
+    trades = list_trades(account_type=acct_filter)
     buf = io.StringIO()
     buf.write("\ufeff")  # UTF-8 BOM for Windows Excel
     cols = [
-        "id", "code", "name", "status", "strategy_name",
+        "id", "account_type", "code", "name", "status", "strategy_name",
         "buy_date", "buy_price", "shares", "buy_fee",
         "soft_stop", "hard_stop", "target_price",
         "sell_date", "sell_price", "sell_fee", "net_pnl", "net_pnl_pct",
@@ -407,7 +454,8 @@ def api_export_trades_csv():
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     w.writerows(trades)
-    filename = f"astock_journal_{dt.date.today().strftime('%Y%m%d')}.csv"
+    tag = acct_filter or "all"
+    filename = f"astock_journal_{tag}_{dt.date.today().strftime('%Y%m%d')}.csv"
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv; charset=utf-8",
@@ -482,7 +530,14 @@ def api_list_sectors():
 def api_batch_risk(payload: dict):
     codes = payload.get("codes") or []
     days = int(payload.get("days") or 30)
-    return {"results": batch_fetch_announcements(codes[:40], days=days)}
+    force = bool(payload.get("force", False))
+    strategy_id = payload.get("strategy_id")
+    res = batch_fetch_announcements(codes[:40], days=days, force_refresh=force)
+    try:
+        update_latest_scan_risks(res, strategy_id=strategy_id)
+    except Exception:
+        pass
+    return {"results": res}
 
 
 # ---------------- 7. AI 助手接口（GPT / Gemini / DeepSeek 等） ----------------
@@ -502,8 +557,9 @@ def api_ai_critique_plan(payload: dict):
 
 
 @app.post("/api/ai/journal-review")
-def api_ai_journal_review():
-    return ai_journal_review()
+def api_ai_journal_review(payload: dict | None = Body(default=None)):
+    acct_type = (payload or {}).get("account_type", "real")
+    return ai_journal_review(account_type="paper" if acct_type == "paper" else "real")
 
 
 # ---------------- 8. 系统设置、通知测试、备份恢复与 Windows 定时任务 ----------------

@@ -118,7 +118,7 @@ def evaluate_intraday_once(force: bool = False) -> dict:
 
     wl = list_watchlist()
     focus_items = [w for w in wl if w["status"] in ("focus", "holding")]
-    open_trades = list_trades("open")
+    open_trades = list_trades("open", account_type="real")
     codes = list(dict.fromkeys([w["code"] for w in focus_items] + [t["code"] for t in open_trades]))
 
     if not codes:

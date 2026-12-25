@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.2.3</title>
-  <meta name="description" content="浅色清爽的个人A股选股、K线看图、分时盯盘、联动仓位计算器、实盘复盘日记与开放AI工作台" />
+  <title>A股一体化选股与盯盘工作台 v1.3.0</title>
+  <meta name="description" content="浅色清爽的个人A股选股、K线看图、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.2.3 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.3.0 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -66,7 +66,7 @@
             <input id="globalSearchInput" name="stock_quick_lookup" class="search-input" type="search" placeholder="搜代码/名称看K线 (如 600872)" autocomplete="off" readonly onfocus="this.removeAttribute('readonly');" />
             <div id="globalSearchDropdown" class="search-dropdown"></div>
           </div>
-          <button id="btnTopUpdate" class="btn">更新行情</button>
+          <button id="btnTopUpdate" class="btn" title="仅极速更新自选/盯盘池股票最新日线；更新全沪深主板 3,121 只请到「设置与 AI」→「更新全沪深主板日线」">更新盯盘池行情</button>
           <button id="btnAlertBell" class="btn btn-icon" title="查看盘中预警消息">
             🔔
             <span id="alertUnreadDot" class="alert-dot" style="display:none">0</span>
@@ -156,9 +156,15 @@
           </div>
 
           <div class="card">
-            <div class="card-head">
+            <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">最近一次选股精选 <span id="dashScanMeta" class="badge badge-gray">--</span></h2>
-              <button class="btn btn-primary btn-sm" onclick="switchPage('screener')">去策略选股调参</button>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+                <label class="filter-toggle" title="仅保留扣费盈亏比≥设定门槛 且 30天公告已确认无高危的标的">
+                  <input id="chkDashGreenOnly" type="checkbox" checked />
+                  <span>仅显示全绿达标（盈亏比≥门槛 且 无高危排雷）</span>
+                </label>
+                <button class="btn btn-primary btn-sm" onclick="switchPage('screener')">去策略选股调参</button>
+              </div>
             </div>
             <div class="table-wrap">
               <table>
@@ -168,8 +174,9 @@
                     <th>板块</th>
                     <th>收盘价 / 涨幅</th>
                     <th>形态标签</th>
-                    <th>换手 / 量比</th>
+                    <th>真实换手 / 量比</th>
                     <th>扣费盈亏比</th>
+                    <th>30天公告排雷</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -298,9 +305,12 @@
           <div class="card">
             <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">选股结果 <span id="scanResultBadge" class="badge badge-blue">--</span></h2>
-              <div style="display:flex;gap:8px;align-items:center">
-                <button id="btnBatchRiskScan" class="btn btn-sm">一键批量 30 天公告排雷</button>
-                <span class="muted" style="font-size:12px">点击股票进 K 线与计算器</span>
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <label class="filter-toggle" title="仅保留扣费盈亏比≥设定门槛 且 30天公告已确认无高危的标的">
+                  <input id="chkScanGreenOnly" type="checkbox" checked />
+                  <span>仅显示全绿达标（盈亏比≥门槛 且 无高危排雷）</span>
+                </label>
+                <button id="btnBatchRiskScan" class="btn btn-sm">刷新 30 天公告排雷</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -311,11 +321,11 @@
                     <th>行业</th>
                     <th>收盘价 / 涨幅</th>
                     <th>形态打标</th>
-                    <th>换手 / 量比</th>
+                    <th>真实换手 / 量比</th>
                     <th>现金流 / 扣非</th>
                     <th>RPS <span class="tip" data-tip="近60日相对强度排名，越高越强势">?</span></th>
                     <th>扣费盈亏比</th>
-                    <th>30天公告排雷</th>
+                    <th>30天公告排雷 <span class="tip" data-tip="点击任意标签可弹窗查看近 30 天公告明细">?</span></th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -457,40 +467,58 @@
                   <div class="k">达目标净赚 / 保本价</div>
                   <div id="mTargetProfit" class="v num down">--</div>
                 </div>
+                <div class="mini-metric">
+                  <div class="k">V2.1 +6% 移动止盈启动价 <span class="tip" data-tip="按计划买价 × 1.06 测算：浮盈达 +6% 后启动移动止盈保护，防止盈利变亏损。">?</span></div>
+                  <div id="mTrailStart" class="v num" style="color:#6d28d9">--</div>
+                </div>
+                <div class="mini-metric">
+                  <div class="k">当日真实换手 / 量比</div>
+                  <div id="mRealTurnover" class="v num">--</div>
+                </div>
               </div>
 
               <div style="display:flex;flex-direction:column;gap:8px">
-                <button id="btnBoughtFromCalc" class="btn btn-primary" style="width:100%">我已实盘买入（记入操盘日记）</button>
+                <div style="display:flex;gap:8px">
+                  <button id="btnBoughtRealFromCalc" class="btn btn-primary" style="flex:1">记入实盘日记</button>
+                  <button id="btnBoughtPaperFromCalc" class="btn btn-amber" style="flex:1">记入模拟盘测试</button>
+                </div>
                 <button id="btnAiCritiquePlan" class="btn" style="width:100%">让 AI 给这笔计划挑刺</button>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- ==================== 4. 操盘日记与晚间复盘 ==================== -->
+        <!-- ==================== 4. 操盘日记与晚间复盘（实盘 / 模拟盘双账本隔离） ==================== -->
         <section id="page-journal" class="page-view">
-          <div class="card-head" style="margin-bottom:14px">
-            <div class="muted">记录每一笔真实交易，晚上 5 分钟复盘，每天进步一点点</div>
+          <div class="card-head" style="margin-bottom:14px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+              <div class="ledger-tabs" role="tablist" aria-label="双账本切换">
+                <button id="btnLedgerReal" class="ledger-tab active" data-ledger="real">实盘账本 <span id="badgeRealCount" class="badge badge-blue">0</span></button>
+                <button id="btnLedgerPaper" class="ledger-tab paper" data-ledger="paper">模拟盘账本 <span id="badgePaperCount" class="badge badge-yellow">0</span></button>
+              </div>
+              <span id="paperProgressBadge" class="badge badge-yellow" style="display:none">模拟盘验证进度：0 / 100 笔（独立统计，不混实盘资金）</span>
+              <span id="journalLedgerHint" class="muted" style="font-size:12.5px">记录每一笔真实交易，晚上 5 分钟复盘，每天进步一点点</span>
+            </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
-              <button class="btn btn-primary" onclick="openBuyModal()">+ 记录一笔实盘买入</button>
+              <button id="btnAddJournalTrade" class="btn btn-primary">+ 记录一笔实盘买入</button>
               <button id="btnAiJournalReview" class="btn">AI 复盘教练诊断</button>
-              <a class="btn" href="/api/trades/export-csv" target="_blank">导出 Excel (CSV)</a>
+              <a id="btnExportJournalCsv" class="btn" href="/api/trades/export-csv?account_type=real" target="_blank">导出 Excel (CSV)</a>
             </div>
           </div>
 
           <div class="grid-4" style="margin-bottom:16px">
             <div class="stat-card">
-              <div class="stat-label">累计平仓净盈亏</div>
+              <div id="jLabelTotalPnl" class="stat-label">累计平仓净盈亏（实盘）</div>
               <div id="jTotalPnl" class="stat-val num">--</div>
               <div id="jClosedCount" class="stat-sub">--</div>
             </div>
             <div class="stat-card">
-              <div class="stat-label">实盘胜率</div>
+              <div id="jLabelWinRate" class="stat-label">实盘胜率</div>
               <div id="jWinRate" class="stat-val num">--</div>
               <div id="jAvgWinLoss" class="stat-sub">--</div>
             </div>
             <div class="stat-card">
-              <div class="stat-label">实盘真实盈亏比</div>
+              <div id="jLabelRR" class="stat-label">实盘真实盈亏比</div>
               <div id="jRealizedRR" class="stat-val num">--</div>
               <div class="stat-sub">平均盈利 ÷ 平均亏损</div>
             </div>
@@ -502,7 +530,7 @@
           </div>
 
           <div class="card">
-            <div class="card-head"><h2 class="card-title">按打法归因统计（哪种策略最适合你）</h2></div>
+            <div class="card-head"><h2 id="jAttrTitle" class="card-title">按打法归因统计（实盘账本 · 哪种策略最适合你）</h2></div>
             <div class="table-wrap">
               <table>
                 <thead><tr><th>策略打法</th><th>已平仓笔数</th><th>胜率</th><th>净盈亏</th><th>手续费</th></tr></thead>
@@ -512,7 +540,7 @@
           </div>
 
           <div class="card">
-            <div class="card-head"><h2 class="card-title">全部实盘交割记录</h2></div>
+            <div class="card-head"><h2 id="jTableTitle" class="card-title">全部实盘交割记录</h2></div>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -679,14 +707,18 @@
     </div>
   </div>
 
-  <!-- 弹窗 1：记录买入 -->
+  <!-- 弹窗 1：记录买入（支持实盘 / 模拟盘双账本） -->
   <div id="buyModalBackdrop" class="modal-backdrop">
     <div class="modal">
       <div class="modal-head">
-        <h3 style="margin:0;font-size:16px">记录一笔实盘买入</h3>
+        <div style="display:flex;align-items:center;gap:8px">
+          <h3 id="buyModalTitle" style="margin:0;font-size:16px">记录一笔实盘买入</h3>
+          <span id="buyModalLedgerBadge" class="badge badge-blue">实盘账本</span>
+        </div>
         <button class="btn btn-sm" onclick="closeModal('buyModalBackdrop')">关闭</button>
       </div>
       <div class="modal-body">
+        <input id="b_account_type" type="hidden" value="real" />
         <div class="grid-2" style="gap:10px">
           <div class="field"><label>股票代码</label><input id="b_code" type="text" placeholder="例如 600872" /></div>
           <div class="field"><label>股票名称</label><input id="b_name" type="text" placeholder="例如 中炬高新" /></div>
@@ -808,6 +840,26 @@
         <button class="btn btn-sm" onclick="closeModal('alertsModalBackdrop')">关闭</button>
       </div>
       <div class="modal-body" id="alertsModalBody"></div>
+    </div>
+  </div>
+
+  <!-- 弹窗 6：个股近 30 天公告明细 -->
+  <div id="annModalBackdrop" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h3 id="annModalTitle" style="margin:0;font-size:16px">近 30 天公告明细</h3>
+          <span id="annModalStatusBadge" class="badge badge-gray">加载中</span>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button id="btnAnnModalRefresh" class="btn btn-sm">重新拉取</button>
+          <button class="btn btn-sm" onclick="closeModal('annModalBackdrop')">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body" id="annModalBody"></div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" onclick="closeModal('annModalBackdrop')">关闭</button>
+      </div>
     </div>
   </div>
 
