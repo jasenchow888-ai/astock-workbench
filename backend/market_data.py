@@ -339,17 +339,21 @@ def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
 
 
 def load_index_bars() -> tuple[list[dict], bool]:
-    """加载上证指数日线；优先本地CSV -> 在线腾讯 -> 离线演示"""
+    """加载上证指数日线；优先本地CSV -> 在线腾讯 -> 离线演示（自动校验点位 > 500 防止误存个股）"""
     for p in (
         INDEX_CSV,
         os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "sh000001.csv"),
     ):
         if os.path.exists(p):
             bars = _read_csv_bars(p)
-            if len(bars) >= 60:
+            if len(bars) >= 60 and bars[-1]["close"] > 500:
                 return bars, False
     live = fetch_tencent_index_bars(140)
-    if live:
+    if live and live[-1]["close"] > 500:
+        try:
+            _save_bars_csv(INDEX_CSV, live)
+        except Exception:
+            pass
         return live, False
     return _generate_demo_index(120), True
 
@@ -699,32 +703,12 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
 
     def _worker():
         try:
-            # 1. Update SH index
+            # 1. Update SH index (strictly sh000001, never sz000001)
             UPDATE_STATE["stage"] = "index"
             UPDATE_STATE["message"] = "正在更新上证指数日线..."
-            idx_bars = fetch_tencent_daily_bars("000001", count=160)
-            # Notice sh000001 uses sh exchange explicitly
-            try:
-                txt = _http_get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,,,160,qfq", timeout=5.0)
-                obj = json.loads(txt)
-                raw = obj.get("data", {}).get("sh000001", {}).get("day") or obj.get("data", {}).get("sh000001", {}).get("qfqday") or []
-                idx_bars = [
-                    {
-                        "date": str(x[0])[:10],
-                        "open": round(float(x[1]), 2),
-                        "close": round(float(x[2]), 2),
-                        "high": round(float(x[3]), 2),
-                        "low": round(float(x[4]), 2),
-                        "volume": int(float(x[5]) * 100),
-                        "amount": 0.0,
-                        "turnover": 0.0,
-                    }
-                    for x in raw
-                    if len(x) >= 6
-                ]
-            except Exception:
-                pass
-            if idx_bars:
+            _MEM_CACHE.pop("idx_sh000001", None)
+            idx_bars = fetch_tencent_index_bars(160)
+            if idx_bars and idx_bars[-1]["close"] > 500:
                 _save_bars_csv(INDEX_CSV, idx_bars)
 
             # 2. Decide stock list

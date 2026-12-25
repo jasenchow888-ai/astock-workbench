@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.2.2</title>
+  <title>A股一体化选股与盯盘工作台 v1.2.3</title>
   <meta name="description" content="浅色清爽的个人A股选股、K线看图、分时盯盘、联动仓位计算器、实盘复盘日记与开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.2.2 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.2.3 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -63,7 +63,7 @@
         <div class="topbar-right">
           <div class="search-wrap">
             <span class="search-icon">🔍</span>
-            <input id="globalSearchInput" class="search-input" type="text" placeholder="搜代码/名称看K线 (如 600872)" autocomplete="off" />
+            <input id="globalSearchInput" name="stock_quick_lookup" class="search-input" type="search" placeholder="搜代码/名称看K线 (如 600872)" autocomplete="off" readonly onfocus="this.removeAttribute('readonly');" />
             <div id="globalSearchDropdown" class="search-dropdown"></div>
           </div>
           <button id="btnTopUpdate" class="btn">更新行情</button>
