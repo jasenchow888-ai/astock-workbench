@@ -735,6 +735,8 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                 u_map = load_universe_map()
                 if len(u_map) < 100:
                     try:
+                        os.environ["NO_PROXY"] = "localhost,127.0.0.1,.sse.com.cn,.szse.cn,.eastmoney.com,.gtimg.cn,.sinajs.cn"
+                        os.environ["no_proxy"] = os.environ["NO_PROXY"]
                         import akshare as ak
 
                         sh = ak.stock_info_sh_name_code(symbol="主板A股")

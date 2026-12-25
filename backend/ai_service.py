@@ -9,7 +9,8 @@ from backend.db import get_settings, list_trades
 from backend.market_data import fetch_recent_announcements
 from backend.strategies import get_market_thermometer, get_stock_detail
 
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+# 默认遵循系统代理设置（国内接口按系统分流直连，OpenAI / Gemini 在开启代理时可正常直通）
+_OPENER = urllib.request.build_opener()
 
 
 def _call_openai_compat(base_url: str, api_key: str, model: str, system_prompt: str, user_prompt: str) -> str:
