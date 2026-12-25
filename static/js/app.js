@@ -755,6 +755,7 @@ async function loadSettingsPage() {
   $("s_auto_start_monitor").checked = sch.auto_start_monitor !== false;
   $("s_auto_scan_enabled").checked = !!sch.auto_scan_enabled;
   $("s_auto_scan_time").value = sch.auto_scan_time || "15:35";
+  loadDataInventory();
 }
 
 function toggleAiProviderUI() {
@@ -800,39 +801,69 @@ async function showAiModal(title, fetchFn) {
 }
 
 // ---------------- 行情、季报缓存与批量排雷 ----------------
-async function triggerDataUpdate(scope = "watchlist") {
-  const st = await api("/api/data/update", { method: "POST", body: { scope } });
+async function loadDataInventory() {
+  try {
+    const inv = await api("/api/data/inventory");
+    const box = $("dataInventoryBox");
+    if (!box) return;
+    box.innerHTML = `
+      <div>当前已缓存：本地日线 <b class="num">${inv.kline_count}</b> 只 ｜ 季报与行业 <b class="num">${inv.fund_count}</b> 只</div>
+      <div class="muted" style="font-size:11.5px;margin-top:3px">日线最近更新：${inv.last_update_date || "复用本地/尚未记录"} ｜ 季报最近更新：${inv.last_fundamentals_date || "尚未同步"}</div>
+    `;
+  } catch (_) {}
+}
+
+function showInlineProgress(msg, pct) {
+  const box = $("inlineProgressBox");
+  if (box) {
+    box.style.display = "block";
+    $("inlineProgressText").textContent = msg;
+    const p = Math.max(0, Math.min(100, Math.round(pct)));
+    $("inlineProgressPct").textContent = `${p}%`;
+    $("inlineProgressBar").style.width = `${Math.max(5, p)}%`;
+  }
   $("updateBanner").style.display = "flex";
-  $("updateBannerText").textContent = st.message || "正在更新行情...";
+  $("updateBannerText").textContent = msg;
+}
+
+async function triggerDataUpdate(scope = "watchlist") {
+  toast(scope === "all" ? "已开始更新全沪深主板日线，请看下方进度条..." : "已开始更新自选池最新行情...");
+  showInlineProgress(scope === "all" ? "正在启动全沪深主板日线更新..." : "正在启动自选池行情更新...", 5);
+  const st = await api("/api/data/update", { method: "POST", body: { scope } });
+  showInlineProgress(st.message || "正在更新行情...", 8);
   if (state.updatePoller) clearInterval(state.updatePoller);
   state.updatePoller = setInterval(async () => {
     const cur = await api("/api/data/update-status");
-    $("updateBannerText").textContent = cur.message;
+    const pct = cur.total > 0 ? (cur.done / cur.total) * 100 : (cur.running ? 15 : 100);
+    showInlineProgress(cur.message, pct);
     if (!cur.running) {
       clearInterval(state.updatePoller);
       state.updatePoller = null;
       toast(cur.message);
       loadOverview();
+      loadDataInventory();
       if (state.page === "chart") openStockChart(state.currentCode);
     }
-  }, 1500);
+  }, 1000);
 }
 
 async function triggerFundamentalsUpdate() {
+  toast("已开始同步全市场季报与行业缓存（约 5 秒）...");
+  showInlineProgress("正在连接东方财富季报数据中心...", 8);
   const st = await api("/api/data/fundamentals-update", { method: "POST" });
-  $("updateBanner").style.display = "flex";
-  $("updateBannerText").textContent = st.message || "正在更新全市场季报与行业缓存...";
+  showInlineProgress(st.message || "正在更新全市场季报与行业缓存...", st.done || 10);
   if (state.fundPoller) clearInterval(state.fundPoller);
   state.fundPoller = setInterval(async () => {
     const cur = await api("/api/data/fundamentals-status");
-    $("updateBannerText").textContent = cur.message;
+    showInlineProgress(cur.message, cur.done || (cur.running ? 30 : 100));
     if (!cur.running) {
       clearInterval(state.fundPoller);
       state.fundPoller = null;
       toast(cur.message);
       loadSectorsDropdown();
+      loadDataInventory();
     }
-  }, 1500);
+  }, 1000);
 }
 
 async function runBatchRiskScan() {

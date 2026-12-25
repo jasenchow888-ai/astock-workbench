@@ -47,6 +47,7 @@ from backend.market_data import (
     batch_fetch_announcements,
     fetch_intraday_series,
     fetch_realtime_quotes,
+    get_data_inventory,
     get_fundamentals_status,
     get_update_status,
     is_demo_mode,
@@ -465,6 +466,11 @@ def api_start_fundamentals():
 @app.get("/api/data/fundamentals-status")
 def api_fundamentals_status():
     return get_fundamentals_status()
+
+
+@app.get("/api/data/inventory")
+def api_data_inventory():
+    return get_data_inventory()
 
 
 @app.get("/api/sectors")

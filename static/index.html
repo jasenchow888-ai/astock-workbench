@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.2.1</title>
+  <title>A股一体化选股与盯盘工作台 v1.2.2</title>
   <meta name="description" content="浅色清爽的个人A股选股、K线看图、分时盯盘、联动仓位计算器、实盘复盘日记与开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.2.1 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.2.2 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -648,13 +648,22 @@
 
             <div class="card">
               <div class="card-head"><h2 class="card-title">4. 行情/财报数据管理 &amp; 本地一键备份</h2></div>
-              <p class="muted" style="margin-top:0;font-size:13px">
-                如果你电脑上已有 <code>astock-monitor-v2/data/</code> 目录，软件会自动复用日线数据。建议每季度点一次「更新季报与行业缓存」，让全市场基本面筛选保持最新。
-              </p>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
+              <div id="dataInventoryBox" style="padding:8px 12px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);font-size:12.5px;color:var(--text-sub);margin-bottom:12px">
+                正在读取本地缓存统计...
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
                 <button id="btnUpdateWatchlistData" class="btn btn-primary">极速更新自选池行情</button>
                 <button id="btnUpdateAllData" class="btn">更新全沪深主板日线</button>
                 <button id="btnUpdateFundamentalsSettings" class="btn">更新全市场季报与行业缓存</button>
+              </div>
+              <div id="inlineProgressBox" style="display:none;padding:10px 12px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;margin-bottom:12px">
+                <div style="display:flex;justify-content:space-between;font-size:12.5px;color:#1e3a8a;margin-bottom:6px">
+                  <span id="inlineProgressText">准备中...</span>
+                  <b id="inlineProgressPct" class="num">0%</b>
+                </div>
+                <div style="height:7px;background:#dbeafe;border-radius:999px;overflow:hidden">
+                  <div id="inlineProgressBar" style="height:100%;width:5%;background:#2563eb;transition:width 0.3s"></div>
+                </div>
               </div>
               <div style="padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                 <a class="btn" href="/api/backup/export" target="_blank">导出全部数据备份 (.json)</a>

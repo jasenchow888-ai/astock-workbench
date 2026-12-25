@@ -731,35 +731,50 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
             codes = []
             if scope == "all":
                 UPDATE_STATE["stage"] = "universe"
-                UPDATE_STATE["message"] = "正在获取沪深主板股票名单..."
+                UPDATE_STATE["message"] = "正在获取全沪深主板股票名单与季报..."
                 u_map = load_universe_map()
                 if len(u_map) < 100:
-                    try:
-                        os.environ["NO_PROXY"] = "localhost,127.0.0.1,.sse.com.cn,.szse.cn,.eastmoney.com,.gtimg.cn,.sinajs.cn"
-                        os.environ["no_proxy"] = os.environ["NO_PROXY"]
-                        import akshare as ak
+                    merged, _ = _sync_mainboard_from_datacenter()
+                    if merged:
+                        os.makedirs(STORAGE_DIR, exist_ok=True)
+                        with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
+                            w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
+                            w.writeheader()
+                            for item in merged.values():
+                                w.writerow({k: item[k] for k in ("code", "name", "ex", "sector")})
+                        with open(FUNDAMENTALS_CSV, "w", encoding="utf-8", newline="") as f:
+                            w = csv.DictWriter(f, fieldnames=["code", "ocf", "deduct_yoy", "pe", "sector"])
+                            w.writeheader()
+                            for item in merged.values():
+                                w.writerow({k: item[k] for k in ("code", "ocf", "deduct_yoy", "pe", "sector")})
+                        u_map = {c: {k: v[k] for k in ("code", "name", "ex", "sector")} for c, v in merged.items()}
+                    else:
+                        try:
+                            os.environ["NO_PROXY"] = "localhost,127.0.0.1,.sse.com.cn,.szse.cn,.eastmoney.com,.gtimg.cn,.sinajs.cn"
+                            os.environ["no_proxy"] = os.environ["NO_PROXY"]
+                            import akshare as ak
 
-                        sh = ak.stock_info_sh_name_code(symbol="主板A股")
-                        sz = ak.stock_info_sz_name_code(symbol="A股列表")
-                        sz = sz[sz["板块"] == "主板"]
-                        rows = []
-                        for _, r in sh.iterrows():
-                            nm = str(r["证券简称"])
-                            if "ST" not in nm and "退" not in nm:
-                                rows.append({"code": str(r["证券代码"]).zfill(6), "name": nm, "ex": "sh", "sector": "沪市主板"})
-                        for _, r in sz.iterrows():
-                            nm = str(r["A股简称"])
-                            if "ST" not in nm and "退" not in nm:
-                                rows.append({"code": str(r["A股代码"]).zfill(6), "name": nm, "ex": "sz", "sector": "深市主板"})
-                        if rows:
-                            os.makedirs(STORAGE_DIR, exist_ok=True)
-                            with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
-                                w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
-                                w.writeheader()
-                                w.writerows(rows)
-                            u_map = {r["code"]: r for r in rows}
-                    except Exception:
-                        pass
+                            sh = ak.stock_info_sh_name_code(symbol="主板A股")
+                            sz = ak.stock_info_sz_name_code(symbol="A股列表")
+                            sz = sz[sz["板块"] == "主板"]
+                            rows = []
+                            for _, r in sh.iterrows():
+                                nm = str(r["证券简称"])
+                                if "ST" not in nm and "退" not in nm:
+                                    rows.append({"code": str(r["证券代码"]).zfill(6), "name": nm, "ex": "sh", "sector": "沪市主板"})
+                            for _, r in sz.iterrows():
+                                nm = str(r["A股简称"])
+                                if "ST" not in nm and "退" not in nm:
+                                    rows.append({"code": str(r["A股代码"]).zfill(6), "name": nm, "ex": "sz", "sector": "深市主板"})
+                            if rows:
+                                os.makedirs(STORAGE_DIR, exist_ok=True)
+                                with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
+                                    w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
+                                    w.writeheader()
+                                    w.writerows(rows)
+                                u_map = {r["code"]: r for r in rows}
+                        except Exception:
+                            pass
                 codes = list(u_map.keys())
             else:
                 from backend.db import list_watchlist
@@ -856,83 +871,118 @@ def _latest_report_dates() -> list[str]:
     return [d for d in cands if d <= t_str][:3]
 
 
+def get_data_inventory() -> dict:
+    """统计本地已缓存的日线股票数量与季报行业数量"""
+    data_dir, has_real = resolve_data_dir()
+    kline_count = len(glob.glob(os.path.join(data_dir, "*.csv"))) if has_real else 0
+    fund_count = 0
+    if os.path.exists(FUNDAMENTALS_CSV):
+        try:
+            with open(FUNDAMENTALS_CSV, "r", encoding="utf-8", errors="ignore") as f:
+                fund_count = max(0, sum(1 for _ in f) - 1)
+        except Exception:
+            fund_count = 0
+    cfg_data = get_settings().get("data", {})
+    return {
+        "has_real_klines": has_real,
+        "kline_count": kline_count,
+        "fund_count": fund_count,
+        "data_dir": data_dir,
+        "last_update_date": cfg_data.get("last_update_date", ""),
+        "last_fundamentals_date": cfg_data.get("last_fundamentals_date", ""),
+    }
+
+
+def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], str]:
+    """直连东方财富数据中心 RPT_LICO_FN_CPD，并发拉取全沪深主板股票名单、所属行业、每股经营现金流与净利同比"""
+    merged: dict[str, dict] = {}
+    used_rdate = ""
+
+    def _fetch_page(rdate: str, page: int):
+        q_filter = urllib.parse.quote(f"(REPORTDATE='{rdate}')")
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get?"
+            "reportName=RPT_LICO_FN_CPD"
+            "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_MARKET,PUBLISHNAME,BOARD_NAME,MGJYXJJE,SJLTZ,WEIGHTAVG_ROE"
+            f"&pageNumber={page}&pageSize=500&filter={q_filter}"
+        )
+        for attempt in range(2):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://data.eastmoney.com/"},
+                )
+                with _OPENER.open(req, timeout=8.0) as resp:
+                    obj = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                res_node = obj.get("result") or {}
+                return int(res_node.get("pages") or 1), (res_node.get("data") or [])
+            except Exception:
+                time.sleep(0.6 * (attempt + 1))
+        return 0, []
+
+    def _ingest(rows):
+        for r in rows:
+            mkt = str(r.get("TRADE_MARKET") or "")
+            if "主板" not in mkt:
+                continue
+            c = str(r.get("SECURITY_CODE") or "").zfill(6)
+            nm = str(r.get("SECURITY_NAME_ABBR") or "").strip()
+            if not c or not nm or "ST" in nm or "退" in nm:
+                continue
+            sec = str(r.get("PUBLISHNAME") or r.get("BOARD_NAME") or "沪深主板").strip()
+            ocf_v = r.get("MGJYXJJE")
+            yoy_v = r.get("SJLTZ")
+            roe_v = r.get("WEIGHTAVG_ROE")
+            merged[c] = {
+                "code": c,
+                "name": nm,
+                "ex": get_code_exchange(c),
+                "sector": sec,
+                "ocf": round(float(ocf_v), 3) if isinstance(ocf_v, (int, float)) else 0.0,
+                "deduct_yoy": round(float(yoy_v), 2) if isinstance(yoy_v, (int, float)) else 0.0,
+                "pe": round(float(roe_v), 2) if isinstance(roe_v, (int, float)) else 0.0,
+            }
+
+    for rdate in _latest_report_dates():
+        total_pages, rows1 = _fetch_page(rdate, 1)
+        if not rows1:
+            continue
+        _ingest(rows1)
+        total_pages = min(total_pages, 18)
+        done_pages = 1
+        if progress_cb:
+            progress_cb(min(95, int((done_pages / max(1, total_pages)) * 95)), f"正在同步 {rdate} 季报与行业（第 1/{total_pages} 页，已获取主板 {len(merged)} 只）...")
+
+        if total_pages > 1:
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                futs = [ex.submit(_fetch_page, rdate, p) for p in range(2, total_pages + 1)]
+                for fut in as_completed(futs):
+                    _, rows = fut.result()
+                    _ingest(rows)
+                    done_pages += 1
+                    if progress_cb:
+                        pct = min(95, int((done_pages / max(1, total_pages)) * 95))
+                        progress_cb(pct, f"正在同步 {rdate} 季报与行业（第 {done_pages}/{total_pages} 页，已获取主板 {len(merged)} 只）...")
+        if len(merged) >= 500:
+            used_rdate = rdate
+            break
+    return merged, used_rdate
+
+
 def start_fundamentals_update() -> dict:
-    """后台一键抓取全 A 股行业分类、PE、每股经营现金流与扣非/净利同比并缓存到 fundamentals_cache.csv"""
+    """后台一键抓取全沪深主板行业分类、每股经营现金流与净利同比并缓存到本地 CSV"""
     with _FUND_LOCK:
         if FUND_STATE["running"]:
             return dict(FUND_STATE)
-        FUND_STATE.update({"running": True, "done": 0, "total": 100, "message": "正在拉取全市场行业与估值信息...", "finished_at": ""})
+        FUND_STATE.update({"running": True, "done": 5, "total": 100, "message": "正在连接东方财富季报数据中心...", "finished_at": ""})
 
     def _worker():
         try:
-            merged: dict[str, dict] = {}
-            # 1. 拉取东财全主板股票列表（含行业板块 f100、市盈率 f9、名称 f14）
-            for page in range(1, 25):
-                url = (
-                    "https://push2.eastmoney.com/api/qt/clist/get?"
-                    f"pn={page}&pz=200&po=1&np=1&fltt=2&invt=2&fid=f3"
-                    "&fs=m:0+t:6,m:1+t:2&fields=f12,f14,f9,f100"
-                )
-                try:
-                    txt = _http_get(url, timeout=6.0)
-                    obj = json.loads(txt)
-                    diff = (obj.get("data") or {}).get("diff") or []
-                    if not diff:
-                        break
-                    for r in diff:
-                        c = str(r.get("f12", "")).zfill(6)
-                        nm = str(r.get("f14", ""))
-                        if not c or "ST" in nm or "退" in nm:
-                            continue
-                        pe_raw = r.get("f9")
-                        pe = float(pe_raw) if isinstance(pe_raw, (int, float)) else 0.0
-                        sec = str(r.get("f100") or "沪深主板").strip()
-                        merged[c] = {"code": c, "name": nm, "ex": get_code_exchange(c), "sector": sec, "pe": round(pe, 2), "ocf": 0.0, "deduct_yoy": 0.0}
-                    FUND_STATE["done"] = min(40, page * 3)
-                    FUND_STATE["message"] = f"已获取主板行业信息 {len(merged)} 只..."
-                    if len(diff) < 200:
-                        break
-                except Exception:
-                    break
+            def _on_prog(pct, msg):
+                FUND_STATE["done"] = pct
+                FUND_STATE["message"] = msg
 
-            # 2. 拉取最新一期业绩报表（每股经营现金流 MGJYXJJE + 净利润同比 SJLTZ）
-            got_fin = 0
-            for rdate in _latest_report_dates():
-                page_got = 0
-                for page in range(1, 16):
-                    q_filter = urllib.parse.quote(f"(REPORTDATE='{rdate}')")
-                    url = (
-                        "https://datacenter-web.eastmoney.com/api/data/v1/get?"
-                        f"reportName=RPT_LICO_FN_CPD&columns=SECURITY_CODE,MGJYXJJE,SJLTZ,YSTZ"
-                        f"&pageNumber={page}&pageSize=500&filter={q_filter}"
-                    )
-                    try:
-                        txt = _http_get(url, timeout=8.0)
-                        obj = json.loads(txt)
-                        rows = (obj.get("result") or {}).get("data") or []
-                        if not rows:
-                            break
-                        for r in rows:
-                            c = str(r.get("SECURITY_CODE") or "").zfill(6)
-                            if c not in merged:
-                                continue
-                            ocf_v = r.get("MGJYXJJE")
-                            yoy_v = r.get("SJLTZ")
-                            if isinstance(ocf_v, (int, float)):
-                                merged[c]["ocf"] = round(float(ocf_v), 3)
-                            if isinstance(yoy_v, (int, float)):
-                                merged[c]["deduct_yoy"] = round(float(yoy_v), 2)
-                            page_got += 1
-                        FUND_STATE["done"] = min(95, 40 + page * 4)
-                        FUND_STATE["message"] = f"正在同步 {rdate} 季报财务数据（已匹配 {page_got} 只）..."
-                        if len(rows) < 500:
-                            break
-                    except Exception:
-                        break
-                if page_got >= 500:
-                    got_fin = page_got
-                    break
-
+            merged, rdate = _sync_mainboard_from_datacenter(progress_cb=_on_prog)
             if merged:
                 os.makedirs(STORAGE_DIR, exist_ok=True)
                 with open(FUNDAMENTALS_CSV, "w", encoding="utf-8", newline="") as f:
@@ -940,7 +990,6 @@ def start_fundamentals_update() -> dict:
                     w.writeheader()
                     for item in merged.values():
                         w.writerow({k: item[k] for k in ("code", "ocf", "deduct_yoy", "pe", "sector")})
-                # 同步刷新主板名单与真实行业分类
                 with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
                     w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
                     w.writeheader()
@@ -949,9 +998,10 @@ def start_fundamentals_update() -> dict:
 
                 save_settings({"data": {"last_fundamentals_date": dt.date.today().strftime("%Y-%m-%d")}})
                 FUND_STATE["done"] = 100
-                FUND_STATE["message"] = f"财报与行业缓存更新完成：共 {len(merged)} 只主板股（含最新季报 {got_fin} 只）。"
+                FUND_STATE["message"] = f"✅ 季报与行业缓存完成（报告期 {rdate}）：共 {len(merged)} 只沪深主板股！"
             else:
-                FUND_STATE["message"] = "当前网络未能连接财报接口，继续保留现有缓存。"
+                FUND_STATE["done"] = 0
+                FUND_STATE["message"] = "⚠ 未能获取到季报数据，请检查网络后重试。"
         except Exception as e:
             FUND_STATE["message"] = f"财报缓存更新异常：{e}"
         finally:
