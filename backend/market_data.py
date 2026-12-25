@@ -82,6 +82,18 @@ def get_code_exchange(code: str) -> str:
     return "sz"
 
 
+def _find_v2_dirs() -> list[str]:
+    candidates = []
+    p1 = os.path.dirname(BASE_DIR)
+    p2 = os.path.dirname(p1)
+    for parent in (p1, p2):
+        for sub in ("astock-monitor-v2", "astock-monitor-v2-main", os.path.join("astock-monitor-v2-main", "astock-monitor-v2-main")):
+            d = os.path.join(parent, sub)
+            if os.path.isdir(d):
+                candidates.append(d)
+    return candidates
+
+
 def resolve_data_dir() -> tuple[str, bool]:
     """返回 (日线CSV目录, 是否存在真实本地日线数据)"""
     os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
@@ -92,9 +104,10 @@ def resolve_data_dir() -> tuple[str, bool]:
     if cfg_dir and os.path.isdir(cfg_dir) and glob.glob(os.path.join(cfg_dir, "*.csv")):
         return cfg_dir, True
 
-    sibling_v2 = os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "data")
-    if os.path.isdir(sibling_v2) and glob.glob(os.path.join(sibling_v2, "*.csv")):
-        return sibling_v2, True
+    for v2_root in _find_v2_dirs():
+        d = os.path.join(v2_root, "data")
+        if os.path.isdir(d) and glob.glob(os.path.join(d, "*.csv")):
+            return d, True
 
     return LOCAL_DATA_DIR, False
 
