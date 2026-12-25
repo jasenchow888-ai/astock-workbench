@@ -1253,7 +1253,7 @@ function bindEvents() {
     showAiModal("AI 接口连通性测试", () => api("/api/ai/test", { method: "POST" }));
   });
 
-  $("btnSaveNotifySettings").addEventListener("click", async () => {
+  async function saveNotifySettings(silent = false) {
     const res = await api("/api/settings", {
       method: "PUT",
       body: {
@@ -1263,7 +1263,7 @@ function bindEvents() {
           email: {
             enabled: $("s_email_enabled").checked,
             sender: $("s_email_sender").value.trim(),
-            auth_code: $("s_email_auth_code").value.trim(),
+            auth_code: $("s_email_auth_code").value.replace(/\s+/g, "").trim(),
             receiver: $("s_email_receiver").value.trim(),
           },
         },
@@ -1275,12 +1275,31 @@ function bindEvents() {
       },
     });
     state.settings = res.settings;
-    toast("推送与盘中盯盘预警配置已保存");
-  });
+    if (!silent) toast("推送与盘中盯盘预警配置已保存");
+  }
+
+  $("btnSaveNotifySettings").addEventListener("click", () => saveNotifySettings(false));
 
   $("btnTestNotify").addEventListener("click", async () => {
-    const res = await api("/api/notify/test", { method: "POST" });
-    toast(res.ok ? `已发送测试提醒到：${res.channels.join("、")}` : "尚未配置有效的邮箱/飞书/钉钉通道");
+    const btn = $("btnTestNotify");
+    btn.disabled = true;
+    btn.textContent = "发送中...";
+    try {
+      await saveNotifySettings(true);
+      const res = await api("/api/notify/test", { method: "POST" });
+      if (res.ok) {
+        toast(`✅ 测试提醒已发送到：${res.channels.join("、")}`);
+      } else if (res.errors?.length) {
+        toast("❌ " + res.errors.join("；"));
+      } else {
+        toast("尚未勾选或填写有效的邮箱/飞书/钉钉通道");
+      }
+    } catch (e) {
+      toast("测试发送异常：" + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "发一条测试提醒";
+    }
   });
 
   $("btnApplySchedule").addEventListener("click", async () => {

@@ -32,9 +32,10 @@ def _can_emit(key: str, cooldown_sec: int = 900) -> bool:
     return True
 
 
-def dispatch_external_notification(title: str, body: str) -> list[str]:
+def dispatch_external_notification(title: str, body: str, return_detail: bool = False):
     cfg = get_settings().get("notify", {})
     sent = []
+    errors = []
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     # 1. Feishu
@@ -48,8 +49,8 @@ def dispatch_external_notification(title: str, body: str) -> list[str]:
             )
             with opener.open(req, timeout=10):
                 sent.append("飞书")
-        except Exception:
-            pass
+        except Exception as e:
+            errors.append(f"飞书发送失败：{e}")
 
     # 2. DingTalk
     ding = (cfg.get("dingtalk_webhook") or "").strip()
@@ -62,34 +63,49 @@ def dispatch_external_notification(title: str, body: str) -> list[str]:
             )
             with opener.open(req, timeout=10):
                 sent.append("钉钉")
-        except Exception:
-            pass
+        except Exception as e:
+            errors.append(f"钉钉发送失败：{e}")
 
-    # 3. Email (QQ邮箱免费推微信)
+    # 3. Email (QQ邮箱免费推微信：自动兼容 SSL 465 与 STARTTLS 587 双端口，并自动去除授权码空格)
     ecfg = cfg.get("email", {})
-    if ecfg.get("enabled") and ecfg.get("sender") and ecfg.get("auth_code") and ecfg.get("receiver"):
-        try:
-            msg = MIMEText(body, "plain", "utf-8")
-            msg["Subject"] = f"【A股工作台】{title}"
-            msg["From"] = ecfg["sender"]
-            msg["To"] = ecfg["receiver"]
-            host = ecfg.get("smtp_host", "smtp.qq.com")
-            port = int(ecfg.get("smtp_port", 465))
-            if port == 587:
-                with smtplib.SMTP(host, port, timeout=12) as s:
-                    s.ehlo()
-                    s.starttls()
-                    s.ehlo()
-                    s.login(ecfg["sender"], ecfg["auth_code"])
-                    s.sendmail(ecfg["sender"], [ecfg["receiver"]], msg.as_string())
-            else:
-                with smtplib.SMTP_SSL(host, port, timeout=12) as s:
-                    s.login(ecfg["sender"], ecfg["auth_code"])
-                    s.sendmail(ecfg["sender"], [ecfg["receiver"]], msg.as_string())
-            sent.append("邮箱")
-        except Exception:
-            pass
+    sender = (ecfg.get("sender") or "").strip()
+    auth_code = (ecfg.get("auth_code") or "").replace(" ", "").strip()
+    receiver = (ecfg.get("receiver") or "").strip()
+    if ecfg.get("enabled") and sender and auth_code and receiver:
+        msg = MIMEText(body, "plain", "utf-8")
+        msg["Subject"] = f"【A股工作台】{title}"
+        msg["From"] = sender
+        msg["To"] = receiver
+        host = (ecfg.get("smtp_host") or "smtp.qq.com").strip()
+        port = int(ecfg.get("smtp_port") or 465)
+        methods = [("starttls", 587), ("ssl", 465)] if port == 587 else [("ssl", port), ("starttls", 587)]
+        last_err = None
+        ok_email = False
+        for mode, p in methods:
+            try:
+                if mode == "ssl":
+                    with smtplib.SMTP_SSL(host, p, timeout=12) as s:
+                        s.login(sender, auth_code)
+                        s.sendmail(sender, [receiver], msg.as_string())
+                else:
+                    with smtplib.SMTP(host, p, timeout=12) as s:
+                        s.ehlo()
+                        s.starttls()
+                        s.ehlo()
+                        s.login(sender, auth_code)
+                        s.sendmail(sender, [receiver], msg.as_string())
+                sent.append("邮箱")
+                ok_email = True
+                break
+            except Exception as e:
+                last_err = e
+        if not ok_email and last_err is not None:
+            errors.append(f"邮箱发送失败：{last_err}")
+    elif ecfg.get("enabled"):
+        errors.append("请补全发件邮箱、16位授权码和收件邮箱")
 
+    if return_detail:
+        return {"ok": len(sent) > 0, "channels": sent, "errors": errors}
     return sent
 
 

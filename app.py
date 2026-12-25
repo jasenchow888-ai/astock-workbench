@@ -513,8 +513,7 @@ def api_save_settings(payload: dict):
 
 @app.post("/api/notify/test")
 def api_notify_test():
-    sent = dispatch_external_notification("测试提醒", "你的 A 股一体化工作台推送通道配置成功！")
-    return {"ok": len(sent) > 0, "channels": sent}
+    return dispatch_external_notification("测试提醒", "你的 A 股一体化工作台推送通道配置成功！", return_detail=True)
 
 
 @app.get("/api/backup/export")
