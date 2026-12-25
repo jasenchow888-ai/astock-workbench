@@ -11,8 +11,10 @@ class AStockChart {
     this.ctx = canvas.getContext("2d");
     this.hudEl = hudEl;
     this.mode = "kline"; // 'kline' | 'intraday'
+    this.subMode = "vol"; // 'vol' | 'macd'
     this.bars = [];
-    this.ma = { ma5: [], ma10: [], ma20: [], ma60: [] };
+    this.ma = { ma5: [], ma10: [], ma20: [], ma60: [], vma5: [], vma10: [] };
+    this.macd = { dif: [], dea: [], hist: [] };
     this.intraday = { prev_close: 0, points: [] };
     this.priceLines = []; // [{ label, price, color, dashed }]
 
@@ -103,9 +105,15 @@ class AStockChart {
     this.render();
   }
 
-  setKlineData(bars, ma) {
+  setSubMode(subMode) {
+    this.subMode = subMode || "vol";
+    this.render();
+  }
+
+  setKlineData(bars, ma, macd) {
     this.bars = bars || [];
-    this.ma = ma || { ma5: [], ma10: [], ma20: [], ma60: [] };
+    this.ma = ma || { ma5: [], ma10: [], ma20: [], ma60: [], vma5: [], vma10: [] };
+    this.macd = macd || { dif: [], dea: [], hist: [] };
     this.visibleCount = Math.min(Math.max(this.bars.length, 24), 76);
     this.offsetRight = 0;
     this._resize();
@@ -198,7 +206,7 @@ class AStockChart {
     ctx.lineTo(padL + plotW, volTop - 6);
     ctx.stroke();
 
-    // Candles & Volume
+    // Candles
     for (let i = 0; i < count; i++) {
       const b = slice[i];
       const cx = padL + i * step + step / 2;
@@ -227,11 +235,89 @@ class AStockChart {
         ctx.fillStyle = color;
         ctx.fillRect(cx - candleW / 2, bodyTop, candleW, bodyH);
       }
+    }
 
-      // Volume bar
-      const vh = Math.max(1, (b.volume / maxV) * volH);
-      ctx.fillStyle = isUp ? "rgba(220, 38, 38, 0.45)" : "rgba(22, 163, 74, 0.45)";
-      ctx.fillRect(cx - candleW / 2, volTop + volH - vh, candleW, vh);
+    // Sub-chart: Volume + VOL MA5/10 OR MACD (12, 26, 9)
+    if (this.subMode === "macd") {
+      const difArr = this.macd?.dif || [];
+      const deaArr = this.macd?.dea || [];
+      const histArr = this.macd?.hist || [];
+      let maxAbs = 0.05;
+      for (let i = 0; i < count; i++) {
+        const gi = startIdx + i;
+        maxAbs = Math.max(maxAbs, Math.abs(difArr[gi] || 0), Math.abs(deaArr[gi] || 0), Math.abs(histArr[gi] || 0));
+      }
+      const midY = volTop + volH / 2;
+      const yMacd = (v) => midY - (v / (maxAbs * 1.15)) * (volH / 2);
+
+      // Zero axis
+      ctx.save();
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(padL, midY);
+      ctx.lineTo(padL + plotW, midY);
+      ctx.stroke();
+      ctx.restore();
+
+      // Histogram bars
+      for (let i = 0; i < count; i++) {
+        const hv = histArr[startIdx + i] || 0;
+        const cx = padL + i * step + step / 2;
+        const yh = yMacd(hv);
+        ctx.fillStyle = hv >= 0 ? "rgba(220, 38, 38, 0.55)" : "rgba(22, 163, 74, 0.55)";
+        ctx.fillRect(cx - candleW / 2, Math.min(midY, yh), candleW, Math.max(1, Math.abs(yh - midY)));
+      }
+
+      // DIF & DEA curves
+      for (const [arr, col] of [[difArr, "#2563eb"], [deaArr, "#f59e0b"]]) {
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < count; i++) {
+          const v = arr[startIdx + i];
+          if (v == null) continue;
+          const cx = padL + i * step + step / 2;
+          if (!started) { ctx.moveTo(cx, yMacd(v)); started = true; }
+          else ctx.lineTo(cx, yMacd(v));
+        }
+        ctx.stroke();
+      }
+      ctx.font = "600 10px Consolas, monospace";
+      ctx.fillStyle = "#64748b";
+      ctx.textAlign = "left";
+      ctx.fillText("MACD(12,26,9)", padL + 2, volTop + 10);
+    } else {
+      for (let i = 0; i < count; i++) {
+        const b = slice[i];
+        const cx = padL + i * step + step / 2;
+        const isUp = b.close >= b.open;
+        const vh = Math.max(1, (b.volume / maxV) * volH);
+        ctx.fillStyle = isUp ? "rgba(220, 38, 38, 0.42)" : "rgba(22, 163, 74, 0.42)";
+        ctx.fillRect(cx - candleW / 2, volTop + volH - vh, candleW, vh);
+      }
+      // VOL MA5 (amber) & VOL MA10 (blue)
+      for (const [key, col] of [["vma5", "#f59e0b"], ["vma10", "#2563eb"]]) {
+        const arr = this.ma?.[key] || [];
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < count; i++) {
+          const val = arr[startIdx + i];
+          if (val == null) continue;
+          const cx = padL + i * step + step / 2;
+          const cy = volTop + volH - Math.min(volH, (val / maxV) * volH);
+          if (!started) { ctx.moveTo(cx, cy); started = true; }
+          else ctx.lineTo(cx, cy);
+        }
+        ctx.stroke();
+      }
+      ctx.font = "600 10px Consolas, monospace";
+      ctx.fillStyle = "#64748b";
+      ctx.textAlign = "left";
+      ctx.fillText("VOL (黄MA5 / 蓝MA10)", padL + 2, volTop + 10);
     }
 
     // MA Lines

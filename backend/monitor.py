@@ -114,8 +114,12 @@ def evaluate_intraday_once(force: bool = False) -> dict:
     quotes = fetch_realtime_quotes(codes)
     new_alerts = []
 
-    # A. 持仓卖出四问检查
+    # A. 持仓卖出四问 + 临近止盈/止损提前预警检查
     today = dt.date.today()
+    now_t = dt.datetime.now()
+    now_mins = now_t.hour * 60 + now_t.minute
+    near_pct = float(get_settings().get("schedule", {}).get("near_alert_pct", 1.0)) / 100.0
+
     for t in open_trades:
         c = t["code"]
         q = quotes.get(c)
@@ -130,29 +134,51 @@ def evaluate_intraday_once(force: bool = False) -> dict:
         if t["hard_stop"] > 0 and price <= t["hard_stop"]:
             key = f"hard_{t['id']}"
             if _can_emit(key):
-                msg = f"{t['name']}({c}) 现价 {price:.2f} 跌破硬止损 {t['hard_stop']:.2f}，请严格按纪律止损！"
+                msg = f"【已破硬止损】{t['name']}({c}) 现价 {price:.2f} 跌破硬止损 {t['hard_stop']:.2f}，请严格按纪律止损！"
                 al = add_alert(c, t["name"], "stop_loss", "触及盘中硬止损", msg, price)
                 dispatch_external_notification(al["title"], msg)
                 new_alerts.append(al)
         elif t["soft_stop"] > 0 and price <= t["soft_stop"]:
-            key = f"soft_{t['id']}"
+            is_tail = 14 * 60 + 40 <= now_mins <= 14 * 60 + 55
+            key = f"soft_tail_{t['id']}" if is_tail else f"soft_{t['id']}"
             if _can_emit(key):
-                msg = f"{t['name']}({c}) 现价 {price:.2f} 触及软止损位 {t['soft_stop']:.2f}，注意 14:45 尾盘确认。"
-                al = add_alert(c, t["name"], "stop_loss", "进入软止损观察区", msg, price)
+                title = "14:45 尾盘软止损确认" if is_tail else "进入软止损观察区"
+                msg = (
+                    f"{t['name']}({c}) 现价 {price:.2f} 低于软止损位 {t['soft_stop']:.2f}。"
+                    + ("当前已近尾盘，请确认是否执行软止损！" if is_tail else "注意观察能否收回，14:45 尾盘确认。")
+                )
+                al = add_alert(c, t["name"], "stop_loss", title, msg, price)
+                dispatch_external_notification(al["title"], msg)
+                new_alerts.append(al)
+        elif t["soft_stop"] > 0 and near_pct > 0 and price <= t["soft_stop"] * (1.0 + near_pct):
+            dist_pct = (price / t["soft_stop"] - 1.0) * 100.0
+            key = f"near_soft_{t['id']}"
+            if _can_emit(key, cooldown_sec=1800):
+                msg = f"【临近止损预警】{t['name']}({c}) 现价 {price:.2f}，距离软止损位 {t['soft_stop']:.2f} 仅剩 {dist_pct:.2f}%，请提前做好风控准备！"
+                al = add_alert(c, t["name"], "stop_loss", "临近止损位提前预警", msg, price)
                 dispatch_external_notification(al["title"], msg)
                 new_alerts.append(al)
         elif t["target_price"] > 0 and price >= t["target_price"]:
             key = f"tp_{t['id']}"
             if _can_emit(key):
-                msg = f"{t['name']}({c}) 现价 {price:.2f} 已达止盈目标 {t['target_price']:.2f}，可分批兑现或上移止盈线。"
+                msg = f"【达到止盈目标】{t['name']}({c}) 现价 {price:.2f} 已达目标位 {t['target_price']:.2f}，可分批兑现或上移移动止盈线。"
                 al = add_alert(c, t["name"], "take_profit", "达到止盈目标位", msg, price)
+                dispatch_external_notification(al["title"], msg)
+                new_alerts.append(al)
+        elif t["target_price"] > 0 and near_pct > 0 and price >= t["target_price"] * (1.0 - near_pct):
+            dist_pct = (1.0 - price / t["target_price"]) * 100.0
+            key = f"near_tp_{t['id']}"
+            if _can_emit(key, cooldown_sec=1800):
+                msg = f"【临近止盈预警】{t['name']}({c}) 现价 {price:.2f}，距离止盈目标 {t['target_price']:.2f} 仅差 {dist_pct:.2f}%，可准备分批止盈或上移止损！"
+                al = add_alert(c, t["name"], "take_profit", "临近止盈目标提前预警", msg, price)
                 dispatch_external_notification(al["title"], msg)
                 new_alerts.append(al)
         elif t["planned_hold_days"] > 0 and hold_days >= t["planned_hold_days"]:
             key = f"days_{t['id']}"
             if _can_emit(key, cooldown_sec=7200):
-                msg = f"{t['name']}({c}) 已持有 {hold_days} 天（计划 {t['planned_hold_days']} 天），建议检查「卖出四问」。"
+                msg = f"【周期提醒】{t['name']}({c}) 已持有 {hold_days} 天（计划 {t['planned_hold_days']} 天），建议检查「卖出四问」。"
                 al = add_alert(c, t["name"], "info", "超出计划持有周期", msg, price)
+                dispatch_external_notification(al["title"], msg)
                 new_alerts.append(al)
 
     # B. 星标观察池分时企稳检测（4要素：价格不破低 + 站稳黄线 + 外盘主动买盘）
@@ -170,7 +196,6 @@ def evaluate_intraday_once(force: bool = False) -> dict:
         above_support = (w["support_price"] <= 0) or (price >= w["support_price"] * 0.995)
         not_chasing = -3.5 <= q["chg_pct"] <= 3.2
 
-        # 进一步校验近15分钟不破日内低点 + 连续站上黄线
         stabilized = False
         if above_vwap and above_support and not_chasing and outer_ratio >= 0.51:
             intra = fetch_intraday_series(c)
@@ -224,6 +249,12 @@ def start_monitor() -> dict:
 
     _MONITOR_THREAD = threading.Thread(target=_loop, daemon=True)
     _MONITOR_THREAD.start()
+    return dict(MONITOR_STATE)
+
+
+def auto_start_if_enabled() -> dict:
+    if get_settings().get("schedule", {}).get("auto_start_monitor", True):
+        return start_monitor()
     return dict(MONITOR_STATE)
 
 

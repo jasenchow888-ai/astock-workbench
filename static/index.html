@@ -182,9 +182,11 @@
         <!-- ==================== 2. 策略选股中心 ==================== -->
         <section id="page-screener" class="page-view">
           <div class="card" style="padding-bottom:12px">
-            <div class="card-head">
+            <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">选择打法模板（内置 4 位大师/个人体系，支持随时自定义保存）</h2>
-              <div style="display:flex;gap:8px">
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button id="btnUpdateFundamentalsTop" class="btn btn-sm" title="每季度点一次，缓存全市场3000+股票的现金流、扣非增速与所属行业">更新季报与行业缓存</button>
+                <button id="btnDeleteStrategy" class="btn btn-sm btn-danger" style="display:none">删除此自定义模板</button>
                 <button id="btnResetStrategy" class="btn btn-sm">恢复该模板默认</button>
                 <button id="btnSaveAsStrategy" class="btn btn-sm">另存为新模板</button>
               </div>
@@ -193,9 +195,9 @@
           </div>
 
           <div class="card">
-            <div class="card-head">
+            <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">筛选条件调节（常用参数默认展开，改完立刻生效）</h2>
-              <div style="display:flex;gap:8px;align-items:center">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <button id="btnToggleAdvanced" class="btn btn-sm">展开高级参数 ▾</button>
                 <button id="btnSaveStrategyParams" class="btn btn-sm">保存修改到模板</button>
                 <button id="btnRunScan" class="btn btn-primary">立即执行筛股</button>
@@ -244,6 +246,14 @@
             <div id="advancedParamsBox" style="display:none;margin-top:14px;padding-top:14px;border-top:1px dashed var(--border)">
               <div class="form-grid">
                 <div class="field">
+                  <label>只看指定行业（可选） <span class="tip" data-tip="按“大盘→行业→个股”三层联动，可只筛当前主线行业。">?</span></label>
+                  <select id="p_include_sector"><option value="">全部行业</option></select>
+                </div>
+                <div class="field">
+                  <label>排除行业（逗号隔开） <span class="tip" data-tip="例如填：银行,房地产,光伏设备，自动跳过弱势或不想碰的板块。">?</span></label>
+                  <input id="p_exclude_sectors" type="text" placeholder="如：银行,房地产" />
+                </div>
+                <div class="field">
                   <label>当日最小涨幅 (%)</label>
                   <input id="p_min_day_chg" type="number" step="0.5" />
                 </div>
@@ -286,9 +296,12 @@
           </div>
 
           <div class="card">
-            <div class="card-head">
+            <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">选股结果 <span id="scanResultBadge" class="badge badge-blue">--</span></h2>
-              <span class="muted" style="font-size:12px">点击任意股票即可直接进入 K 线看图与右侧计算器</span>
+              <div style="display:flex;gap:8px;align-items:center">
+                <button id="btnBatchRiskScan" class="btn btn-sm">一键批量 30 天公告排雷</button>
+                <span class="muted" style="font-size:12px">点击股票进 K 线与计算器</span>
+              </div>
             </div>
             <div class="table-wrap">
               <table>
@@ -299,10 +312,10 @@
                     <th>收盘价 / 涨幅</th>
                     <th>形态打标</th>
                     <th>换手 / 量比</th>
+                    <th>现金流 / 扣非</th>
                     <th>RPS <span class="tip" data-tip="近60日相对强度排名，越高越强势">?</span></th>
-                    <th>距前高</th>
-                    <th>参考软止损</th>
                     <th>扣费盈亏比</th>
+                    <th>30天公告排雷</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -353,14 +366,20 @@
 
               <!-- 图表切换栏 -->
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
-                <div class="seg-group">
-                  <button id="btnModeKline" class="seg-btn active">日线 K 线</button>
-                  <button id="btnModeIntraday" class="seg-btn">盘中分时 (含黄线)</button>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <div class="seg-group">
+                    <button id="btnModeKline" class="seg-btn active">日线 K 线</button>
+                    <button id="btnModeIntraday" class="seg-btn">盘中分时 (含黄线)</button>
+                  </div>
+                  <div id="subChartToggleGroup" class="seg-group">
+                    <button id="btnSubVol" class="seg-btn active">成交量+均量</button>
+                    <button id="btnSubMacd" class="seg-btn">MACD</button>
+                  </div>
                 </div>
                 <div style="display:flex;align-items:center;gap:12px;font-size:12px;color:var(--text-muted)">
                   <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
                     <input id="chkShowLines" type="checkbox" checked />
-                    <span>在图上显示止损/止盈线</span>
+                    <span>显示止损/止盈线</span>
                   </label>
                   <span>滚轮缩放 · 拖拽平移</span>
                 </div>
@@ -599,26 +618,43 @@
                 <div class="field"><label>16 位授权码</label><input id="s_email_auth_code" type="password" /></div>
                 <div class="field"><label>收件邮箱</label><input id="s_email_receiver" type="text" placeholder="12345@qq.com" /></div>
               </div>
-              <div style="margin-top:14px;padding-top:12px;border-top:1px dashed var(--border);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-                <div style="display:flex;align-items:center;gap:8px">
-                  <label style="font-size:13px"><input id="s_auto_scan_enabled" type="checkbox" /> 工作日自动启动时间</label>
-                  <input id="s_auto_scan_time" type="time" value="15:35" style="padding:4px 8px;border:1px solid var(--border-strong);border-radius:6px" />
+              <div style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
+                <div class="grid-2" style="gap:10px;margin-bottom:8px">
+                  <div class="field">
+                    <label>临近止损/止盈提前预警 (%) <span class="tip" data-tip="默认 1%：股价距软止损或目标止盈仅差 1% 时提前发提醒，给你留足反应时间！填 0 表示关闭提前预警。">?</span></label>
+                    <input id="s_near_alert_pct" type="number" step="0.2" min="0" max="5" />
+                  </div>
+                  <div class="field">
+                    <label>盘中自动巡检间隔 (秒)</label>
+                    <input id="s_poll_seconds" type="number" step="5" min="15" max="300" />
+                  </div>
                 </div>
-                <div style="display:flex;gap:8px">
-                  <button id="btnApplySchedule" class="btn btn-sm">写入定时任务</button>
-                  <button id="btnSaveNotifySettings" class="btn btn-primary btn-sm">保存推送配置</button>
+                <label class="checkbox-row" style="padding-top:4px;margin-bottom:8px">
+                  <input id="s_auto_start_monitor" type="checkbox" />
+                  <span>启动工作台即自动开启盘中盯盘（锁屏/熄屏照常后台跑，只需在 Windows 电源设置里把「睡眠」设为从不）</span>
+                </label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <label style="font-size:13px"><input id="s_auto_scan_enabled" type="checkbox" /> 工作日自动启动时间</label>
+                    <input id="s_auto_scan_time" type="time" value="15:35" style="padding:4px 8px;border:1px solid var(--border-strong);border-radius:6px" />
+                  </div>
+                  <div style="display:flex;gap:8px">
+                    <button id="btnApplySchedule" class="btn btn-sm">写入定时任务</button>
+                    <button id="btnSaveNotifySettings" class="btn btn-primary btn-sm">保存推送与盯盘配置</button>
+                  </div>
                 </div>
               </div>
             </div>
 
             <div class="card">
-              <div class="card-head"><h2 class="card-title">4. 行情数据管理 &amp; 本地一键备份</h2></div>
+              <div class="card-head"><h2 class="card-title">4. 行情/财报数据管理 &amp; 本地一键备份</h2></div>
               <p class="muted" style="margin-top:0;font-size:13px">
-                如果你电脑上已有 <code>astock-monitor-v2/data/</code> 目录，软件会自动直接复用里面的日线数据，无需重复下载。
+                如果你电脑上已有 <code>astock-monitor-v2/data/</code> 目录，软件会自动复用日线数据。建议每季度点一次「更新季报与行业缓存」，让全市场基本面筛选保持最新。
               </p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
                 <button id="btnUpdateWatchlistData" class="btn btn-primary">极速更新自选池行情</button>
                 <button id="btnUpdateAllData" class="btn">更新全沪深主板日线</button>
+                <button id="btnUpdateFundamentalsSettings" class="btn">更新全市场季报与行业缓存</button>
               </div>
               <div style="padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center">
                 <a class="btn" href="/api/backup/export" target="_blank">导出全部数据备份 (.json)</a>
@@ -697,6 +733,37 @@
       <div class="modal-foot">
         <button class="btn" onclick="closeModal('sellModalBackdrop')">取消</button>
         <button id="btnConfirmSell" class="btn btn-primary">确认平仓并算净盈亏</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗 5：随时调整持仓止损 / 移动止盈与复盘笔记 -->
+  <div id="editTradeModalBackdrop" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="editTradeModalTitle" style="margin:0;font-size:16px">调整止损 / 移动止盈与笔记</h3>
+        <button class="btn btn-sm" onclick="closeModal('editTradeModalBackdrop')">关闭</button>
+      </div>
+      <div class="modal-body">
+        <input id="et_trade_id" type="hidden" />
+        <div class="grid-2" style="gap:10px">
+          <div class="field"><label>尾盘软止损价 (元)</label><input id="et_soft_stop" type="number" step="0.01" /></div>
+          <div class="field"><label>盘中硬止损价 (元)</label><input id="et_hard_stop" type="number" step="0.01" /></div>
+          <div class="field"><label>目标止盈价 (元)</label><input id="et_target" type="number" step="0.01" /></div>
+          <div class="field"><label>计划持有天数</label><input id="et_hold_days" type="number" step="1" /></div>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label>买入理由</label>
+          <textarea id="et_reason" rows="2"></textarea>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label>持仓跟踪 / 复盘笔记</label>
+          <textarea id="et_review" rows="2" placeholder="例如：已盈利 5%，把软止损上移到成本价附近保本"></textarea>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal('editTradeModalBackdrop')">取消</button>
+        <button id="btnConfirmEditTrade" class="btn btn-primary">保存并立刻按新价位盯盘</button>
       </div>
     </div>
   </div>

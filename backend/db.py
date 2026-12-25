@@ -43,6 +43,8 @@ DEFAULT_SETTINGS = {
         "scan_interval_days": 1,
         "intraday_poll_seconds": 30,
         "morning_guard_enabled": True,
+        "auto_start_monitor": True,
+        "near_alert_pct": 1.0,
     },
     "ai": {
         "provider": "openai_compat",
@@ -56,6 +58,7 @@ DEFAULT_SETTINGS = {
     "data": {
         "v2_data_dir": "",
         "last_update_date": "",
+        "last_fundamentals_date": "",
         "data_mode": "auto",
     },
 }

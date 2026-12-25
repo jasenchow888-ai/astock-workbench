@@ -315,15 +315,35 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
     ann = fetch_recent_announcements(c, days=30) if with_announcements else None
     lights = build_health_lights(c, ind, fund, plan, market, ann)
 
-    # Precompute MA series for chart
+    # Precompute MA, VOL MA5/10, and MACD (12, 26, 9) series for chart
     closes = [b["close"] for b in bars]
-    ma_series = {"ma5": [], "ma10": [], "ma20": [], "ma60": []}
+    vols = [b["volume"] for b in bars]
+    ma_series = {"ma5": [], "ma10": [], "ma20": [], "ma60": [], "vma5": [], "vma10": []}
     for i in range(len(bars)):
         for p, key in ((5, "ma5"), (10, "ma10"), (20, "ma20"), (60, "ma60")):
-            if i + 1 >= p:
-                ma_series[key].append(round(sum(closes[i + 1 - p : i + 1]) / p, 2))
-            else:
-                ma_series[key].append(None)
+            ma_series[key].append(round(sum(closes[i + 1 - p : i + 1]) / p, 2) if i + 1 >= p else None)
+        ma_series["vma5"].append(int(sum(vols[i + 1 - 5 : i + 1]) / 5) if i + 1 >= 5 else None)
+        ma_series["vma10"].append(int(sum(vols[i + 1 - 10 : i + 1]) / 10) if i + 1 >= 10 else None)
+
+    macd_dif, macd_dea, macd_hist = [], [], []
+    ema12 = closes[0] if closes else 0.0
+    ema26 = closes[0] if closes else 0.0
+    dea = 0.0
+    for i, cl in enumerate(closes):
+        if i == 0:
+            ema12 = cl
+            ema26 = cl
+            dif = 0.0
+            dea = 0.0
+        else:
+            ema12 = ema12 * (11.0 / 13.0) + cl * (2.0 / 13.0)
+            ema26 = ema26 * (25.0 / 27.0) + cl * (2.0 / 27.0)
+            dif = ema12 - ema26
+            dea = dea * (8.0 / 10.0) + dif * (2.0 / 10.0)
+        hist = (dif - dea) * 2.0
+        macd_dif.append(round(dif, 3))
+        macd_dea.append(round(dea, 3))
+        macd_hist.append(round(hist, 3))
 
     return {
         "code": c,
@@ -337,6 +357,7 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
         "announcements": ann,
         "bars": bars,
         "ma": ma_series,
+        "macd": {"dif": macd_dif, "dea": macd_dea, "hist": macd_hist},
     }
 
 
@@ -349,6 +370,9 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     acct = get_settings()["account"]
     u_map = load_universe_map()
     f_map = load_fundamentals_map()
+
+    inc_sectors = [s.strip() for s in (params.get("include_sectors") or []) if s and s.strip()]
+    exc_sectors = [s.strip() for s in (params.get("exclude_sectors") or []) if s and s.strip()]
 
     data_dir, has_real = resolve_data_dir()
     if has_real:
@@ -373,13 +397,18 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     total_n = max(len(rets_sorted), 1)
     rps_lookup = {}
     for c, _, _, ind in analyzed:
-        # binary/linear rank
         rank = sum(1 for r in rets_sorted if r <= ind["ret60"])
         rps_lookup[c] = round((rank / total_n) * 100.0, 1)
 
     # Step 3: Filter according to customizable parameters
     candidates = []
     for c, meta, fund, ind in analyzed:
+        sector_name = fund.get("sector") or meta.get("sector", "沪深主板")
+        if inc_sectors and sector_name not in inc_sectors:
+            continue
+        if exc_sectors and any(ex in sector_name for ex in exc_sectors):
+            continue
+
         close = ind["close"]
         if not (params.get("min_price", 0) <= close <= params.get("max_price", 9999)):
             continue

@@ -44,15 +44,20 @@ from backend.db import (
     upsert_watchlist,
 )
 from backend.market_data import (
+    batch_fetch_announcements,
     fetch_intraday_series,
     fetch_realtime_quotes,
+    get_fundamentals_status,
     get_update_status,
     is_demo_mode,
+    list_available_sectors,
     load_universe_map,
     resolve_data_dir,
     start_full_data_update,
+    start_fundamentals_update,
 )
 from backend.monitor import (
+    auto_start_if_enabled,
     dispatch_external_notification,
     evaluate_intraday_once,
     get_monitor_state,
@@ -68,19 +73,22 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.0.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.2.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.on_event("startup")
 def _on_startup():
     init_db()
-    # Ensure at least one initial scan exists for instant onboarding experience
     if not get_latest_scan():
         try:
             run_strategy_scan("v1_ultrashort")
         except Exception:
             pass
+    try:
+        auto_start_if_enabled()
+    except Exception:
+        pass
 
 
 @app.get("/")
@@ -447,6 +455,28 @@ def api_start_update(payload: dict):
 @app.get("/api/data/update-status")
 def api_update_status():
     return get_update_status()
+
+
+@app.post("/api/data/fundamentals-update")
+def api_start_fundamentals():
+    return start_fundamentals_update()
+
+
+@app.get("/api/data/fundamentals-status")
+def api_fundamentals_status():
+    return get_fundamentals_status()
+
+
+@app.get("/api/sectors")
+def api_list_sectors():
+    return {"sectors": list_available_sectors()}
+
+
+@app.post("/api/scan/batch-risk")
+def api_batch_risk(payload: dict):
+    codes = payload.get("codes") or []
+    days = int(payload.get("days") or 30)
+    return {"results": batch_fetch_announcements(codes[:40], days=days)}
 
 
 # ---------------- 7. AI 助手接口（GPT / Gemini / DeepSeek 等） ----------------
