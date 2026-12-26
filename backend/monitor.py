@@ -12,10 +12,10 @@ import urllib.parse
 import urllib.request
 from email.mime.text import MIMEText
 
-from backend.db import add_alert, get_settings, list_trades, list_watchlist
-from backend.market_data import fetch_intraday_series, fetch_realtime_quotes
+from backend.db import add_alert, get_meta, get_settings, list_trades, list_watchlist, set_meta
+from backend.market_data import fetch_intraday_series, fetch_realtime_quotes, load_stock_bars
 from backend.net import smart_post_json
-from backend.strategies import get_market_session_info
+from backend.strategies import get_market_session_info, get_market_thermometer
 
 MONITOR_STATE = {
     "running": False,
@@ -226,18 +226,90 @@ def dispatch_external_notification(
     return sent
 
 
+def _calc_holding_trail_metrics(
+    code: str, buy_date: str, live_price: float, high_today: float, today_str: str
+) -> tuple[float, float]:
+    """用本地历史 K 线 + 当日实时价计算 (实时MA5, 买入至今最高价)，用于 +6% 启动后的尾盘破 MA5 移动止盈"""
+    max_high = max(float(high_today or 0.0), float(live_price or 0.0))
+    try:
+        bars, _ = load_stock_bars(code, limit=45)
+        if not bars:
+            return 0.0, max_high
+        hist_before_today = [b for b in bars if str(b.get("date", "")) < today_str]
+        if buy_date:
+            for b in hist_before_today:
+                if str(b.get("date", "")) >= buy_date:
+                    bh = float(b.get("high") or b.get("close") or 0.0)
+                    if bh > max_high:
+                        max_high = bh
+        closes = [float(b["close"]) for b in hist_before_today]
+        if len(closes) < 4:
+            closes = [float(b["close"]) for b in bars[:-1]]
+        recent4 = closes[-4:]
+        ma5_live = round((sum(recent4) + float(live_price)) / 5.0, 2) if len(recent4) == 4 else 0.0
+        return ma5_live, max_high
+    except Exception:
+        return 0.0, max_high
+
+
+def _check_market_light_transition(fire_fn) -> None:
+    """监测大盘红绿灯切换（如红/黄转绿、绿转红），第一时间推送提醒"""
+    try:
+        mkt = get_market_thermometer()
+        cur_level = str(mkt.get("level") or "")
+        if cur_level not in ("green", "yellow", "red"):
+            return
+        prev_level = str(get_meta("last_market_light", "") or "")
+        if not prev_level:
+            set_meta("last_market_light", cur_level)
+            return
+        if cur_level != prev_level:
+            set_meta("last_market_light", cur_level)
+            label_map = {"green": "绿灯", "yellow": "黄灯", "red": "红灯"}
+            prev_lbl = label_map.get(prev_level, prev_level)
+            cur_lbl = label_map.get(cur_level, cur_level)
+            if cur_level == "green":
+                title = f"大盘由{prev_lbl}转绿灯"
+                msg = f"上证指数 {mkt['close']:.2f} 已重新站上20日线({mkt['ma20']:.2f})，大盘转绿灯！今晚可正常复盘选股准备开仓。"
+            elif cur_level == "red":
+                title = f"大盘由{prev_lbl}转红灯防守"
+                msg = f"上证指数 {mkt['close']:.2f} 已跌破20日线({mkt['ma20']:.2f})与60日线({mkt['ma60']:.2f})，暂停实盘新开仓，优先管好现有持仓。"
+            else:
+                title = f"大盘由{prev_lbl}转黄灯震荡"
+                msg = f"上证指数 {mkt['close']:.2f} 位于60日线上方但低于20日线({mkt['ma20']:.2f})，控制仓位与出手频率。"
+            fire_fn("000001", "上证指数", f"mkt_switch_{cur_level}", "info", title, msg, float(mkt["close"]))
+    except Exception:
+        pass
+
+
 def evaluate_intraday_once(force: bool = False) -> dict:
-    """严格防噪音巡检：仅针对重点盯盘池与持仓股播报 4 个关键动作价位
-    1) 接近买点（距计划买入价 ≤ 0.5%）
-    2) 到达买点（触及计划买入价）
-    3) 触及止盈（到达 +6% 移动止盈启动价或目标止盈价）
-    4) 触及止损（跌破尾盘软止损价或盘中硬止损价）
-    严禁对普通涨跌、小幅回落反复播报。
+    """V2.1 严格防噪音 + 时间窗防洗盘巡检：
+    1) 盘中硬止损 (-7.5%)：全天实时立刻播报（防暴跌黑天鹅）
+    2) 尾盘软止损 (-4.5%) 与 +6%后破MA5移盈：仅在尾盘 14:40–14:57 确认播报（防盘中下影线洗盘）
+    3) 竞价/开盘高开 > +3%：按方案0自动标为今日放弃，不再播报买点
+    4) 接近买点（使用设置中的 near_alert_pct）与到达买点
+    5) 大盘红绿灯切换提醒（红/黄转绿、绿转红）
     """
     session = get_market_session_info()
     if not force and not session["is_open"]:
         MONITOR_STATE["last_summary"] = f"{session['status']}，已跳过盘中轮询"
         return dict(MONITOR_STATE)
+
+    settings = get_settings()
+    near_pct = max(0.0, float(settings.get("schedule", {}).get("near_alert_pct", 0.5) or 0.5)) / 100.0
+    is_tail_window = bool(session.get("is_tail_confirm", False))
+    today_str = dt.date.today().strftime("%Y-%m-%d")
+
+    new_alerts = []
+
+    def _fire(code: str, name: str, level_key: str, alert_type: str, title: str, msg: str, price: float):
+        if _can_emit(code, level_key):
+            al = add_alert(code, name, alert_type, title, msg, price)
+            dispatch_external_notification(title, msg)
+            new_alerts.append(al)
+
+    # 先检查大盘红绿灯状态切换（即使空仓也能在红转绿第一时间通知）
+    _check_market_light_transition(_fire)
 
     wl = list_watchlist()
     focus_items = [w for w in wl if w["status"] in ("focus", "holding")]
@@ -248,19 +320,12 @@ def evaluate_intraday_once(force: bool = False) -> dict:
     if not codes:
         MONITOR_STATE["last_check_at"] = dt.datetime.now().strftime("%H:%M:%S")
         MONITOR_STATE["checked_count"] = 0
-        MONITOR_STATE["last_summary"] = "当前暂无重点盯盘或持仓标的"
-        return dict(MONITOR_STATE)
+        MONITOR_STATE["last_summary"] = "当前暂无重点盯盘或持仓标的（已同步监测大盘红绿灯）"
+        return {**MONITOR_STATE, "new_alerts": new_alerts}
 
     quotes = fetch_realtime_quotes(codes)
-    new_alerts = []
 
-    def _fire(code: str, name: str, level_key: str, alert_type: str, title: str, msg: str, price: float):
-        if _can_emit(code, level_key):
-            al = add_alert(code, name, alert_type, title, msg, price)
-            dispatch_external_notification(title, msg)
-            new_alerts.append(al)
-
-    # A. 实盘持仓股：仅检查【触及止损】与【触及止盈】
+    # A. 实盘持仓股：硬止损全天生效，软止损与破MA5仅尾盘14:40-14:57确认
     for t in open_trades:
         c = t["code"]
         name = t["name"]
@@ -268,29 +333,44 @@ def evaluate_intraday_once(force: bool = False) -> dict:
         if not q or float(q.get("price") or 0) <= 0:
             continue
         price = float(q["price"])
+        high_today = float(q.get("high") or price)
         buy_p = float(t.get("buy_price") or 0)
+        buy_date = str(t.get("buy_date") or "")
         soft_stop = float(t.get("soft_stop") or 0)
         hard_stop = float(t.get("hard_stop") or 0)
         target_p = float(t.get("target_price") or 0)
         trail6 = round(buy_p * 1.06, 2) if buy_p > 0 else 0.0
+        is_bought_today = buy_date == today_str
+        t1_note = "（今日买入受T+1限制，明早开盘处理）" if is_bought_today else ""
 
-        # 4) 触及止损（优先盘中硬止损，其次尾盘软止损）
+        # 1) 盘中硬止损（全天立即提醒）
         if hard_stop > 0 and price <= hard_stop:
-            msg = f"注意，{name}已跌破盘中硬止损价 {hard_stop:.2f} 元，现价 {price:.2f} 元。"
+            msg = f"注意，{name}已跌破盘中硬止损价 {hard_stop:.2f} 元，现价 {price:.2f} 元。{t1_note}"
             _fire(c, name, f"hard_stop_{t['id']}", "stop_loss", "触及盘中硬止损", msg, price)
+        # 2) 尾盘软止损（仅 14:40-14:57 确认，防盘中下影线洗盘；手动巡检给提示但注明未到尾盘）
         elif soft_stop > 0 and price <= soft_stop:
-            msg = f"注意，{name}已跌破尾盘软止损价 {soft_stop:.2f} 元，现价 {price:.2f} 元。"
-            _fire(c, name, f"soft_stop_{t['id']}", "stop_loss", "触及尾盘软止损", msg, price)
+            if is_tail_window:
+                msg = f"尾盘确认：{name}仍低于软止损价 {soft_stop:.2f} 元，现价 {price:.2f} 元，按纪律收盘前执行止损。{t1_note}"
+                _fire(c, name, f"soft_stop_tail_{t['id']}", "stop_loss", "尾盘确认触及软止损", msg, price)
+            elif force:
+                msg = f"{name}盘中暂低于软止损 {soft_stop:.2f} 元（现价 {price:.2f} 元），尚未到 14:40 尾盘确认窗口，切勿盘中慌割。"
+                _fire(c, name, f"soft_stop_preview_{t['id']}", "info", "盘中进入软止损观察区", msg, price)
 
-        # 3) 触及止盈（目标止盈价 / +6% 移动止盈启动价）
+        # 3) 止盈提醒：目标止盈 / 买入至今曾达+6%启动尾盘破MA5移动止盈
         if target_p > 0 and price >= target_p:
-            msg = f"注意，{name}已到达目标止盈价 {target_p:.2f} 元，现价 {price:.2f} 元。"
+            msg = f"注意，{name}已到达目标止盈价 {target_p:.2f} 元，现价 {price:.2f} 元。{t1_note}"
             _fire(c, name, f"tp_target_{t['id']}", "take_profit", "触及目标止盈价", msg, price)
-        elif trail6 > 0 and price >= trail6:
-            msg = f"注意，{name}已到达+6%移动止盈启动价 {trail6:.2f} 元，现价 {price:.2f} 元。"
-            _fire(c, name, f"tp_trail6_{t['id']}", "take_profit", "触及+6%移动止盈", msg, price)
+        elif trail6 > 0:
+            ma5_live, max_high_since_buy = _calc_holding_trail_metrics(c, buy_date, price, high_today, today_str)
+            if max_high_since_buy >= trail6:
+                if is_tail_window and ma5_live > 0 and price < ma5_live:
+                    msg = f"尾盘移动止盈：{name}买入至今最高 {max_high_since_buy:.2f} 元已启动+6%保护，尾盘跌破MA5({ma5_live:.2f}元)，现价 {price:.2f} 元，按纪律止盈。{t1_note}"
+                    _fire(c, name, f"tp_ma5_{t['id']}", "take_profit", "尾盘破MA5移动止盈", msg, price)
+                elif price >= trail6:
+                    msg = f"注意，{name}已到达+6%移动止盈启动价 {trail6:.2f} 元（现价 {price:.2f} 元），后续改按尾盘跌破5日线止盈。"
+                    _fire(c, name, f"tp_trail6_{t['id']}", "take_profit", "触及+6%移动止盈", msg, price)
 
-    # B. 重点盯盘池：检查【到达买点】与【接近买点 ≤ 0.5%】（若未在实盘持仓中，也兼顾其已设定的止盈/止损价）
+    # B. 重点盯盘池：高开>3%自动作废 + 接近买点/到达买点
     for w in focus_items:
         c = w["code"]
         name = w["name"]
@@ -298,29 +378,34 @@ def evaluate_intraday_once(force: bool = False) -> dict:
         if not q or float(q.get("price") or 0) <= 0:
             continue
         price = float(q["price"])
+        open_p = float(q.get("open") or 0)
+        prev_c = float(q.get("prev_close") or 0)
         buy_plan = float(w.get("buy_plan_price") or 0)
         soft_stop = float(w.get("soft_stop_price") or 0)
         hard_stop = float(w.get("hard_stop_price") or 0)
         target_p = float(w.get("target_price") or 0)
 
-        # 1) & 2) 接近买点 / 到达买点（仅对 focus 重点观察标的，避免对已持有仓位误报买点）
         if w["status"] == "focus" and buy_plan > 0:
-            if price <= buy_plan and (hard_stop <= 0 or price > hard_stop):
-                msg = f"注意，{name}已到达计划买价 {buy_plan:.2f} 元。"
-                _fire(c, name, "buy_hit", "buy_hit", "到达计划买点", msg, price)
-            elif buy_plan < price <= buy_plan * 1.005:
-                msg = f"注意，{name}接近计划买价 {buy_plan:.2f} 元，现价 {price:.2f} 元。"
-                _fire(c, name, "buy_near", "buy_near", "接近计划买点", msg, price)
+            open_pct = ((open_p / prev_c - 1.0) * 100.0) if (open_p > 0 and prev_c > 0) else 0.0
+            if open_pct > 3.0:
+                msg = f"纪律作废：{name}今日高开 +{open_pct:.2f}%（超+3%上限），按方案0放弃追高，今日不再播报买点。"
+                _fire(c, name, "high_open_void", "info", "高开超3%·今日放弃", msg, open_p)
+            else:
+                if price <= buy_plan and (hard_stop <= 0 or price > hard_stop):
+                    msg = f"注意，{name}已到达计划买价 {buy_plan:.2f} 元，现价 {price:.2f} 元。"
+                    _fire(c, name, "buy_hit", "buy_hit", "到达计划买点", msg, price)
+                elif near_pct > 0 and buy_plan < price <= buy_plan * (1.0 + near_pct):
+                    msg = f"注意，{name}接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。"
+                    _fire(c, name, "buy_near", "buy_near", "接近计划买点", msg, price)
 
-        # 若标的状态为 holding 但不在实盘持仓表（例如手动盯盘持仓），同样执行止盈止损播报
         if c not in held_codes and w["status"] == "holding":
             trail6 = round(buy_plan * 1.06, 2) if buy_plan > 0 else 0.0
             if hard_stop > 0 and price <= hard_stop:
                 msg = f"注意，{name}已跌破盘中硬止损价 {hard_stop:.2f} 元，现价 {price:.2f} 元。"
                 _fire(c, name, "wl_hard_stop", "stop_loss", "触及盘中硬止损", msg, price)
-            elif soft_stop > 0 and price <= soft_stop:
-                msg = f"注意，{name}已跌破尾盘软止损价 {soft_stop:.2f} 元，现价 {price:.2f} 元。"
-                _fire(c, name, "wl_soft_stop", "stop_loss", "触及尾盘软止损", msg, price)
+            elif soft_stop > 0 and price <= soft_stop and is_tail_window:
+                msg = f"尾盘确认：{name}仍低于软止损价 {soft_stop:.2f} 元，现价 {price:.2f} 元。"
+                _fire(c, name, "wl_soft_stop_tail", "stop_loss", "尾盘确认触及软止损", msg, price)
             if target_p > 0 and price >= target_p:
                 msg = f"注意，{name}已到达目标止盈价 {target_p:.2f} 元，现价 {price:.2f} 元。"
                 _fire(c, name, "wl_tp_target", "take_profit", "触及目标止盈价", msg, price)
@@ -331,7 +416,8 @@ def evaluate_intraday_once(force: bool = False) -> dict:
     MONITOR_STATE["snapshots"] = quotes
     MONITOR_STATE["last_check_at"] = dt.datetime.now().strftime("%H:%M:%S")
     MONITOR_STATE["checked_count"] = len(codes)
-    MONITOR_STATE["last_summary"] = f"已巡检 {len(codes)} 只重点/持仓股（4价位防噪音模式），本次新增预警 {len(new_alerts)} 条"
+    win_tag = "尾盘确认窗口" if is_tail_window else "盘中防洗盘模式(软止损静默)"
+    MONITOR_STATE["last_summary"] = f"已巡检 {len(codes)} 只标的（{win_tag}），本次新增预警 {len(new_alerts)} 条"
     return {**MONITOR_STATE, "new_alerts": new_alerts}
 
 

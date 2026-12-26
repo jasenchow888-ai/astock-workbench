@@ -49,14 +49,62 @@ def get_market_session_info() -> dict:
     t = now.hour * 60 + now.minute
     weekday = now.weekday()
     if weekday >= 5:
-        return {"status": "休市（周末）", "is_open": False, "morning_guard": False}
+        return {
+            "status": "休市（周末）",
+            "is_open": False,
+            "morning_guard": False,
+            "is_tail_confirm": False,
+            "is_open_auction_check": False,
+        }
+    is_tail = 14 * 60 + 40 <= t <= 14 * 60 + 57
+    is_open_check = 9 * 60 + 25 <= t <= 9 * 60 + 35
+    if 9 * 60 + 25 <= t < 9 * 60 + 30:
+        return {
+            "status": "集合竞价结束（检查高开是否>3%）",
+            "is_open": True,
+            "morning_guard": True,
+            "is_tail_confirm": False,
+            "is_open_auction_check": True,
+        }
     if 9 * 60 + 30 <= t < 9 * 60 + 55:
-        return {"status": "早盘观察期（前25分钟假动作多）", "is_open": True, "morning_guard": True}
+        return {
+            "status": "早盘观察期（前25分钟假动作多）",
+            "is_open": True,
+            "morning_guard": True,
+            "is_tail_confirm": False,
+            "is_open_auction_check": is_open_check,
+        }
+    if is_tail:
+        return {
+            "status": "尾盘确认期（14:40–14:57 核查软止损/破MA5）",
+            "is_open": True,
+            "morning_guard": False,
+            "is_tail_confirm": True,
+            "is_open_auction_check": False,
+        }
     if (9 * 60 + 55 <= t <= 11 * 60 + 30) or (13 * 60 <= t <= 15 * 60):
-        return {"status": "交易时段", "is_open": True, "morning_guard": False}
+        return {
+            "status": "交易时段",
+            "is_open": True,
+            "morning_guard": False,
+            "is_tail_confirm": False,
+            "is_open_auction_check": False,
+        }
     if 11 * 60 + 30 < t < 13 * 60:
-        return {"status": "午间休市", "is_open": False, "morning_guard": False}
-    return {"status": "已收盘（适合晚间选股与复盘）", "is_open": False, "morning_guard": False}
+        return {
+            "status": "午间休市",
+            "is_open": False,
+            "morning_guard": False,
+            "is_tail_confirm": False,
+            "is_open_auction_check": False,
+        }
+    return {
+        "status": "已收盘（适合晚间选股与复盘）",
+        "is_open": False,
+        "morning_guard": False,
+        "is_tail_confirm": False,
+        "is_open_auction_check": False,
+    }
 
 
 def get_market_thermometer() -> dict:
@@ -134,6 +182,13 @@ def calculate_position_plan(
             else:
                 break
 
+    min_lot_over_risk = False
+    if buy_price > 0 and soft_stop < buy_price:
+        fee_b100 = calc_a_share_fee(buy_price * 100, False, comm_wan, min5)
+        fee_s100 = calc_a_share_fee(soft_stop * 100, True, comm_wan, min5)
+        loss_100 = (buy_price - soft_stop) * 100 + fee_b100 + fee_s100
+        min_lot_over_risk = loss_100 > max_risk
+
     shares = int(custom_shares) if (custom_shares and custom_shares >= 100) else rec_shares
     buy_amt = round(buy_price * shares, 2)
     buy_fee = calc_a_share_fee(buy_amt, False, comm_wan, min5)
@@ -149,6 +204,7 @@ def calculate_position_plan(
     breakeven = round((buy_amt + buy_fee + sell_fee_stop) / shares, 3) if shares > 0 else buy_price
     fee_pct = round((total_fee_round / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
     pos_pct = round((buy_amt / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
+    total_pos_pct = round(((used_mv + buy_amt) / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
     trail_start = round(buy_price * 1.06, 2) if buy_price > 0 else 0.0
 
     mkt = market if market is not None else get_market_thermometer()
@@ -158,16 +214,40 @@ def calculate_position_plan(
 
     risk_ok = soft_net_loss <= max_risk
     rr_ok = net_rr >= min_rr
+    single_pos_ok = buy_amt <= total_asset * max_single_pct + 0.01 if total_asset > 0 else True
+    total_pos_ok = (used_mv + buy_amt) <= total_asset * max_total_pct + 0.01 if total_asset > 0 else True
+    pos_ok = single_pos_ok and total_pos_ok
+
+    warnings: list[str] = []
+    if soft_stop >= buy_price:
+        warnings.append("软止损价必须低于计划买入价")
+    if min_lot_over_risk:
+        warnings.append(f"该股单价偏高：即使只买最小 100 股，软止损净亏已达 {round(loss_100, 0):.0f} 元（超 {max_risk:.0f} 元上限）")
+    elif not risk_ok:
+        warnings.append(f"软止损净亏 {soft_net_loss:.0f} 元超上限 {max_risk:.0f} 元，建议点「推荐」减至 {rec_shares} 股")
+    if not rr_ok:
+        warnings.append(f"扣费盈亏比 {net_rr:.2f}:1 低于 {min_rr:.1f}:1 门槛（目标空间偏小或单笔费用占比过高）")
+    if not single_pos_ok:
+        warnings.append(f"单只仓位 {pos_pct:.1f}% 超过 {max_single_pct * 100:.0f}% 上限")
+    if not total_pos_ok:
+        warnings.append(f"买后总仓位 {total_pos_pct:.1f}% 超过 {max_total_pct * 100:.0f}% 上限")
+    if fee_pct > 0.8:
+        warnings.append(f"往返费用磨损 {fee_pct:.2f}% 偏高（小金额受最低 5 元佣金影响大）")
 
     if market_blocked:
         verdict_level = "red"
         verdict = "大盘红灯：纪律禁止实盘开新仓，仅可记入模拟盘观察"
-    elif risk_ok and rr_ok:
+    elif risk_ok and rr_ok and pos_ok and soft_stop < buy_price:
         verdict_level = "ok"
         verdict = "符合纪律，可纳入执行"
     else:
         verdict_level = "bad"
-        verdict = "亏损超预算" if not risk_ok else "扣费盈亏比偏低"
+        if min_lot_over_risk or not risk_ok:
+            verdict = "亏损超预算上限"
+        elif not pos_ok:
+            verdict = "仓位超上限"
+        else:
+            verdict = "扣费盈亏比偏低"
 
     return {
         "buy_price": round(buy_price, 2),
@@ -179,6 +259,7 @@ def calculate_position_plan(
         "shares": shares,
         "buy_amt": buy_amt,
         "pos_pct": pos_pct,
+        "total_pos_pct": total_pos_pct,
         "total_fee": total_fee_round,
         "fee_pct": fee_pct,
         "soft_net_loss": soft_net_loss,
@@ -188,6 +269,9 @@ def calculate_position_plan(
         "breakeven": breakeven,
         "risk_ok": risk_ok,
         "rr_ok": rr_ok,
+        "pos_ok": pos_ok,
+        "min_lot_over_risk": min_lot_over_risk,
+        "warnings": warnings,
         "market_level": market_level,
         "market_light": market_light,
         "market_blocked": market_blocked,
@@ -260,6 +344,9 @@ def compute_indicators(
         elif float_shares and float_shares > 0 and last.get("volume", 0) > 0:
             turnover = round((float(last["volume"]) / float(float_shares)) * 100.0, 2)
 
+    ma20_bias_pct = round((last["close"] / ma20 - 1.0) * 100.0, 2) if ma20 > 0 else 0.0
+    ma60_bias_pct = round((last["close"] / ma60 - 1.0) * 100.0, 2) if ma60 > 0 else 0.0
+
     return {
         "date": last["date"],
         "close": last["close"],
@@ -272,6 +359,8 @@ def compute_indicators(
         "ma10": ma10,
         "ma20": ma20,
         "ma60": ma60,
+        "ma20_bias_pct": ma20_bias_pct,
+        "ma60_bias_pct": ma60_bias_pct,
         "vol20_pct": vol20_pct,
         "amt20_yi": amt20_yi,
         "v_ratio": v_ratio,
@@ -286,7 +375,7 @@ def compute_indicators(
 
 
 def build_health_lights(code: str, ind: dict, fund: dict, plan: dict, market: dict, ann: dict | None = None) -> list[dict]:
-    """5 盏体检灯：大盘环境 / 基本面 / 压力空间 / 扣费盈亏比 / 公告排雷"""
+    """5 盏体检灯：大盘环境 / 基本面 / 均线与空间 / 扣费盈亏比 / 消息排雷"""
     # 1. Market
     m_color = market["level"]
     m_desc = f"{market['light']}（上证 {market['close']}）"
@@ -303,21 +392,31 @@ def build_health_lights(code: str, ind: dict, fund: dict, plan: dict, market: di
     else:
         f_color, f_desc = "red", f"经营现金流为负（{ocf:.1f}），注意质量风险"
 
-    # 3. Distance to resistance / chasing check
-    if ind["chg_pct"] > 3.5:
-        p_color, p_desc = "red", f"当日已涨 +{ind['chg_pct']:.2f}%，不宜追高"
+    # 3. Moving average trend + Distance to resistance / chasing check
+    close = ind["close"]
+    ma20 = ind["ma20"]
+    ma60 = ind["ma60"]
+    if ma60 > 0 and close < ma60:
+        p_color, p_desc = "red", f"跌破60日生命线(MA60 {ma60:.2f})，弱势趋势不宜抄底"
+    elif ind["chg_pct"] > 3.0:
+        p_color, p_desc = "red", f"当日已涨 +{ind['chg_pct']:.2f}%（超+3%红线），按方案0不宜追高"
+    elif ma20 > 0 and close < ma20 * 0.99:
+        p_color, p_desc = "yellow", f"跌破20日线(MA20 {ma20:.2f})，短线偏弱待重新站稳"
     elif ind["dist_to_high_pct"] < 2.0:
         p_color, p_desc = "yellow", f"距前高压力位仅 {ind['dist_to_high_pct']:.1f}%，空间偏窄"
     else:
-        p_color, p_desc = "green", f"距前高空间 {ind['dist_to_high_pct']:.1f}%，位置合理"
+        p_color, p_desc = "green", f"站稳MA20/MA60，距前高空间 {ind['dist_to_high_pct']:.1f}%，位置合理"
 
     # 4. Net Risk-Reward after fees
     if plan.get("market_blocked"):
-        r_color, r_desc = "red", f"大盘红灯禁止实盘新仓（扣费盈亏比 {plan['net_rr']}:1）"
-    elif plan["risk_ok"] and plan["rr_ok"]:
+        extra = f"；100股软止损亏{plan['soft_net_loss']:.0f}元超预算" if not plan["risk_ok"] else ""
+        r_color, r_desc = "red", f"大盘红灯禁实盘新仓（盈亏比 {plan['net_rr']}:1{extra}）"
+    elif plan["risk_ok"] and plan["rr_ok"] and plan.get("pos_ok", True):
         r_color, r_desc = "green", f"扣费盈亏比 {plan['net_rr']}:1，预估亏 {plan['soft_net_loss']}元"
     elif not plan["risk_ok"]:
         r_color, r_desc = "red", f"软止损净亏 {plan['soft_net_loss']}元，超预算上限"
+    elif not plan.get("pos_ok", True):
+        r_color, r_desc = "red", f"买后仓位超上限（单{plan['pos_pct']}%/总{plan.get('total_pos_pct', plan['pos_pct'])}%）"
     else:
         r_color, r_desc = "yellow", f"扣费盈亏比 {plan['net_rr']}:1，低于目标门槛"
 
@@ -334,7 +433,7 @@ def build_health_lights(code: str, ind: dict, fund: dict, plan: dict, market: di
     return [
         {"key": "market", "label": "大盘环境", "color": m_color, "desc": m_desc},
         {"key": "fundamental", "label": "基本面", "color": f_color, "desc": f_desc},
-        {"key": "position", "label": "位置与空间", "color": p_color, "desc": p_desc},
+        {"key": "position", "label": "均线与空间", "color": p_color, "desc": p_desc},
         {"key": "rr", "label": "扣费盈亏比", "color": r_color, "desc": r_desc},
         {"key": "news", "label": "消息排雷", "color": a_color, "desc": a_desc},
     ]
@@ -547,8 +646,8 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             is_mode_b = close > ind["hi20_prev"] and 1.2 <= ind["v_ratio"] <= 2.5
             if not (is_mode_a or is_mode_b):
                 continue
-            pattern_tag = "模式A·回踩20日收阳" if is_mode_a else "模式B·温和放量突破"
-            score = 80 - ind["vol20_pct"] * 5 + (5 if is_mode_b else 0)
+            pattern_tag = "模式A·低波回踩(主力)" if is_mode_a else "模式B·温和突破(辅)"
+            score = (88 if is_mode_a else 78) - ind["vol20_pct"] * 5
         elif strategy_id == "minervini_vcp":
             if ind["vcp_ratio"] > 0.85 or ind["ma20"] < ind["ma60"]:
                 continue

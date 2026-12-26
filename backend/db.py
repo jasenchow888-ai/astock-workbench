@@ -20,8 +20,8 @@ DEFAULT_SETTINGS = {
         "max_total_pos_pct": 80.0,
         "soft_stop_pct": 4.5,
         "hard_stop_pct": 7.5,
-        "target_pct": 8.0,
-        "default_hold_days": 5,
+        "target_pct": 10.0,
+        "default_hold_days": 20,
     },
     "notify": {
         "in_app_sound": True,
@@ -47,12 +47,12 @@ DEFAULT_SETTINGS = {
     },
     "schedule": {
         "auto_scan_enabled": False,
-        "auto_scan_time": "15:35",
+        "auto_scan_time": "16:30",
         "scan_interval_days": 1,
         "intraday_poll_seconds": 30,
         "morning_guard_enabled": True,
         "auto_start_monitor": True,
-        "near_alert_pct": 1.0,
+        "near_alert_pct": 0.5,
     },
     "ai": {
         "provider": "openai_compat",
@@ -73,38 +73,11 @@ DEFAULT_SETTINGS = {
 
 BUILTIN_STRATEGIES = [
     {
-        "id": "v1_ultrashort",
-        "name": "V1 超短缩量回踩企稳",
-        "tag": "震荡短线 · 2~7天",
-        "author": "我的 V1 方案",
-        "summary": "适合存量震荡市：重基本面排雷 + 活跃换手 + 上升趋势/突破后缩量回踩，不追当天大涨票。",
-        "is_builtin": 1,
-        "params": {
-            "min_price": 5.0,
-            "max_price": 45.0,
-            "min_amt20_yi": 1.0,
-            "min_turnover": 1.5,
-            "max_turnover": 8.0,
-            "max_day_chg": 3.0,
-            "min_day_chg": -4.0,
-            "require_ocf_pos": True,
-            "min_deduct_profit_yoy": 10.0,
-            "require_above_ma60": True,
-            "pullback_ma": 10,
-            "pullback_band_pct": 2.5,
-            "max_vol_ratio": 1.15,
-            "min_dist_to_high_pct": 2.0,
-            "max_vol20_pct": 4.2,
-            "min_rps": 0.0,
-            "max_results": 25,
-        },
-    },
-    {
         "id": "v2_slowbull",
         "name": "V2.1 低波慢牛波段",
-        "tag": "趋势波段 · 1~4周",
+        "tag": "推荐主力 · 1~4周",
         "author": "V2.1 稳健体系",
-        "summary": "适合大盘绿灯趋势期：20日线大于60日线、低波动慢牛回踩20日线收阳，或温和放量突破20日新高。",
+        "summary": "回测验证主力：大盘绿灯期优先做模式A（20日线>60日线低波回踩收阳），次日高开≤3%直接执行，尾盘确认软止损防洗盘。",
         "is_builtin": 1,
         "params": {
             "min_price": 5.0,
@@ -122,6 +95,33 @@ BUILTIN_STRATEGIES = [
             "max_vol_ratio": 2.5,
             "min_dist_to_high_pct": 0.0,
             "max_vol20_pct": 2.4,
+            "min_rps": 0.0,
+            "max_results": 25,
+        },
+    },
+    {
+        "id": "v1_ultrashort",
+        "name": "V1 超短缩量回踩企稳",
+        "tag": "震荡短线 · 2~7天",
+        "author": "我的 V1 方案",
+        "summary": "适合存量震荡市：重基本面排雷 + 活跃换手 + 上升趋势/突破后缩量回踩，不追当天大涨票（建议模拟盘验证）。",
+        "is_builtin": 1,
+        "params": {
+            "min_price": 5.0,
+            "max_price": 45.0,
+            "min_amt20_yi": 1.0,
+            "min_turnover": 1.5,
+            "max_turnover": 8.0,
+            "max_day_chg": 3.0,
+            "min_day_chg": -4.0,
+            "require_ocf_pos": True,
+            "min_deduct_profit_yoy": 10.0,
+            "require_above_ma60": True,
+            "pullback_ma": 10,
+            "pullback_band_pct": 2.5,
+            "max_vol_ratio": 1.15,
+            "min_dist_to_high_pct": 2.0,
+            "max_vol20_pct": 4.2,
             "min_rps": 0.0,
             "max_results": 25,
         },
@@ -258,7 +258,7 @@ def init_db():
                 soft_stop REAL DEFAULT 0,
                 hard_stop REAL DEFAULT 0,
                 target_price REAL DEFAULT 0,
-                planned_hold_days INTEGER DEFAULT 5,
+                planned_hold_days INTEGER DEFAULT 20,
                 buy_reason TEXT DEFAULT '',
                 emotion_score INTEGER DEFAULT 3,
                 sell_date TEXT DEFAULT '',
@@ -312,7 +312,7 @@ def init_db():
                 ("app_settings", json.dumps(DEFAULT_SETTINGS, ensure_ascii=False), now),
             )
 
-        # Seed builtin strategies if missing
+        # Seed builtin strategies if missing; refresh tag/summary on upgrade without overwriting user params
         for st in BUILTIN_STRATEGIES:
             exists = conn.execute("SELECT 1 FROM strategies WHERE id = ?", (st["id"],)).fetchone()
             if not exists:
@@ -331,6 +331,13 @@ def init_db():
                         json.dumps(st["params"], ensure_ascii=False),
                         now,
                     ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE strategies SET tag = ?, summary = ? WHERE id = ? AND is_builtin = 1
+                    """,
+                    (st["tag"], st["summary"], st["id"]),
                 )
 
         # Import initial holdings from sibling astock-monitor-v2/config.json if trades table is empty
@@ -355,7 +362,7 @@ def init_db():
                                     buy_date, buy_price, shares, buy_fee,
                                     soft_stop, hard_stop, target_price, planned_hold_days,
                                     buy_reason, emotion_score, created_at, updated_at
-                                ) VALUES (?, ?, 'open', 'v2_slowbull', 'V2.1 低波慢牛波段', ?, ?, ?, ?, ?, ?, ?, 7, '从 V2.1 配置自动同步的初始持仓', 3, ?, ?)
+                                ) VALUES (?, ?, 'open', 'v2_slowbull', 'V2.1 低波慢牛波段', ?, ?, ?, ?, ?, ?, ?, 20, '从 V2.1 配置自动同步的初始持仓', 3, ?, ?)
                                 """,
                                 (
                                     code,
@@ -366,7 +373,7 @@ def init_db():
                                     round(buy_fee, 2),
                                     round(cost * 0.955, 2),
                                     round(cost * 0.925, 2),
-                                    round(cost * 1.08, 2),
+                                    round(cost * 1.10, 2),
                                     now,
                                     now,
                                 ),
@@ -383,11 +390,11 @@ def init_db():
                                     code,
                                     name,
                                     round(cost * 0.96, 2),
-                                    round(cost * 1.08, 2),
+                                    round(cost * 1.10, 2),
                                     cost,
                                     round(cost * 0.955, 2),
                                     round(cost * 0.925, 2),
-                                    round(cost * 1.08, 2),
+                                    round(cost * 1.10, 2),
                                     now,
                                     now,
                                 ),
@@ -425,6 +432,26 @@ def save_settings(new_settings: dict) -> dict:
     return merged
 
 
+def get_meta(key: str, default: str = "") -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value_json FROM settings WHERE key = ?", (f"meta:{key}",)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except Exception:
+            return row["value_json"] or default
+
+
+def set_meta(key: str, value) -> None:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+            (f"meta:{key}", json.dumps(value, ensure_ascii=False), now),
+        )
+
+
 def list_strategies() -> list:
     with get_conn() as conn:
         rows = conn.execute(
@@ -432,8 +459,8 @@ def list_strategies() -> list:
             SELECT * FROM strategies
             ORDER BY
               CASE id
-                WHEN 'v1_ultrashort' THEN 1
-                WHEN 'v2_slowbull' THEN 2
+                WHEN 'v2_slowbull' THEN 1
+                WHEN 'v1_ultrashort' THEN 2
                 WHEN 'minervini_vcp' THEN 3
                 WHEN 'rps_leader_dip' THEN 4
                 ELSE 10

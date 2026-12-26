@@ -423,6 +423,11 @@ class AStockChart {
     const ma10 = this.ma.ma10?.[gIdx] ?? "-";
     const ma20 = this.ma.ma20?.[gIdx] ?? "-";
     const ma60 = this.ma.ma60?.[gIdx] ?? "-";
+    const biasTxt = (mv) => {
+      if (mv == null || mv === "-" || Number(mv) <= 0) return "";
+      const p = ((b.close / Number(mv) - 1) * 100).toFixed(1);
+      return `(${Number(p) >= 0 ? "+" : ""}${p}%)`;
+    };
     if (this.hudEl) {
       this.hudEl.innerHTML = `
         <span><b>${b.date}</b></span>
@@ -432,8 +437,8 @@ class AStockChart {
         <span>收 <b class="num ${chgCls}">${b.close.toFixed(2)} (${Number(chg) >= 0 ? "+" : ""}${chg}%)</b></span>
         <span style="color:#f59e0b">MA5:${ma5}</span>
         <span style="color:#2563eb">MA10:${ma10}</span>
-        <span style="color:#8b5cf6">MA20:${ma20}</span>
-        <span style="color:#10b981">MA60:${ma60}</span>
+        <span style="color:#8b5cf6">MA20:${ma20}${biasTxt(ma20)}</span>
+        <span style="color:#10b981">MA60:${ma60}${biasTxt(ma60)}</span>
       `;
     }
   }
@@ -457,6 +462,13 @@ class AStockChart {
     for (const p of pts) {
       maxDev = Math.max(maxDev, Math.abs(p.price - prevClose), Math.abs(p.vwap - prevClose));
       if (p.volume > maxV) maxV = p.volume;
+    }
+    // Include nearby buy/stop lines on intraday chart if within ±8% of prevClose
+    for (const pl of this.priceLines) {
+      const dev = Math.abs(pl.price - prevClose);
+      if (dev <= prevClose * 0.06 && (pl.label === "计划买价" || pl.label === "尾盘软止损")) {
+        maxDev = Math.max(maxDev, dev);
+      }
     }
     const maxP = prevClose + maxDev * 1.12;
     const minP = prevClose - maxDev * 1.12;
@@ -550,6 +562,41 @@ class AStockChart {
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
+
+    // Overlay calculator reference lines on intraday/5-day chart when in visible price band
+    const intraLines = this.priceLines
+      .filter((pl) => pl.price >= minP && pl.price <= maxP)
+      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: yOf(pl.price) }))
+      .sort((a, b) => a.y - b.y);
+    for (let i = 1; i < intraLines.length; i++) {
+      if (intraLines[i].tagY - intraLines[i - 1].tagY < 18) {
+        intraLines[i].tagY = intraLines[i - 1].tagY + 18;
+      }
+    }
+    for (const pl of intraLines) {
+      ctx.save();
+      ctx.strokeStyle = pl.color;
+      ctx.lineWidth = pl.bold ? 1.3 : 1.0;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(padL, pl.y);
+      ctx.lineTo(padL + plotW, pl.y);
+      ctx.stroke();
+      ctx.restore();
+
+      const tagText = `${pl.label} ${pl.price.toFixed(2)}`;
+      ctx.font = "600 10px sans-serif";
+      const tw = ctx.measureText(tagText).width + 8;
+      const tx = padL + plotW - tw - 4;
+      const ty = Math.min(padT + priceH - 9, Math.max(padT + 9, pl.tagY));
+      ctx.fillStyle = pl.color;
+      ctx.beginPath();
+      ctx.roundRect(tx, ty - 8, tw, 16, 4);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textAlign = "left";
+      ctx.fillText(tagText, tx + 4, ty + 3);
+    }
 
     // Minute Volume Bars
     const vw = Math.max(1.0, plotW / totalSlots - (isFiveDay ? 0.1 : 0.5));

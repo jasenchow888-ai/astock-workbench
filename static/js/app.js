@@ -6,7 +6,7 @@ const state = {
   overview: null,
   settings: null,
   strategies: [],
-  activeStrategyId: localStorage.getItem("astock_active_strategy_id") || "v1_ultrashort",
+  activeStrategyId: localStorage.getItem("astock_active_strategy_id") || "v2_slowbull",
   scanResult: null,
   batchRiskMap: {},
   watchlist: [],
@@ -642,11 +642,15 @@ function renderWatchlist() {
     return;
   }
   box.innerHTML = list
-    .map(
-      (w) => `
-      <div class="watch-item ${w.code === state.currentCode ? "active" : ""}" onclick="openStockChart('${w.code}')">
+    .map((w) => {
+      const openP = Number(w.open || 0);
+      const prevC = Number(w.prev_close || 0);
+      const openPct = openP > 0 && prevC > 0 ? ((openP / prevC - 1) * 100) : 0;
+      const highOpenVoid = w.status === "focus" && openPct > 3.0;
+      return `
+      <div class="watch-item ${w.code === state.currentCode ? "active" : ""}" style="${highOpenVoid ? "opacity:0.65" : ""}" onclick="openStockChart('${w.code}')">
         <div>
-          <div style="font-weight:600;font-size:13px">${esc(w.name)} ${w.status === "focus" ? "★" : ""}</div>
+          <div style="font-weight:600;font-size:13px">${esc(w.name)} ${w.status === "focus" ? "★" : ""} ${highOpenVoid ? `<span class="badge badge-red" style="font-size:10px;padding:1px 5px">高开+${openPct.toFixed(1)}%弃</span>` : ""}</div>
           <div class="num muted" style="font-size:11px">${w.code} · ${esc(w.sector || "主板")}</div>
         </div>
         <div style="display:flex;align-items:center;gap:6px">
@@ -656,8 +660,8 @@ function renderWatchlist() {
           </div>
           ${w.status !== "holding" ? `<button class="btn btn-sm" style="height:22px;padding:0 5px;border:none;color:var(--text-muted)" title="移出观察池" onclick="removeWatchItem(event,'${w.code}','${esc(w.name)}')">×</button>` : ""}
         </div>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 }
 
@@ -982,14 +986,33 @@ async function recalculateAndDrawLines() {
   state.lastCalcResult = res;
 
   const blocked = !!res.market_blocked;
-  const ok = !blocked && res.risk_ok && res.rr_ok;
+  const ok = !blocked && res.risk_ok && res.rr_ok && (res.pos_ok !== false);
   $("calcVerdictBox").className = `verdict-box ${ok ? "ok" : "bad"}`;
   $("calcVerdictText").textContent = res.verdict;
   $("calcVerdictText").style.color = blocked ? "#991b1b" : "";
   $("calcRrText").textContent = `${res.net_rr}:1`;
   $("calcRrText").className = `num ${ok ? "down" : "up"}`;
 
-  $("mBuyAmt").textContent = `${res.buy_amt.toFixed(0)}元 (${res.pos_pct}%)`;
+  const warnBox = $("calcWarningsBox");
+  if (warnBox) {
+    const warns = res.warnings || [];
+    if (warns.length) {
+      warnBox.style.display = "block";
+      warnBox.innerHTML = warns.map((w) => `<div>⚠ ${esc(w)}</div>`).join("");
+    } else {
+      warnBox.style.display = "none";
+      warnBox.innerHTML = "";
+    }
+  }
+
+  const realBtn = $("btnBoughtRealFromCalc");
+  if (realBtn) {
+    realBtn.textContent = blocked ? "红灯禁实盘（慎点）" : "记入实盘日记";
+    realBtn.style.opacity = blocked ? "0.62" : "1";
+  }
+
+  const totPct = res.total_pos_pct != null ? res.total_pos_pct : res.pos_pct;
+  $("mBuyAmt").textContent = `${res.buy_amt.toFixed(0)}元 (${res.pos_pct}% / 总${totPct}%)`;
   $("mTotalFee").textContent = `${res.total_fee.toFixed(1)}元 (${res.fee_pct}%)`;
   $("mSoftLoss").textContent = `-${res.soft_net_loss.toFixed(0)} / -${res.hard_net_loss.toFixed(0)}元`;
   $("mTargetProfit").textContent = `+${res.target_net_profit.toFixed(0)}元 (保本${res.breakeven})`;
@@ -1177,6 +1200,8 @@ window.openBuyModal = async function (prefill = null) {
     $("b_target").value = "";
     $("b_strategy").value = state.activeStrategyId;
   }
+  const defHoldDays = state.settings?.account?.default_hold_days ?? 20;
+  if ($("b_hold_days")) $("b_hold_days").value = (prefill && prefill.planned_hold_days) || defHoldDays;
   $("b_reason").value = "";
   openModal("buyModalBackdrop");
 };
@@ -1244,7 +1269,7 @@ async function loadSettingsPage() {
   $("s_poll_seconds").value = sch.intraday_poll_seconds ?? 30;
   $("s_auto_start_monitor").checked = sch.auto_start_monitor !== false;
   $("s_auto_scan_enabled").checked = !!sch.auto_scan_enabled;
-  $("s_auto_scan_time").value = sch.auto_scan_time || "15:35";
+  $("s_auto_scan_time").value = sch.auto_scan_time || "16:30";
   syncNotifyQuickPanel();
   loadDataInventory();
 }
@@ -1364,12 +1389,13 @@ async function applyAlertScene(scene) {
   const hasDing = !!(n.dingtalk_webhook || "").trim();
   const hasFeishu = !!(n.feishu_webhook || "").trim();
   const hasEmail = !!((n.email?.sender || "").trim() && (n.email?.auth_code || "").trim() && (n.email?.receiver || "").trim());
+  const hasAnyMobile = hasDing || hasFeishu || hasEmail;
 
   let patch;
   let msg = "";
   if (scene === "work") {
-    // 上班摸鱼：关闭电脑弹窗与语音；优先仅开钉钉，若未配钉钉则开已配的其他手机通道
-    const useDing = hasDing || (!hasFeishu && !hasEmail);
+    // 上班摸鱼：关闭电脑弹窗与语音；优先开启已配置的单个手机通道
+    const useDing = hasDing || !hasAnyMobile;
     const useFeishu = !hasDing && hasFeishu;
     const useEmail = !hasDing && !hasFeishu && hasEmail;
     patch = {
@@ -1380,7 +1406,9 @@ async function applyAlertScene(scene) {
       email: { ...(n.email || {}), enabled: useEmail },
     };
     const chLabel = useDing ? "钉钉" : useFeishu ? "飞书" : "QQ邮箱";
-    msg = `已切至【上班摸鱼】：仅开 ${chLabel} 手机静默推送，已关闭电脑弹窗与语音`;
+    msg = hasAnyMobile
+      ? `已切至【上班摸鱼】：仅开 ${chLabel} 手机静默推送，已关闭电脑弹窗与语音`
+      : "已切至【上班摸鱼】，但你尚未配置钉钉/飞书/QQ邮箱密钥，请先去「设置与 AI」填写并测试";
   } else if (scene === "home") {
     // 在家盯盘：开启桌面弹窗 + 语音播报(TTS)，关闭手机推送免打扰
     patch = {
@@ -1392,15 +1420,21 @@ async function applyAlertScene(scene) {
     };
     msg = "已切至【在家盯盘】：已开启电脑桌面弹窗 + 中文语音播报(TTS)";
   } else {
-    // 外出模式：仅开钉钉，关闭电脑弹窗与语音
+    // 外出模式：关闭电脑弹窗与语音，自动开启所有已配置好的手机通道（避免误勾空通道收不到提醒）
+    const useDing = hasDing || !hasAnyMobile;
+    const useFeishu = hasFeishu;
+    const useEmail = hasEmail;
     patch = {
       desktop_popup: false,
       voice_tts: false,
-      dingtalk_enabled: true,
-      feishu_enabled: false,
-      email: { ...(n.email || {}), enabled: false },
+      dingtalk_enabled: useDing,
+      feishu_enabled: useFeishu,
+      email: { ...(n.email || {}), enabled: useEmail },
     };
-    msg = "已切至【外出模式】：仅开钉钉推送，已关闭电脑弹窗与语音";
+    const activeNames = [useDing && hasDing ? "钉钉" : "", useFeishu ? "飞书" : "", useEmail ? "QQ邮箱" : ""].filter(Boolean);
+    msg = hasAnyMobile
+      ? `已切至【外出模式】：已开启 ${activeNames.join("+")} 手机推送，已关闭电脑弹窗与语音`
+      : "已切至【外出模式】，但尚未填写任何手机推送地址，请先去「设置与 AI」填入 QQ 邮箱或钉钉 Webhook 并测试";
   }
   await saveQuickNotifyFromPanel(patch, msg);
   // 保持场景按钮视觉准确
@@ -1931,6 +1965,19 @@ function bindEvents() {
   });
 
   $("btnCalcAutoFill").addEventListener("click", () => openStockChart(state.currentCode));
+  if ($("btnApplyResistanceTarget")) {
+    $("btnApplyResistanceTarget").addEventListener("click", () => {
+      const res = Number(state.currentDetail?.indicators?.resistance || 0);
+      if (res > 0) {
+        $("calcTargetPrice").value = (res * 0.99).toFixed(2);
+        recalculateAndDrawLines();
+        scheduleWatchlistPlanSync();
+        toast(`已按前高压力位(${res.toFixed(2)}) × 0.99 填入目标止盈价`);
+      } else {
+        toast("当前标的暂无前高压力位数据");
+      }
+    });
+  }
   $("btnApplyRecShares").addEventListener("click", () => {
     if (state.lastCalcResult) {
       $("calcShares").value = state.lastCalcResult.rec_shares;
@@ -2120,8 +2167,8 @@ function bindEvents() {
           min_commission_5: $("s_min_commission_5").checked,
           soft_stop_pct: Number($("s_soft_stop_pct").value || 4.5),
           hard_stop_pct: Number($("s_hard_stop_pct").value || 7.5),
-          target_pct: Number($("s_target_pct").value || 8.0),
-          default_hold_days: Number($("s_default_hold_days").value || 5),
+          target_pct: Number($("s_target_pct").value || 10.0),
+          default_hold_days: Number($("s_default_hold_days").value || 20),
         },
       },
     });

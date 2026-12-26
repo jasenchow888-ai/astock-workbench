@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.5.0</title>
+  <title>A股一体化选股与盯盘工作台 v1.6.0</title>
   <meta name="description" content="浅色清爽的个人A股选股、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.5.0 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.6.0 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -364,7 +364,7 @@
                 <div class="aq-scenes">
                   <button type="button" class="aq-scene-btn" data-scene="work" title="仅开钉钉/已配手机通道，关闭电脑弹窗与语音">上班摸鱼</button>
                   <button type="button" class="aq-scene-btn" data-scene="home" title="开启电脑桌面弹窗 + 语音播报(TTS)">在家盯盘</button>
-                  <button type="button" class="aq-scene-btn" data-scene="away" title="仅开钉钉推送，关闭电脑弹窗与语音">外出模式</button>
+                  <button type="button" class="aq-scene-btn" data-scene="away" title="仅开已配置的手机推送（QQ邮箱/飞书/钉钉），关闭电脑弹窗与语音">外出模式</button>
                 </div>
 
                 <!-- 电脑端独立开关 -->
@@ -396,7 +396,7 @@
                 </div>
 
                 <div class="aq-rule-hint">
-                  仅对重点盯盘与持仓股播报 4 关键价位：接近买点(≤0.5%)、到达买点、止盈(+6%/目标)、止损(软/硬)。
+                  硬止损(-7.5%)全天即报；软止损/破MA5仅尾盘 14:40–14:57 确认防洗盘；高开&gt;3%自动作废；大盘红转绿自动通知。
                 </div>
               </div>
             </div>
@@ -508,6 +508,8 @@
                 </div>
               </div>
 
+              <div id="calcWarningsBox" style="display:none;margin:-2px 0 8px;padding:7px 9px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:11.5px;line-height:1.5"></div>
+
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
                 <div class="field">
                   <label>最多能亏 (元)</label>
@@ -526,7 +528,7 @@
                   <input id="calcHardStop" type="number" step="0.01" />
                 </div>
                 <div class="field">
-                  <label>目标止盈价</label>
+                  <label>目标止盈价 <button id="btnApplyResistanceTarget" type="button" class="btn btn-sm" style="height:20px;padding:0 6px;margin-left:auto" title="一键填入前高压力位×0.99，避免目标价画穿压力位">前高</button></label>
                   <input id="calcTargetPrice" type="number" step="0.01" />
                 </div>
                 <div class="field">
@@ -537,7 +539,7 @@
 
               <div class="calc-metrics">
                 <div class="mini-metric">
-                  <div class="k">买入金额 / 占总仓</div>
+                  <div class="k">买入金额 / 单仓与总仓</div>
                   <div id="mBuyAmt" class="v num">--</div>
                 </div>
                 <div class="mini-metric">
@@ -553,7 +555,7 @@
                   <div id="mTargetProfit" class="v num down">--</div>
                 </div>
                 <div class="mini-metric">
-                  <div class="k">V2.1 +6% 移动止盈启动价 <span class="tip" data-tip="按计划买价 × 1.06 测算：浮盈达 +6% 后启动移动止盈保护，防止盈利变亏损。">?</span></div>
+                  <div class="k">V2.1 +6% 移动止盈启动价 <span class="tip" data-tip="按计划买价 × 1.06 测算：浮盈达 +6% 后启动移动止盈保护，尾盘跌破 MA5 止盈。">?</span></div>
                   <div id="mTrailStart" class="v num" style="color:#6d28d9">--</div>
                 </div>
                 <div class="mini-metric">
@@ -834,9 +836,10 @@
                   <span>启动工作台即自动开启盘中盯盘（锁屏/熄屏照常后台跑，只需在 Windows 电源设置里把「睡眠」设为从不）</span>
                 </label>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-                  <div style="display:flex;align-items:center;gap:8px">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                     <label style="font-size:13px"><input id="s_auto_scan_enabled" type="checkbox" /> 工作日自动启动时间</label>
-                    <input id="s_auto_scan_time" type="time" value="15:35" style="padding:4px 8px;border:1px solid var(--border-strong);border-radius:6px" />
+                    <input id="s_auto_scan_time" type="time" value="16:30" style="padding:4px 8px;border:1px solid var(--border-strong);border-radius:6px" />
+                    <span class="muted" style="font-size:11.5px">建议 16:15–16:30（确保收盘日线校准完）</span>
                   </div>
                   <div style="display:flex;gap:8px">
                     <button id="btnApplySchedule" class="btn btn-sm">写入定时任务</button>
@@ -904,7 +907,7 @@
           <div class="field"><label>尾盘软止损价（留空按默认自动算）</label><input id="b_soft_stop" type="number" step="0.01" /></div>
           <div class="field"><label>盘中硬止损价（留空按默认自动算）</label><input id="b_hard_stop" type="number" step="0.01" /></div>
           <div class="field"><label>目标止盈价（留空按默认自动算）</label><input id="b_target" type="number" step="0.01" /></div>
-          <div class="field"><label>计划持有天数</label><input id="b_hold_days" type="number" value="5" /></div>
+          <div class="field"><label>计划持有天数</label><input id="b_hold_days" type="number" value="20" /></div>
         </div>
         <div class="field" style="margin-top:10px">
           <label>买入理由（方便晚上复盘对照逻辑有没有变坏）</label>

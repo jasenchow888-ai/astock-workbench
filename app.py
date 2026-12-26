@@ -78,7 +78,7 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.5.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.6.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -96,7 +96,7 @@ def _on_startup():
     init_db()
     if not get_latest_scan():
         try:
-            run_strategy_scan("v1_ultrashort")
+            run_strategy_scan("v2_slowbull")
         except Exception:
             pass
     try:
@@ -323,6 +323,8 @@ def api_get_watchlist(status: str | None = None):
             {
                 **it,
                 "price": q.get("price", it["buy_plan_price"] or 0),
+                "open": q.get("open", 0),
+                "prev_close": q.get("prev_close", 0),
                 "chg_pct": q.get("chg_pct", 0.0),
                 "vwap": q.get("vwap", 0.0),
                 "turnover": q.get("turnover"),
@@ -616,7 +618,7 @@ def api_import_backup(payload: dict):
 @app.post("/api/schedule/windows")
 def api_windows_schedule(payload: dict):
     enabled = bool(payload.get("enabled", False))
-    scan_time = str(payload.get("time") or "15:35")
+    scan_time = str(payload.get("time") or "16:30")
     save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
     if not sys.platform.startswith("win"):
         return {
