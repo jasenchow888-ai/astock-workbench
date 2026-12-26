@@ -83,8 +83,8 @@ def get_market_thermometer() -> dict:
     else:
         light = "红灯"
         level = "red"
-        mode_suggest = "建议策略：防守轻仓 / 空仓观望"
-        advice = "上证跌破 20 日与 60 日线，弱势环境下超短线易遭隔日低开闷杀，优先管好持仓、少开新仓。"
+        mode_suggest = "建议策略：全部策略防守观望（暂停实盘新开仓）"
+        advice = "上证跌破 20 日与 60 日线，所有策略（V1 / V2.1 / VCP / RPS）统一进入防守状态：暂停实盘新开仓，优先管好现有持仓，仅可做模拟盘测试。"
 
     session = get_market_session_info()
     return {
@@ -200,8 +200,9 @@ def compute_indicators(
     bars: list[dict],
     float_shares: float | None = None,
     live_turnover: float | None = None,
+    live_v_ratio: float | None = None,
 ) -> dict:
-    """计算单只股票所有技术指标与关键价位（换手率仅使用真实行情/流通股本，严禁公式估算）"""
+    """计算单只股票所有技术指标与关键价位（换手率与量比均采用真实官方口径，严禁公式估算）"""
     closes = [b["close"] for b in bars]
     highs = [b["high"] for b in bars]
     lows = [b["low"] for b in bars]
@@ -216,8 +217,13 @@ def compute_indicators(
     ma60 = round(_sma(closes, 60), 2)
     vol20_pct = round(_std_pct_change(closes, 20), 2)
     amt20_yi = round((sum(amts[-20:]) / min(len(amts), 20)) / 1e8, 2)
-    v20 = sum(vols[-20:]) / min(len(vols), 20)
-    v_ratio = round(last["volume"] / v20, 2) if v20 > 0 else 1.0
+    # 统一采用 A 股券商标准量比口径：优先腾讯实时官方量比，其次当日量 ÷ 前 5 日均量
+    if live_v_ratio is not None and live_v_ratio > 0:
+        v_ratio = round(float(live_v_ratio), 2)
+    else:
+        prev5_vols = vols[-6:-1] if len(vols) >= 6 else vols[:-1]
+        avg5 = (sum(prev5_vols) / len(prev5_vols)) if prev5_vols else (vols[-1] if vols else 0)
+        v_ratio = round(last["volume"] / avg5, 2) if avg5 > 0 else 1.0
     chg_pct = round((last["close"] / prev["close"] - 1.0) * 100.0, 2) if prev["close"] > 0 else 0.0
     body_pct = round((last["close"] / last["open"] - 1.0) * 100.0, 2) if last["open"] > 0 else 0.0
 
@@ -345,6 +351,7 @@ def get_stock_detail(code: str, with_announcements: bool = False, period: str = 
     float_map = load_float_shares_map()
     live_q = fetch_realtime_quotes([c]).get(c, {})
     live_turn = live_q.get("turnover") if live_q.get("is_live") else None
+    live_vr = live_q.get("v_ratio") if live_q.get("is_live") else None
     fs = live_q.get("float_shares") or float_map.get(c)
 
     # Stitch live trading bar onto daily K-line so intraday chart is always real-time!
@@ -375,7 +382,7 @@ def get_stock_detail(code: str, with_announcements: bool = False, period: str = 
 
     meta = u_map.get(c, {"code": c, "name": live_q.get("name") or c, "sector": "沪深主板"})
     fund = f_map.get(c, {"ocf": None, "deduct_yoy": None, "pe": None, "sector": meta.get("sector", "沪深主板")})
-    ind = compute_indicators(daily_bars, float_shares=fs, live_turnover=live_turn)
+    ind = compute_indicators(daily_bars, float_shares=fs, live_turnover=live_turn, live_v_ratio=live_vr)
     market = get_market_thermometer()
     acct = get_settings()["account"]
 

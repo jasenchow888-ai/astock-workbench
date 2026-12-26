@@ -26,6 +26,8 @@ DEFAULT_SETTINGS = {
     "notify": {
         "in_app_sound": True,
         "desktop_popup": True,
+        "voice_tts": True,
+        "cooldown_mode": "30m",  # 30m (30分钟冷却) | daily (当日仅提醒1次)
         "feishu_enabled": False,
         "feishu_webhook": "",
         "feishu_secret": "",
@@ -425,7 +427,20 @@ def save_settings(new_settings: dict) -> dict:
 
 def list_strategies() -> list:
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM strategies ORDER BY is_builtin DESC, updated_at DESC").fetchall()
+        rows = conn.execute(
+            """
+            SELECT * FROM strategies
+            ORDER BY
+              CASE id
+                WHEN 'v1_ultrashort' THEN 1
+                WHEN 'v2_slowbull' THEN 2
+                WHEN 'minervini_vcp' THEN 3
+                WHEN 'rps_leader_dip' THEN 4
+                ELSE 10
+              END,
+              updated_at DESC
+            """
+        ).fetchall()
         out = []
         for r in rows:
             out.append(

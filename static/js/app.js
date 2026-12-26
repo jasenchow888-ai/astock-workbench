@@ -6,7 +6,7 @@ const state = {
   overview: null,
   settings: null,
   strategies: [],
-  activeStrategyId: "v1_ultrashort",
+  activeStrategyId: localStorage.getItem("astock_active_strategy_id") || "v1_ultrashort",
   scanResult: null,
   batchRiskMap: {},
   watchlist: [],
@@ -446,6 +446,9 @@ function renderStrategyCards() {
 
 window.selectStrategy = function (id) {
   state.activeStrategyId = id;
+  try {
+    localStorage.setItem("astock_active_strategy_id", id);
+  } catch (_) {}
   renderStrategyCards();
   fillStrategyParamsForm();
 };
@@ -704,6 +707,17 @@ function renderQuoteHeaderAndOrderbook(ob) {
   $("qsAmount").textContent = q.amount_yi > 0 ? `${Number(q.amount_yi).toFixed(2)}亿` : "--";
   $("qsFloatCap").textContent = q.float_cap_yi != null ? `${Number(q.float_cap_yi).toFixed(1)}亿` : "--";
   $("qsPe").textContent = q.pe_ttm != null ? Number(q.pe_ttm).toFixed(2) : "--";
+
+  // 统一顶部栏与右下角卡片的真实换手率 / 量比口径
+  if (state.currentDetail?.indicators && state.currentDetail.code === ob.code) {
+    if (q.turnover != null && q.turnover > 0) state.currentDetail.indicators.turnover = Number(q.turnover);
+    if (q.v_ratio != null && q.v_ratio > 0) state.currentDetail.indicators.v_ratio = Number(q.v_ratio);
+    if ($("mRealTurnover")) {
+      const ind = state.currentDetail.indicators;
+      const vrText = ind.v_ratio != null ? Number(ind.v_ratio).toFixed(2) : "--";
+      $("mRealTurnover").textContent = `${fmtTurnover(ind.turnover)} / ${vrText}`;
+    }
+  }
 
   // Live refresh badge
   const isOpen = !!state.overview?.market?.session?.is_open;
@@ -986,7 +1000,8 @@ async function recalculateAndDrawLines() {
   }
   const ind = state.currentDetail?.indicators || {};
   if ($("mRealTurnover")) {
-    $("mRealTurnover").textContent = `${fmtTurnover(ind.turnover)} / ${ind.v_ratio ?? "--"}`;
+    const vrText = ind.v_ratio != null ? Number(ind.v_ratio).toFixed(2) : "--";
+    $("mRealTurnover").textContent = `${fmtTurnover(ind.turnover)} / ${vrText}`;
   }
 
   // Sync horizontal reference lines directly onto K-line chart!
@@ -1014,7 +1029,7 @@ function switchJournalLedger(acctType) {
   $("btnLedgerPaper").classList.toggle("active", isPaper);
   $("paperProgressBadge").style.display = isPaper ? "inline-flex" : "none";
   $("journalLedgerHint").style.display = isPaper ? "none" : "inline";
-  $("btnAddJournalTrade").textContent = isPaper ? "+ 记录一笔模拟盘测试" : "+ 记录一笔实盘买入";
+  $("btnAddJournalTrade").textContent = isPaper ? "+ 记录一笔模拟盘买入" : "+ 记录一笔实盘买入";
   $("btnAddJournalTrade").className = isPaper ? "btn btn-amber" : "btn btn-primary";
   $("btnExportJournalCsv").href = `/api/trades/export-csv?account_type=${state.journalAccountType}`;
   $("jLabelTotalPnl").textContent = isPaper ? "累计平仓净盈亏（模拟盘）" : "累计平仓净盈亏（实盘）";
@@ -1130,14 +1145,19 @@ window.openBuyModal = async function (prefill = null) {
   const acctType = (prefill && prefill.account_type === "paper") ? "paper" : "real";
   const isPaper = acctType === "paper";
   $("b_account_type").value = acctType;
-  $("buyModalTitle").textContent = isPaper ? "记录一笔模拟盘测试" : "记录一笔实盘买入";
+  $("buyModalTitle").textContent = isPaper ? "记录一笔模拟盘买入（支持补录历史单）" : "记录一笔实盘买入";
   $("buyModalLedgerBadge").className = `badge ${isPaper ? "badge-yellow" : "badge-blue"}`;
   $("buyModalLedgerBadge").textContent = isPaper ? "模拟盘账本（独立统计）" : "实盘账本";
+  if ($("buyModalPaperHint")) $("buyModalPaperHint").style.display = isPaper ? "block" : "none";
   $("btnConfirmBuy").textContent = isPaper ? "确认记入模拟盘" : "确认记入实盘日记";
   $("btnConfirmBuy").className = isPaper ? "btn btn-amber" : "btn btn-primary";
 
-  $("b_strategy").innerHTML = state.strategies.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
-  $("b_date").value = new Date().toISOString().slice(0, 10);
+  const hasCustomShort = state.strategies.some((s) => s.id === "custom_ultrashort");
+  const extraOpts = hasCustomShort ? "" : `<option value="custom_ultrashort">自定义超短</option>`;
+  $("b_strategy").innerHTML = state.strategies.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("") + extraOpts;
+  const todayIso = new Date().toISOString().slice(0, 10);
+  $("b_date").max = todayIso;
+  $("b_date").value = (prefill && prefill.buy_date) || todayIso;
   if (prefill) {
     $("b_code").value = prefill.code || "";
     $("b_name").value = prefill.name || "";
@@ -1202,7 +1222,10 @@ async function loadSettingsPage() {
   $("s_gemini_model").value = ai.gemini_model || "gemini-2.5-flash";
   toggleAiProviderUI();
 
-  const n = state.settings.notify;
+  const n = state.settings.notify || {};
+  if ($("s_desktop_popup")) $("s_desktop_popup").checked = n.desktop_popup !== false;
+  if ($("s_voice_tts")) $("s_voice_tts").checked = n.voice_tts !== false;
+  if ($("s_cooldown_mode")) $("s_cooldown_mode").value = n.cooldown_mode || "30m";
   $("s_feishu_enabled").checked = !!n.feishu_enabled;
   $("s_feishu_webhook").value = n.feishu_webhook || "";
   $("s_feishu_secret").value = n.feishu_secret || "";
@@ -1217,12 +1240,173 @@ async function loadSettingsPage() {
   $("s_email_receiver").value = n.email?.receiver || "";
 
   const sch = state.settings.schedule || {};
-  $("s_near_alert_pct").value = sch.near_alert_pct ?? 1.0;
+  $("s_near_alert_pct").value = sch.near_alert_pct ?? 0.5;
   $("s_poll_seconds").value = sch.intraday_poll_seconds ?? 30;
   $("s_auto_start_monitor").checked = sch.auto_start_monitor !== false;
   $("s_auto_scan_enabled").checked = !!sch.auto_scan_enabled;
   $("s_auto_scan_time").value = sch.auto_scan_time || "15:35";
+  syncNotifyQuickPanel();
   loadDataInventory();
+}
+
+// ---------------- 提醒渠道快捷面板 + 桌面弹窗 + 中文语音播报(TTS) ----------------
+function syncNotifyQuickPanel() {
+  const n = state.settings?.notify || {};
+  const desk = n.desktop_popup !== false;
+  const tts = n.voice_tts !== false;
+  const ding = !!n.dingtalk_enabled;
+  const feishu = !!n.feishu_enabled;
+  const email = !!n.email?.enabled;
+  const cd = n.cooldown_mode || "30m";
+
+  if ($("q_desktop_popup")) $("q_desktop_popup").checked = desk;
+  if ($("q_voice_tts")) $("q_voice_tts").checked = tts;
+  if ($("q_dingtalk_enabled")) $("q_dingtalk_enabled").checked = ding;
+  if ($("q_feishu_enabled")) $("q_feishu_enabled").checked = feishu;
+  if ($("q_email_enabled")) $("q_email_enabled").checked = email;
+  if ($("q_cooldown_mode")) $("q_cooldown_mode").value = cd;
+
+  // 同步回设置页的对应复选框（保持双向一致）
+  if ($("s_desktop_popup")) $("s_desktop_popup").checked = desk;
+  if ($("s_voice_tts")) $("s_voice_tts").checked = tts;
+  if ($("s_cooldown_mode")) $("s_cooldown_mode").value = cd;
+  if ($("s_dingtalk_enabled")) $("s_dingtalk_enabled").checked = ding;
+  if ($("s_feishu_enabled")) $("s_feishu_enabled").checked = feishu;
+  if ($("s_email_enabled")) $("s_email_enabled").checked = email;
+
+  // 高亮匹配的一键场景按钮
+  let activeScene = "";
+  if (desk && tts && !ding && !feishu && !email) {
+    activeScene = "home";
+  } else if (!desk && !tts && ding && !feishu && !email) {
+    activeScene = "away";
+  } else if (!desk && !tts && (ding || feishu || email)) {
+    activeScene = "work";
+  }
+  document.querySelectorAll(".aq-scene-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.scene === activeScene);
+  });
+}
+
+function requestDesktopNotifPermissionIfNeeded() {
+  try {
+    if ("Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission().catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function speakChineseAlert(text) {
+  try {
+    if (!("speechSynthesis" in window) || !text) return;
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(String(text));
+    u.lang = "zh-CN";
+    u.rate = 1.05;
+    u.volume = 1.0;
+    const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+    const zh = voices.find((v) => /zh|cmn|chinese/i.test(v.lang || ""));
+    if (zh) u.voice = zh;
+    window.speechSynthesis.speak(u);
+  } catch (_) {}
+}
+
+function showDesktopAlert(title, body) {
+  toast(`🔔 ${title}：${body}`);
+  try {
+    if ("Notification" in window && Notification.permission === "granted") {
+      new Notification(`【A股工作台】${title}`, { body, silent: true });
+    }
+  } catch (_) {}
+}
+
+function deliverLocalAlert(al) {
+  if (!al) return;
+  const n = state.settings?.notify || {};
+  const desk = n.desktop_popup !== false;
+  const tts = n.voice_tts !== false;
+  const title = al.title || "关键价位提醒";
+  const body = al.message || `${al.name || ""}(${al.code || ""})`;
+  if (desk) {
+    showDesktopAlert(title, body);
+  }
+  if (tts) {
+    playAlertChime();
+    speakChineseAlert(body);
+  }
+}
+
+async function saveQuickNotifyFromPanel(customPatch = null, feedbackMsg = "") {
+  const n = state.settings?.notify || {};
+  const patch = customPatch || {
+    desktop_popup: $("q_desktop_popup").checked,
+    voice_tts: $("q_voice_tts").checked,
+    dingtalk_enabled: $("q_dingtalk_enabled").checked,
+    feishu_enabled: $("q_feishu_enabled").checked,
+    cooldown_mode: $("q_cooldown_mode").value || "30m",
+    email: {
+      ...(n.email || {}),
+      enabled: $("q_email_enabled").checked,
+    },
+  };
+  if (patch.desktop_popup) requestDesktopNotifPermissionIfNeeded();
+  const res = await api("/api/settings", {
+    method: "PUT",
+    body: { notify: patch },
+  });
+  state.settings = res.settings;
+  syncNotifyQuickPanel();
+  if (feedbackMsg) toast(feedbackMsg);
+}
+
+async function applyAlertScene(scene) {
+  const n = state.settings?.notify || {};
+  const hasDing = !!(n.dingtalk_webhook || "").trim();
+  const hasFeishu = !!(n.feishu_webhook || "").trim();
+  const hasEmail = !!((n.email?.sender || "").trim() && (n.email?.auth_code || "").trim() && (n.email?.receiver || "").trim());
+
+  let patch;
+  let msg = "";
+  if (scene === "work") {
+    // 上班摸鱼：关闭电脑弹窗与语音；优先仅开钉钉，若未配钉钉则开已配的其他手机通道
+    const useDing = hasDing || (!hasFeishu && !hasEmail);
+    const useFeishu = !hasDing && hasFeishu;
+    const useEmail = !hasDing && !hasFeishu && hasEmail;
+    patch = {
+      desktop_popup: false,
+      voice_tts: false,
+      dingtalk_enabled: useDing,
+      feishu_enabled: useFeishu,
+      email: { ...(n.email || {}), enabled: useEmail },
+    };
+    const chLabel = useDing ? "钉钉" : useFeishu ? "飞书" : "QQ邮箱";
+    msg = `已切至【上班摸鱼】：仅开 ${chLabel} 手机静默推送，已关闭电脑弹窗与语音`;
+  } else if (scene === "home") {
+    // 在家盯盘：开启桌面弹窗 + 语音播报(TTS)，关闭手机推送免打扰
+    patch = {
+      desktop_popup: true,
+      voice_tts: true,
+      dingtalk_enabled: false,
+      feishu_enabled: false,
+      email: { ...(n.email || {}), enabled: false },
+    };
+    msg = "已切至【在家盯盘】：已开启电脑桌面弹窗 + 中文语音播报(TTS)";
+  } else {
+    // 外出模式：仅开钉钉，关闭电脑弹窗与语音
+    patch = {
+      desktop_popup: false,
+      voice_tts: false,
+      dingtalk_enabled: true,
+      feishu_enabled: false,
+      email: { ...(n.email || {}), enabled: false },
+    };
+    msg = "已切至【外出模式】：仅开钉钉推送，已关闭电脑弹窗与语音";
+  }
+  await saveQuickNotifyFromPanel(patch, msg);
+  // 保持场景按钮视觉准确
+  document.querySelectorAll(".aq-scene-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.scene === scene);
+  });
 }
 
 function toggleAiProviderUI() {
@@ -1523,18 +1707,36 @@ function bindEvents() {
   $("btnSaveStrategyParams").addEventListener("click", async () => {
     const st = state.strategies.find((s) => s.id === state.activeStrategyId);
     if (!st) return;
-    const saved = await api("/api/strategies", {
-      method: "POST",
-      body: { ...st, params: collectStrategyParamsFromForm() },
-    });
-    if (saved?.strategy) {
-      const idx = state.strategies.findIndex((s) => s.id === saved.strategy.id);
-      if (idx >= 0) state.strategies[idx] = saved.strategy;
-      else state.strategies.push(saved.strategy);
+    const btn = $("btnSaveStrategyParams");
+    const prevTxt = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "保存中...";
+    try {
+      const payloadParams = collectStrategyParamsFromForm();
+      const saved = await api("/api/strategies", {
+        method: "POST",
+        body: { ...st, params: payloadParams },
+      });
+      // 二次从本地 SQLite 回读确认已真正持久化
+      const fresh = await api("/api/strategies");
+      state.strategies = fresh.strategies || state.strategies;
+      if (saved?.strategy && !state.strategies.some((s) => s.id === saved.strategy.id)) {
+        state.strategies.push(saved.strategy);
+      }
+      try {
+        localStorage.setItem("astock_active_strategy_id", state.activeStrategyId);
+      } catch (_) {}
       renderStrategyCards();
       fillStrategyParamsForm();
+      btn.textContent = "已保存 ✓";
+      setTimeout(() => { btn.textContent = prevTxt; }, 1600);
+      toast(`已保存参数到「${st.name}」（切换页面或重启均永久生效）`);
+    } catch (e) {
+      btn.textContent = prevTxt;
+      toast("保存策略参数失败：" + e.message);
+    } finally {
+      btn.disabled = false;
     }
-    toast(`已保存参数到「${st.name}」（切换页面不会丢失）`);
   });
   $("btnSaveAsStrategy").addEventListener("click", async () => {
     const name = prompt("给你的新策略模板起个名字（例如：2026震荡短线v1.3）：");
@@ -1544,6 +1746,9 @@ function bindEvents() {
       body: { name: name.trim(), tag: "我的自定义", author: "我", summary: "基于当前参数保存的个人策略模板", params: collectStrategyParamsFromForm() },
     });
     state.activeStrategyId = res.strategy.id;
+    try {
+      localStorage.setItem("astock_active_strategy_id", state.activeStrategyId);
+    } catch (_) {}
     toast(`已另存为新模板「${name.trim()}」`);
     await loadScreenerPage();
   });
@@ -1558,6 +1763,9 @@ function bindEvents() {
     if (!confirm(`确定删除自定义模板「${st.name}」吗？`)) return;
     await api(`/api/strategies/${st.id}`, { method: "DELETE" });
     state.activeStrategyId = "v1_ultrashort";
+    try {
+      localStorage.setItem("astock_active_strategy_id", state.activeStrategyId);
+    } catch (_) {}
     toast(`已删除模板「${st.name}」`);
     await loadScreenerPage();
   });
@@ -1571,6 +1779,55 @@ function bindEvents() {
     });
   });
 
+  // Alert Quick Panel (左侧空白区快捷渠道面板：即时生效、与设置页双向同步)
+  document.querySelectorAll(".aq-scene-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyAlertScene(btn.dataset.scene));
+  });
+  ["q_desktop_popup", "q_voice_tts", "q_dingtalk_enabled", "q_feishu_enabled", "q_email_enabled", "q_cooldown_mode"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("change", () => {
+      saveQuickNotifyFromPanel(null, "提醒渠道设置已即时生效");
+    });
+  });
+  if ($("btnQuickAlertTest")) {
+    $("btnQuickAlertTest").addEventListener("click", () => {
+      const n = state.settings?.notify || {};
+      const desk = n.desktop_popup !== false;
+      const tts = n.voice_tts !== false;
+      if (!desk && !tts) {
+        toast("当前模式已关闭电脑弹窗与语音（仅静默推手机），可点「在家盯盘」试听");
+        return;
+      }
+      if (desk) requestDesktopNotifPermissionIfNeeded();
+      deliverLocalAlert({
+        title: "到达计划买点（试听）",
+        message: "注意，中炬高新已到达计划买价 19.40 元。",
+        name: "中炬高新",
+        code: "600872",
+      });
+    });
+  }
+
+  // Buy modal 6-digit code auto-lookup stock name
+  if ($("b_code")) {
+    let bCodeTimer = null;
+    $("b_code").addEventListener("input", () => {
+      clearTimeout(bCodeTimer);
+      const raw = $("b_code").value.trim();
+      if (!/^\d{6}$/.test(raw)) return;
+      bCodeTimer = setTimeout(async () => {
+        try {
+          const r = await api(`/api/stocks/search?q=${encodeURIComponent(raw)}`);
+          const hit = (r.items || []).find((x) => x.code === raw);
+          if (hit && hit.name && !$("b_name").value.trim()) {
+            $("b_name").value = hit.name;
+          }
+        } catch (_) {}
+      }, 220);
+    });
+  }
+
   // Monitor toggles
   async function toggleMonitor() {
     const cur = await api("/api/monitor/status");
@@ -1582,8 +1839,11 @@ function bindEvents() {
   $("btnToggleMonitorChart").addEventListener("click", toggleMonitor);
   $("btnCheckIntradayNow").addEventListener("click", async () => {
     const res = await api("/api/monitor/check-now", { method: "POST" });
-    if (res.new_alerts?.length) playAlertChime();
-    toast(res.last_summary || "巡检完成");
+    if (res.new_alerts?.length) {
+      deliverLocalAlert(res.new_alerts[0]);
+    } else {
+      toast(res.last_summary || "巡检完成");
+    }
     loadOverview();
   });
 
@@ -1633,8 +1893,41 @@ function bindEvents() {
   });
   $("chkShowLines").addEventListener("change", recalculateAndDrawLines);
 
+  let _planSyncTimer = null;
+  function scheduleWatchlistPlanSync() {
+    clearTimeout(_planSyncTimer);
+    _planSyncTimer = setTimeout(async () => {
+      const d = state.currentDetail;
+      if (!d) return;
+      const existing = state.watchlist.find((w) => w.code === d.code);
+      if (!existing || !["focus", "holding"].includes(existing.status)) return;
+      try {
+        await api("/api/watchlist", {
+          method: "POST",
+          body: {
+            code: d.code,
+            name: d.name,
+            status: existing.status,
+            sector: d.sector,
+            support_price: d.indicators?.support || existing.support_price || 0,
+            resistance_price: d.indicators?.resistance || existing.resistance_price || 0,
+            buy_plan_price: Number($("calcBuyPrice").value || 0),
+            soft_stop_price: Number($("calcSoftStop").value || 0),
+            hard_stop_price: Number($("calcHardStop").value || 0),
+            target_price: Number($("calcTargetPrice").value || 0),
+          },
+        });
+      } catch (_) {}
+    }, 900);
+  }
+
   ["calcMaxRisk", "calcBuyPrice", "calcSoftStop", "calcHardStop", "calcTargetPrice", "calcShares"].forEach((id) => {
-    $(id).addEventListener("input", recalculateAndDrawLines);
+    $(id).addEventListener("input", () => {
+      recalculateAndDrawLines();
+      if (["calcBuyPrice", "calcSoftStop", "calcHardStop", "calcTargetPrice"].includes(id)) {
+        scheduleWatchlistPlanSync();
+      }
+    });
   });
 
   $("btnCalcAutoFill").addEventListener("click", () => openStockChart(state.currentCode));
@@ -1859,10 +2152,17 @@ function bindEvents() {
   });
 
   async function saveNotifySettings(silent = false) {
+    const deskPopup = $("s_desktop_popup") ? $("s_desktop_popup").checked : (state.settings?.notify?.desktop_popup !== false);
+    const voiceTts = $("s_voice_tts") ? $("s_voice_tts").checked : (state.settings?.notify?.voice_tts !== false);
+    const cooldownMode = $("s_cooldown_mode") ? $("s_cooldown_mode").value : (state.settings?.notify?.cooldown_mode || "30m");
+    if (deskPopup) requestDesktopNotifPermissionIfNeeded();
     const res = await api("/api/settings", {
       method: "PUT",
       body: {
         notify: {
+          desktop_popup: deskPopup,
+          voice_tts: voiceTts,
+          cooldown_mode: cooldownMode,
           feishu_enabled: $("s_feishu_enabled").checked,
           feishu_webhook: $("s_feishu_webhook").value.trim(),
           feishu_secret: $("s_feishu_secret").value.trim(),
@@ -1879,13 +2179,14 @@ function bindEvents() {
           },
         },
         schedule: {
-          near_alert_pct: Number($("s_near_alert_pct").value || 1.0),
+          near_alert_pct: Number($("s_near_alert_pct").value || 0.5),
           intraday_poll_seconds: Math.max(15, Number($("s_poll_seconds").value || 30)),
           auto_start_monitor: $("s_auto_start_monitor").checked,
         },
       },
     });
     state.settings = res.settings;
+    syncNotifyQuickPanel();
     if (!silent) toast("推送通道与盘中盯盘预警配置已保存");
   }
 
@@ -1951,6 +2252,10 @@ function bindEvents() {
   $("s_dingtalk_webhook").addEventListener("input", () => {
     if ($("s_dingtalk_webhook").value.trim()) $("s_dingtalk_enabled").checked = true;
   });
+  ["s_desktop_popup", "s_voice_tts", "s_cooldown_mode", "s_feishu_enabled", "s_dingtalk_enabled", "s_email_enabled"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", () => saveNotifySettings(true));
+  });
 
   $("btnSaveNotifySettings").addEventListener("click", () => saveNotifySettings(false));
   $("btnTestNotify").addEventListener("click", () => runNotifyTest("all"));
@@ -1983,7 +2288,7 @@ function bindEvents() {
   });
 }
 
-// ---------------- 启动 + 后台预警提示音轮询 ----------------
+// ---------------- 启动 + 后台预警弹窗/TTS 语音轮询 ----------------
 let _lastKnownAlertId = 0;
 
 async function pollAlertsQuietly() {
@@ -1995,8 +2300,7 @@ async function pollAlertsQuietly() {
     $("alertUnreadDot").textContent = unread;
     const newest = alerts[0];
     if (newest && _lastKnownAlertId > 0 && newest.id > _lastKnownAlertId) {
-      playAlertChime();
-      toast(`🔔 ${newest.title}：${newest.name}(${newest.code})`);
+      deliverLocalAlert(newest);
     }
     if (newest) _lastKnownAlertId = newest.id;
   } catch (_) {}
@@ -2006,9 +2310,10 @@ async function boot() {
   bindEvents();
   const s = await api("/api/settings");
   state.settings = s.settings;
+  syncNotifyQuickPanel();
   await loadOverview();
   await pollAlertsQuietly();
-  setInterval(pollAlertsQuietly, 30000);
+  setInterval(pollAlertsQuietly, 12000);
 }
 
 boot();

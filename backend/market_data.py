@@ -708,6 +708,8 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
                 amt_wan = _parse_optional_float(parts[37]) or 0.0
                 turn_val = _parse_optional_float(parts[38])
                 turnover = round(turn_val, 2) if (turn_val is not None and turn_val > 0) else None
+                vr_val = _parse_optional_float(parts[49]) if len(parts) > 49 else None
+                v_ratio = round(vr_val, 2) if (vr_val is not None and vr_val > 0) else None
                 fcap_yi = _parse_optional_float(parts[44])
                 float_shares = round((fcap_yi * 1e8) / price, 2) if (fcap_yi and fcap_yi > 0 and price > 0) else None
                 if float_shares:
@@ -726,6 +728,7 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
                     "volume": int(vol_hand * 100),
                     "amount": round(amt_wan * 10000.0, 2),
                     "turnover": turnover,
+                    "v_ratio": v_ratio,
                     "float_shares": float_shares,
                     "outer_vol": int(out_vol),
                     "inner_vol": int(in_vol),
@@ -737,6 +740,7 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
                     f"qt_turn_{code}",
                     {
                         "turnover": turnover,
+                        "v_ratio": v_ratio,
                         "float_shares": float_shares,
                         "price": round(price, 2),
                         "chg_pct": round(chg_pct, 2),
@@ -1326,6 +1330,10 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                 _save_bars_csv(INDEX_CSV, idx_bars)
 
             latest_idx_date = idx_bars[-1]["date"] if (idx_bars and idx_bars[-1].get("date")) else ""
+            if not latest_idx_date:
+                local_idx, _ = load_index_bars()
+                if local_idx and local_idx[-1].get("date"):
+                    latest_idx_date = local_idx[-1]["date"]
 
             # 2. Decide stock list
             codes = []
@@ -1395,7 +1403,7 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                 try:
                     with open(p, "r", encoding="utf-8", errors="ignore") as f:
                         lines = [ln.strip() for ln in f if ln.strip()]
-                    if len(lines) < 61:
+                    if len(lines) < 25:
                         return False
                     last_d = lines[-1].split(",", 1)[0][:10]
                     return last_d >= latest_idx_date
@@ -1413,13 +1421,13 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                     need_codes.append(c)
 
             if skipped > 0:
-                UPDATE_STATE["message"] = f"已跳过最新日线 {skipped} 只，正在拉取其余 {len(need_codes)} 只..."
+                UPDATE_STATE["message"] = f"已跳过最新日线 {skipped} 只，正在增量补齐其余 {len(need_codes)} 只..."
             else:
                 UPDATE_STATE["message"] = f"正在使用新版高速接口拉取 {len(need_codes)} 只股票日线..."
 
-            def _dl(c: str, slow: bool = False) -> tuple[str, bool]:
-                if slow:
-                    time.sleep(0.18 + random.uniform(0.02, 0.12))
+            def _dl(c: str, pause_sec: float = 0.025) -> tuple[str, bool]:
+                if pause_sec > 0:
+                    time.sleep(pause_sec + random.uniform(0.0, pause_sec * 0.5))
                 bars = fetch_tencent_daily_bars(c, count=140, allow_sina_fallback=True)
                 if bars:
                     _save_bars_csv(os.path.join(LOCAL_DATA_DIR, f"{c}.csv"), bars)
@@ -1428,8 +1436,8 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
 
             failed_pass1: list[str] = []
             if need_codes:
-                with ThreadPoolExecutor(max_workers=6) as ex:
-                    futs = [ex.submit(_dl, c, False) for c in need_codes]
+                with ThreadPoolExecutor(max_workers=5) as ex:
+                    futs = [ex.submit(_dl, c, 0.025) for c in need_codes]
                     for fut in as_completed(futs):
                         c_code, ok = fut.result()
                         UPDATE_STATE["done"] += 1
@@ -1441,22 +1449,26 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                         if UPDATE_STATE["done"] % 20 == 0 or UPDATE_STATE["done"] == UPDATE_STATE["total"]:
                             UPDATE_STATE["message"] = f"已处理 {UPDATE_STATE['done']}/{UPDATE_STATE['total']}（成功 {UPDATE_STATE['ok']}，待补齐 {len(failed_pass1)}）"
 
-            # 自动二轮降速补齐（应对腾讯偶发限流/抖动，自动走重试+新浪兜底）
-            if failed_pass1:
-                UPDATE_STATE["message"] = f"首轮完成，正在自动降速补齐剩余 {len(failed_pass1)} 只股票日线..."
-                time.sleep(0.8)
-                still_failed = []
-                with ThreadPoolExecutor(max_workers=3) as ex:
-                    futs = [ex.submit(_dl, c, True) for c in failed_pass1]
+            # 自动二轮 & 三轮降速补齐（冷却后自动重试+新浪兜底，确保冲刺 3053/3053 完整）
+            pending_retry = failed_pass1
+            for round_idx, (wait_s, workers, pace_s) in enumerate(((2.0, 3, 0.18), (4.0, 2, 0.35)), 2):
+                if not pending_retry:
+                    break
+                UPDATE_STATE["message"] = f"第 {round_idx} 轮自动补齐：冷却 {wait_s:.0f} 秒后降速重拉剩余 {len(pending_retry)} 只..."
+                time.sleep(wait_s)
+                next_pending = []
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futs = [ex.submit(_dl, c, pace_s) for c in pending_retry]
                     for idx_r, fut in enumerate(as_completed(futs), 1):
                         c_code, ok = fut.result()
                         if ok:
                             UPDATE_STATE["ok"] += 1
                             UPDATE_STATE["fail"] = max(0, UPDATE_STATE["fail"] - 1)
                         else:
-                            still_failed.append(c_code)
-                        if idx_r % 10 == 0 or idx_r == len(failed_pass1):
-                            UPDATE_STATE["message"] = f"自动补齐中 {idx_r}/{len(failed_pass1)}（累计成功 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']}）"
+                            next_pending.append(c_code)
+                        if idx_r % 10 == 0 or idx_r == len(pending_retry):
+                            UPDATE_STATE["message"] = f"第 {round_idx} 轮补齐 {idx_r}/{len(pending_retry)}（累计成功 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']}）"
+                pending_retry = next_pending
 
             if UPDATE_STATE["ok"] > 0:
                 UPDATE_STATE["message"] = f"日线已就绪 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']} 只，正在同步真实流通股本..."

@@ -671,9 +671,16 @@ tbody tr:hover {
 /* Chart & Monitor 3-Pane Broker Layout */
 .chart-workspace {
   display: grid;
-  grid-template-columns: 245px minmax(0, 1fr) 315px;
+  grid-template-columns: 248px minmax(0, 1fr) 315px;
   gap: 14px;
   align-items: start;
+}
+
+.chart-left-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 .watch-panel {
@@ -681,9 +688,128 @@ tbody tr:hover {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   overflow: hidden;
-  max-height: calc(100vh - 104px);
+  max-height: 350px;
   display: flex;
   flex-direction: column;
+}
+
+.alert-quick-panel {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.aq-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.aq-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.aq-scenes {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.aq-scene-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-sub);
+  border-radius: 7px;
+  padding: 5px 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+  transition: all 0.15s;
+}
+
+.aq-scene-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: #fff;
+}
+
+.aq-scene-btn.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.aq-group {
+  border-top: 1px dashed var(--border);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aq-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.aq-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.aq-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-main);
+  cursor: pointer;
+  user-select: none;
+}
+
+.aq-check input {
+  width: auto;
+  margin: 0;
+  cursor: pointer;
+}
+
+.aq-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border-top: 1px dashed var(--border);
+  padding-top: 7px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+
+.aq-footer-row select {
+  font-size: 11.5px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: #fff;
+  color: var(--text-main);
+}
+
+.aq-rule-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-radius: 7px;
+  padding: 6px 8px;
 }
 
 .watch-tabs {

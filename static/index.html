@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.4.1</title>
+  <title>A股一体化选股与盯盘工作台 v1.5.0</title>
   <meta name="description" content="浅色清爽的个人A股选股、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.4.1 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.5.0 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -338,18 +338,67 @@
         <!-- ==================== 3. 看图与盯盘（券商三栏） ==================== -->
         <section id="page-chart" class="page-view">
           <div class="chart-workspace">
-            <!-- 左栏：自选池流转 -->
-            <div class="watch-panel">
-              <div class="watch-tabs">
-                <button class="watch-tab active" data-wtab="focus">重点盯盘</button>
-                <button class="watch-tab" data-wtab="holding">持仓中</button>
-                <button class="watch-tab" data-wtab="all">全部自选</button>
+            <!-- 左栏：自选池流转 + 提醒渠道快捷面板 -->
+            <div class="chart-left-col">
+              <div class="watch-panel">
+                <div class="watch-tabs">
+                  <button class="watch-tab active" data-wtab="focus">重点盯盘</button>
+                  <button class="watch-tab" data-wtab="holding">持仓中</button>
+                  <button class="watch-tab" data-wtab="all">全部自选</button>
+                </div>
+                <div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;gap:6px">
+                  <button id="btnCheckIntradayNow" class="btn btn-sm" style="flex:1">立即巡检一次</button>
+                  <button id="btnToggleMonitorChart" class="btn btn-sm btn-primary">开启盯盘</button>
+                </div>
+                <div id="watchListContainer" class="watch-list"></div>
               </div>
-              <div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;gap:6px">
-                <button id="btnCheckIntradayNow" class="btn btn-sm" style="flex:1">立即巡检一次</button>
-                <button id="btnToggleMonitorChart" class="btn btn-sm btn-primary">开启盯盘</button>
+
+              <!-- 提醒渠道快捷面板（即时生效，与设置页双向同步） -->
+              <div id="alertQuickPanel" class="alert-quick-panel">
+                <div class="aq-head">
+                  <span class="aq-title">🔔 提醒渠道快捷面板</span>
+                  <button id="btnQuickAlertTest" type="button" class="btn btn-sm" style="padding:2px 8px;font-size:11px" title="按当前勾选渠道测试弹窗/语音">试听</button>
+                </div>
+
+                <!-- 3 个一键场景按钮 -->
+                <div class="aq-scenes">
+                  <button type="button" class="aq-scene-btn" data-scene="work" title="仅开钉钉/已配手机通道，关闭电脑弹窗与语音">上班摸鱼</button>
+                  <button type="button" class="aq-scene-btn" data-scene="home" title="开启电脑桌面弹窗 + 语音播报(TTS)">在家盯盘</button>
+                  <button type="button" class="aq-scene-btn" data-scene="away" title="仅开钉钉推送，关闭电脑弹窗与语音">外出模式</button>
+                </div>
+
+                <!-- 电脑端独立开关 -->
+                <div class="aq-group">
+                  <span class="aq-group-label">电脑端提醒</span>
+                  <div class="aq-checks">
+                    <label class="aq-check"><input id="q_desktop_popup" type="checkbox" /><span>桌面弹窗文字</span></label>
+                    <label class="aq-check"><input id="q_voice_tts" type="checkbox" /><span>语音播报(TTS)</span></label>
+                  </div>
+                </div>
+
+                <!-- 手机端独立开关 -->
+                <div class="aq-group">
+                  <span class="aq-group-label">手机端推送</span>
+                  <div class="aq-checks">
+                    <label class="aq-check"><input id="q_dingtalk_enabled" type="checkbox" /><span>钉钉</span></label>
+                    <label class="aq-check"><input id="q_feishu_enabled" type="checkbox" /><span>飞书</span></label>
+                    <label class="aq-check"><input id="q_email_enabled" type="checkbox" /><span>QQ邮箱</span></label>
+                  </div>
+                </div>
+
+                <!-- 防刷屏冷却策略 -->
+                <div class="aq-footer-row">
+                  <span>防刷屏冷却</span>
+                  <select id="q_cooldown_mode">
+                    <option value="30m">30 分钟 / 价位</option>
+                    <option value="daily">当日仅提醒 1 次</option>
+                  </select>
+                </div>
+
+                <div class="aq-rule-hint">
+                  仅对重点盯盘与持仓股播报 4 关键价位：接近买点(≤0.5%)、到达买点、止盈(+6%/目标)、止损(软/硬)。
+                </div>
               </div>
-              <div id="watchListContainer" class="watch-list"></div>
             </div>
 
             <!-- 中栏：券商头部行情 + 体检灯 + 多周期 K线/分时 + 实时五档与成交明细 -->
@@ -753,10 +802,27 @@
               <div id="notifyTestResultBox" style="display:none;padding:9px 12px;border-radius:8px;font-size:12.5px;margin-bottom:10px;line-height:1.55"></div>
 
               <div style="margin-top:8px;padding-top:12px;border-top:1px dashed var(--border)">
+                <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;padding:8px 10px;background:var(--bg-subtle);border:1px solid var(--border);border-radius:8px">
+                  <label class="checkbox-row" style="padding:0;font-size:12.5px">
+                    <input id="s_desktop_popup" type="checkbox" />
+                    <span>电脑桌面弹窗文字</span>
+                  </label>
+                  <label class="checkbox-row" style="padding:0;font-size:12.5px">
+                    <input id="s_voice_tts" type="checkbox" />
+                    <span>电脑语音播报 (TTS)</span>
+                  </label>
+                  <div style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;margin-left:auto">
+                    <span class="muted">防刷屏冷却：</span>
+                    <select id="s_cooldown_mode" style="padding:3px 7px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px">
+                      <option value="30m">同价位 30 分钟冷却</option>
+                      <option value="daily">同价位当日仅提醒 1 次</option>
+                    </select>
+                  </div>
+                </div>
                 <div class="grid-2" style="gap:10px;margin-bottom:8px">
                   <div class="field">
-                    <label>临近止损/止盈提前预警 (%) <span class="tip" data-tip="默认 1%：股价距软止损或目标止盈仅差 1% 时提前发提醒，给你留足反应时间！填 0 表示关闭提前预警。">?</span></label>
-                    <input id="s_near_alert_pct" type="number" step="0.2" min="0" max="5" />
+                    <label>接近买点预警阈值 (%) <span class="tip" data-tip="默认 0.5%：重点盯盘池股票距计划买入价 ≤ 0.5% 时触发接近买点提醒。">?</span></label>
+                    <input id="s_near_alert_pct" type="number" step="0.1" min="0" max="5" />
                   </div>
                   <div class="field">
                     <label>盘中自动巡检间隔 (秒)</label>
@@ -787,7 +853,7 @@
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
                 <button id="btnUpdateWatchlistData" class="btn btn-primary">极速更新自选池行情</button>
-                <button id="btnUpdateAllData" class="btn">更新全沪深主板日线</button>
+                <button id="btnUpdateAllData" class="btn">更新/补齐全沪深主板日线</button>
                 <button id="btnUpdateFundamentalsSettings" class="btn">更新全市场季报与行业缓存</button>
               </div>
               <div id="inlineProgressBox" style="display:none;padding:10px 12px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;margin-bottom:12px">
@@ -813,7 +879,7 @@
     </div>
   </div>
 
-  <!-- 弹窗 1：记录买入（支持实盘 / 模拟盘双账本） -->
+  <!-- 弹窗 1：记录买入（支持实盘 / 模拟盘双账本与补录历史单） -->
   <div id="buyModalBackdrop" class="modal-backdrop">
     <div class="modal">
       <div class="modal-head">
@@ -825,16 +891,19 @@
       </div>
       <div class="modal-body">
         <input id="b_account_type" type="hidden" value="real" />
+        <div id="buyModalPaperHint" style="display:none;padding:7px 10px;border-radius:8px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:12px;margin-bottom:10px">
+          支持手动补录历史模拟单：输入 6 位代码可自动带出名称，按相同的 <b>5 元最低佣金 + 0.05% 印花税</b> 独立跟踪盈亏与胜率。
+        </div>
         <div class="grid-2" style="gap:10px">
-          <div class="field"><label>股票代码</label><input id="b_code" type="text" placeholder="例如 600872" /></div>
+          <div class="field"><label>股票代码（输 6 位自动识别）</label><input id="b_code" type="text" placeholder="例如 600872" /></div>
           <div class="field"><label>股票名称</label><input id="b_name" type="text" placeholder="例如 中炬高新" /></div>
-          <div class="field"><label>买入日期</label><input id="b_date" type="date" /></div>
+          <div class="field"><label>买入日期（支持选历史日期）</label><input id="b_date" type="date" /></div>
           <div class="field"><label>所用打法</label><select id="b_strategy"></select></div>
           <div class="field"><label>成交买入价 (元)</label><input id="b_price" type="number" step="0.01" /></div>
           <div class="field"><label>买入股数</label><input id="b_shares" type="number" step="100" value="100" /></div>
-          <div class="field"><label>尾盘软止损价</label><input id="b_soft_stop" type="number" step="0.01" /></div>
-          <div class="field"><label>盘中硬止损价</label><input id="b_hard_stop" type="number" step="0.01" /></div>
-          <div class="field"><label>目标止盈价</label><input id="b_target" type="number" step="0.01" /></div>
+          <div class="field"><label>尾盘软止损价（留空按默认自动算）</label><input id="b_soft_stop" type="number" step="0.01" /></div>
+          <div class="field"><label>盘中硬止损价（留空按默认自动算）</label><input id="b_hard_stop" type="number" step="0.01" /></div>
+          <div class="field"><label>目标止盈价（留空按默认自动算）</label><input id="b_target" type="number" step="0.01" /></div>
           <div class="field"><label>计划持有天数</label><input id="b_hold_days" type="number" value="5" /></div>
         </div>
         <div class="field" style="margin-top:10px">
