@@ -14,6 +14,7 @@ from email.mime.text import MIMEText
 
 from backend.db import add_alert, get_settings, list_trades, list_watchlist
 from backend.market_data import fetch_intraday_series, fetch_realtime_quotes
+from backend.net import smart_post_json
 from backend.strategies import get_market_session_info
 
 MONITOR_STATE = {
@@ -38,41 +39,8 @@ def _can_emit(key: str, cooldown_sec: int = 900) -> bool:
 
 
 def _post_json_smart(url: str, payload: dict) -> tuple[dict, str]:
-    """智能发送 Webhook JSON：优先直连（国内极快且不受代理节点干扰），直连不通自动切换系统代理（兼容全局梯子/Clash/v2rayN）。
-    返回 (解析后的JSON字典, 实际通路标签 '直连' | '系统代理')。
-    """
-    raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AStockWorkbench/1.3",
-    }
-    routes = [
-        ("直连", urllib.request.build_opener(urllib.request.ProxyHandler({})), 6.0),
-        ("系统代理", urllib.request.build_opener(), 8.0),
-    ]
-    last_err = None
-    for route_name, opener, timeout_sec in routes:
-        try:
-            req = urllib.request.Request(url, data=raw_bytes, headers=headers, method="POST")
-            with opener.open(req, timeout=timeout_sec) as resp:
-                body = resp.read().decode("utf-8", errors="ignore")
-            try:
-                return json.loads(body), route_name
-            except Exception:
-                return {"_raw": body}, route_name
-        except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            try:
-                return json.loads(body), route_name
-            except Exception:
-                last_err = RuntimeError(f"HTTP {e.code} {e.reason}: {body[:160]}")
-        except Exception as e:
-            last_err = e
-    raise last_err or RuntimeError("网络请求失败")
+    """智能发送 Webhook JSON：通过全软件统一双通路引擎（直连优先 -> 不通自动切换系统代理）"""
+    return smart_post_json(url, payload, timeout=6.0, route_group="domestic", return_route=True)
 
 
 def _build_feishu_payload(title: str, body: str, secret: str = "", keyword: str = "") -> dict:

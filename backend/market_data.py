@@ -17,14 +17,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from backend.db import BASE_DIR, STORAGE_DIR, get_settings, save_settings
+from backend.net import smart_get
 
 LOCAL_DATA_DIR = os.path.join(STORAGE_DIR, "data")
 UNIVERSE_CSV = os.path.join(STORAGE_DIR, "universe.csv")
 FUNDAMENTALS_CSV = os.path.join(STORAGE_DIR, "fundamentals_cache.csv")
 FLOAT_SHARES_CSV = os.path.join(STORAGE_DIR, "float_shares_cache.csv")
 INDEX_CSV = os.path.join(STORAGE_DIR, "sh000001.csv")
-
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 UPDATE_STATE = {
     "running": False,
@@ -61,17 +60,14 @@ DEMO_STOCKS = [
 _DEMO_MAP = {s["code"]: s for s in DEMO_STOCKS}
 
 
-def _http_get(url: str, timeout: float = 8.0, encoding: str = "utf-8") -> str:
-    req = urllib.request.Request(
+def _http_get(url: str, timeout: float = 8.0, encoding: str = "utf-8", referer: str = "https://gu.qq.com/") -> str:
+    return smart_get(
         url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://gu.qq.com/",
-        },
+        headers={"Referer": referer},
+        timeout=timeout,
+        encoding=encoding,
+        route_group="domestic",
     )
-    with _OPENER.open(req, timeout=timeout) as resp:
-        raw = resp.read()
-        return raw.decode(encoding, errors="ignore")
 
 
 def get_code_exchange(code: str) -> str:
@@ -788,6 +784,351 @@ def fetch_intraday_series(code: str) -> dict:
     return {"code": c, "prev_close": round(prev_close, 2), "points": points, "is_live": False}
 
 
+def fetch_five_day_series(code: str) -> dict:
+    """获取近 5 日分时走势（时间、日期、现价、均价、分钟量、每日分割索引），直连腾讯免费接口"""
+    c = str(code).zfill(6)
+    sym = f"{get_code_exchange(c)}{c}"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/day/query?code={sym}"
+    try:
+        txt = _http_get(url, timeout=5.0)
+        obj = json.loads(txt)
+        raw_days = obj.get("data", {}).get(sym, {}).get("data", [])
+        if raw_days:
+            # Tencent returns newest day first; reverse to chronological oldest -> newest
+            ordered = list(reversed(raw_days))
+            points = []
+            day_breaks = []  # [{"index": int, "date": "MM-DD"}]
+            base_prev_close = 0.0
+            for d_idx, d_node in enumerate(ordered):
+                d_raw = str(d_node.get("date") or "")
+                d_label = f"{d_raw[4:6]}-{d_raw[6:8]}" if len(d_raw) == 8 else d_raw
+                prec = _parse_optional_float(d_node.get("prec")) or 0.0
+                if d_idx == 0 and prec > 0:
+                    base_prev_close = prec
+                rows = d_node.get("data") or []
+                if not rows:
+                    continue
+                day_breaks.append({"index": len(points), "date": d_label})
+                cum_v = 0.0
+                cum_a = 0.0
+                prev_tot_v = 0.0
+                # Sample every 2nd minute if 5-day is huge? Keep all ~1200 pts or 1-min clean (Canvas handles 1300 pts effortlessly!)
+                for row in rows:
+                    parts = row.split(" ")
+                    if len(parts) < 3:
+                        continue
+                    t_raw = parts[0]
+                    t_str = f"{t_raw[:2]}:{t_raw[2:4]}" if len(t_raw) >= 4 else t_raw
+                    p = float(parts[1])
+                    tot_v = float(parts[2])
+                    bar_v = max(0.0, tot_v - prev_tot_v)
+                    prev_tot_v = tot_v
+                    cum_v += bar_v
+                    cum_a += bar_v * p
+                    vwap = round(cum_a / cum_v, 2) if cum_v > 0 else round(p, 2)
+                    points.append(
+                        {
+                            "date": d_label,
+                            "time": f"{d_label} {t_str}",
+                            "hhmm": t_str,
+                            "price": round(p, 2),
+                            "vwap": vwap,
+                            "volume": int(bar_v * 100),
+                        }
+                    )
+            if points:
+                if base_prev_close <= 0:
+                    base_prev_close = points[0]["price"]
+                return {
+                    "code": c,
+                    "prev_close": round(base_prev_close, 2),
+                    "points": points,
+                    "day_breaks": day_breaks,
+                    "is_live": True,
+                }
+    except Exception:
+        pass
+
+    # Offline fallback: synthesize 5-day series from last 5 daily bars
+    bars, _ = load_stock_bars(c, limit=10)
+    tail = bars[-5:] if len(bars) >= 5 else bars
+    points = []
+    day_breaks = []
+    base_prev = bars[-6]["close"] if len(bars) >= 6 else (tail[0]["open"] if tail else 15.0)
+    rng = random.Random(int(c) + 505)
+    for b in tail:
+        d_label = b["date"][5:]
+        day_breaks.append({"index": len(points), "date": d_label})
+        p = b["open"]
+        cum_v = 0.0
+        cum_a = 0.0
+        for step in range(48):
+            frac = step / 47.0
+            target = b["open"] * (1 - frac) + b["close"] * frac
+            p = max(b["low"], min(b["high"], target + rng.uniform(-0.004, 0.004) * b["close"]))
+            v = max(10.0, b["volume"] / 4800.0 * rng.uniform(0.5, 1.5))
+            cum_v += v
+            cum_a += v * p
+            hh = 9 + ((30 + step * 5) // 60)
+            mm = (30 + step * 5) % 60
+            t_str = f"{hh:02d}:{mm:02d}"
+            points.append({"date": d_label, "time": f"{d_label} {t_str}", "hhmm": t_str, "price": round(p, 2), "vwap": round(cum_a / cum_v, 2), "volume": int(v * 100)})
+    return {"code": c, "prev_close": round(base_prev, 2), "points": points, "day_breaks": day_breaks, "is_live": False}
+
+
+def _aggregate_period_bars(daily_bars: list[dict], period: str) -> list[dict]:
+    """将日线聚合为周K或月K（离线回退用）"""
+    if not daily_bars or period not in ("week", "month"):
+        return daily_bars
+    buckets: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for b in daily_bars:
+        try:
+            d = dt.date.fromisoformat(b["date"])
+            if period == "week":
+                iso = d.isocalendar()
+                key = f"{iso[0]}-W{iso[1]:02d}"
+            else:
+                key = b["date"][:7]
+        except Exception:
+            key = b["date"][:7]
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(b)
+    out = []
+    for k in order:
+        grp = buckets[k]
+        out.append(
+            {
+                "date": grp[-1]["date"],
+                "open": grp[0]["open"],
+                "high": max(x["high"] for x in grp),
+                "low": min(x["low"] for x in grp),
+                "close": grp[-1]["close"],
+                "volume": sum(x["volume"] for x in grp),
+                "amount": round(sum(x["amount"] for x in grp), 2),
+                "turnover": round(sum(float(x.get("turnover") or 0) for x in grp), 2),
+            }
+        )
+    return out
+
+
+def fetch_tencent_period_bars(code: str, period: str = "week", count: int = 120) -> list[dict]:
+    """直连腾讯 newfqkline 免费前复权周K / 月K 接口"""
+    if period not in ("week", "month"):
+        return fetch_tencent_daily_bars(code, count=count)
+    c = str(code).zfill(6)
+    cache_key = f"kline_{period}_{c}_{count}"
+    cached = _cache_get(cache_key, ttl=300.0)
+    if cached is not None:
+        return cached
+    sym = f"{get_code_exchange(c)}{c}"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={sym},{period},,,{count},qfq"
+    try:
+        txt = _http_get(url, timeout=5.0)
+        obj = json.loads(txt)
+        node = obj.get("data", {}).get(sym, {})
+        raw_bars = node.get(f"qfq{period}") or node.get(period) or []
+        bars = []
+        for item in raw_bars:
+            if len(item) >= 6:
+                o, cl, hi, lo, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
+                turn = _parse_optional_float(item[7]) if len(item) > 7 else None
+                amt_wan = _parse_optional_float(item[8]) if len(item) > 8 else None
+                bars.append(
+                    {
+                        "date": str(item[0])[:10],
+                        "open": round(o, 2),
+                        "close": round(cl, 2),
+                        "high": round(hi, 2),
+                        "low": round(lo, 2),
+                        "volume": int(vol * 100),
+                        "amount": round(amt_wan * 10000.0, 2) if amt_wan else round(vol * 100 * cl, 2),
+                        "turnover": round(turn, 2) if turn else 0.0,
+                    }
+                )
+        if bars:
+            return _cache_set(cache_key, bars)
+    except Exception:
+        pass
+    return []
+
+
+def load_stock_period_bars(code: str, period: str = "day", limit: int = 160) -> tuple[list[dict], bool]:
+    """加载日K / 周K / 月K；周K与月K优先实时拉取腾讯前复权数据，离线回退本地日线聚合"""
+    if period in ("week", "month"):
+        live = fetch_tencent_period_bars(code, period=period, count=min(limit, 140))
+        if live:
+            return live[-limit:], False
+        daily, is_demo = load_stock_bars(code, limit=360)
+        return _aggregate_period_bars(daily, period)[-limit:], is_demo
+    return load_stock_bars(code, limit=limit)
+
+
+def fetch_orderbook_and_ticks(code: str) -> dict:
+    """获取个股免费实时五档盘口（卖5~卖1 / 买1~买5）、头部行情快照与最新逐笔成交明细（腾讯免费 Level-1）"""
+    c = str(code).zfill(6)
+    sym = f"{get_code_exchange(c)}{c}"
+    quote = {}
+    asks = []
+    bids = []
+    ticks = []
+    is_live = False
+
+    # 1. Fetch 5-level order book & live snapshot from qt.gtimg.cn
+    try:
+        txt = _http_get(f"https://qt.gtimg.cn/q={sym}", timeout=4.5, encoding="gbk")
+        if '="' in txt:
+            body = txt.split('="', 1)[1].rstrip('";\r\n')
+            parts = body.split("~")
+            if len(parts) >= 46:
+                price = _parse_optional_float(parts[3]) or 0.0
+                prev_close = _parse_optional_float(parts[4]) or 0.0
+                open_p = _parse_optional_float(parts[5]) or 0.0
+                vol_hand = _parse_optional_float(parts[6]) or 0.0
+                out_vol = _parse_optional_float(parts[7]) or 0.0
+                in_vol = _parse_optional_float(parts[8]) or 0.0
+                high_p = _parse_optional_float(parts[33]) or price
+                low_p = _parse_optional_float(parts[34]) or price
+                chg_yuan = _parse_optional_float(parts[31]) or round(price - prev_close, 2)
+                chg_pct = _parse_optional_float(parts[32]) or 0.0
+                amt_wan = _parse_optional_float(parts[37]) or 0.0
+                turn_val = _parse_optional_float(parts[38])
+                pe_ttm = _parse_optional_float(parts[39])
+                fcap_yi = _parse_optional_float(parts[44])
+                mcap_yi = _parse_optional_float(parts[45])
+                v_ratio = _parse_optional_float(parts[49]) if len(parts) > 49 else None
+                vwap = round((amt_wan * 10000.0) / (vol_hand * 100.0), 2) if vol_hand > 0 and amt_wan > 0 else price
+                t_raw = parts[30] if len(parts) > 30 else ""
+                date_str = f"{t_raw[:4]}-{t_raw[4:6]}-{t_raw[6:8]}" if len(t_raw) >= 8 else ""
+                time_str = f"{t_raw[8:10]}:{t_raw[10:12]}:{t_raw[12:14]}" if len(t_raw) >= 14 else ""
+
+                for i in range(5):
+                    bp = _parse_optional_float(parts[9 + i * 2]) or 0.0
+                    bv = int(_parse_optional_float(parts[10 + i * 2]) or 0)
+                    bids.append({"level": f"买{i+1}", "price": round(bp, 2), "lots": bv})
+                # Asks displayed top-to-bottom as 卖5 -> 卖1
+                for i in range(4, -1, -1):
+                    ap = _parse_optional_float(parts[19 + i * 2]) or 0.0
+                    av = int(_parse_optional_float(parts[20 + i * 2]) or 0)
+                    asks.append({"level": f"卖{i+1}", "price": round(ap, 2), "lots": av})
+
+                quote = {
+                    "code": c,
+                    "name": parts[1],
+                    "price": round(price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "open": round(open_p, 2),
+                    "high": round(high_p, 2),
+                    "low": round(low_p, 2),
+                    "chg": round(chg_yuan, 2),
+                    "chg_pct": round(chg_pct, 2),
+                    "volume": int(vol_hand * 100),
+                    "vol_hand": int(vol_hand),
+                    "amount": round(amt_wan * 10000.0, 2),
+                    "amount_yi": round(amt_wan / 10000.0, 2),
+                    "turnover": round(turn_val, 2) if (turn_val is not None and turn_val > 0) else None,
+                    "v_ratio": round(v_ratio, 2) if v_ratio is not None else None,
+                    "pe_ttm": round(pe_ttm, 2) if pe_ttm is not None else None,
+                    "float_cap_yi": round(fcap_yi, 2) if fcap_yi is not None else None,
+                    "mkt_cap_yi": round(mcap_yi, 2) if mcap_yi is not None else None,
+                    "outer_vol": int(out_vol),
+                    "inner_vol": int(in_vol),
+                    "vwap": vwap,
+                    "date": date_str,
+                    "time": time_str,
+                }
+                is_live = True
+    except Exception:
+        pass
+
+    # 2. Fetch latest tick-by-tick trade details (cached 4s to keep 5s polling super snappy)
+    tick_key = f"ticks_{c}"
+    cached_ticks = _cache_get(tick_key, ttl=4.0)
+    if cached_ticks is not None:
+        ticks = cached_ticks
+    else:
+        try:
+            tl_txt = _http_get(
+                f"https://stock.gtimg.cn/data/index.php?appn=detail&action=timeline&c={sym}",
+                timeout=4.0,
+                encoding="gbk",
+            )
+            if '"' in tl_txt:
+                pages_str = tl_txt.split('"', 1)[1].rsplit('"', 1)[0]
+                pages = [p for p in pages_str.split("|") if p]
+                last_p = max(0, len(pages) - 1)
+                dt_txt = _http_get(
+                    f"https://stock.gtimg.cn/data/index.php?appn=detail&action=data&c={sym}&p={last_p}",
+                    timeout=4.0,
+                    encoding="gbk",
+                )
+                if '"' in dt_txt:
+                    rows_str = dt_txt.split('"', 1)[1].rsplit('"', 1)[0]
+                    raw_rows = [r for r in rows_str.split("|") if r]
+                    parsed_ticks = []
+                    for r in raw_rows[-24:]:
+                        flds = r.split("/")
+                        if len(flds) >= 7:
+                            parsed_ticks.append(
+                                {
+                                    "time": flds[1][:5] if len(flds[1]) >= 5 else flds[1],
+                                    "full_time": flds[1],
+                                    "price": round(float(flds[2]), 2),
+                                    "lots": int(float(flds[4])),
+                                    "side": flds[6].strip().upper(),  # B=买盘(红), S=卖盘(绿), M=中性(灰)
+                                }
+                            )
+                    parsed_ticks.reverse()  # newest on top
+                    ticks = parsed_ticks[:20]
+                    _cache_set(tick_key, ticks)
+        except Exception:
+            pass
+
+    if not quote:
+        bars, _ = load_stock_bars(c, limit=5)
+        last = bars[-1] if bars else {"close": 10.0, "open": 10.0, "high": 10.2, "low": 9.8, "volume": 100000, "amount": 1e6, "date": ""}
+        prev = bars[-2] if len(bars) >= 2 else last
+        chg = round(last["close"] - prev["close"], 2)
+        chg_pct = round((last["close"] / prev["close"] - 1) * 100, 2) if prev["close"] > 0 else 0.0
+        quote = {
+            "code": c,
+            "name": load_universe_map().get(c, {}).get("name", c),
+            "price": last["close"],
+            "prev_close": prev["close"],
+            "open": last["open"],
+            "high": last["high"],
+            "low": last["low"],
+            "chg": chg,
+            "chg_pct": chg_pct,
+            "volume": last["volume"],
+            "vol_hand": int(last["volume"] / 100),
+            "amount": last["amount"],
+            "amount_yi": round(last["amount"] / 1e8, 2),
+            "turnover": last.get("turnover") or None,
+            "v_ratio": None,
+            "pe_ttm": None,
+            "float_cap_yi": None,
+            "mkt_cap_yi": None,
+            "outer_vol": 0,
+            "inner_vol": 0,
+            "vwap": last["close"],
+            "date": last.get("date", ""),
+            "time": "",
+        }
+
+    return {
+        "code": c,
+        "is_live": is_live,
+        "quote": quote,
+        "asks": asks,
+        "bids": bids,
+        "ticks": ticks,
+        "fetched_at": dt.datetime.now().strftime("%H:%M:%S"),
+    }
+
+
 def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = False) -> dict:
     """抓取个股近30天公告标题并用风险关键词初筛（统一缓存接口：status 为 risk | clean | error，严禁将拉取失败误判为无高危）"""
     c = str(code).zfill(6)
@@ -807,15 +1148,7 @@ def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = 
     )
     for attempt in range(2):
         try:
-            req = urllib.request.Request(
-                url,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    "Referer": "https://data.eastmoney.com/",
-                },
-            )
-            with _OPENER.open(req, timeout=8.0) as resp:
-                txt = resp.read().decode("utf-8", errors="ignore")
+            txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/")
             obj = json.loads(txt)
             data_node = obj.get("data") if isinstance(obj, dict) else None
             raw_list = data_node.get("list") if isinstance(data_node, dict) else None
@@ -1107,12 +1440,8 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
         )
         for attempt in range(2):
             try:
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": "https://data.eastmoney.com/"},
-                )
-                with _OPENER.open(req, timeout=8.0) as resp:
-                    obj = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/")
+                obj = json.loads(txt)
                 res_node = obj.get("result") or {}
                 return int(res_node.get("pages") or 1), (res_node.get("data") or [])
             except Exception:

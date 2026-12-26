@@ -46,7 +46,9 @@ from backend.db import (
 )
 from backend.market_data import (
     batch_fetch_announcements,
+    fetch_five_day_series,
     fetch_intraday_series,
+    fetch_orderbook_and_ticks,
     fetch_realtime_quotes,
     fetch_recent_announcements,
     get_data_inventory,
@@ -76,7 +78,7 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.3.1")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.4.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -269,8 +271,8 @@ def api_search_stocks(q: str = Query("", min_length=1)):
 
 
 @app.get("/api/stocks/{code}/detail")
-def api_stock_detail(code: str, announcements: bool = False):
-    return get_stock_detail(code, with_announcements=announcements)
+def api_stock_detail(code: str, announcements: bool = False, period: str = "day"):
+    return get_stock_detail(code, with_announcements=announcements, period=period)
 
 
 @app.get("/api/stocks/{code}/announcements")
@@ -281,6 +283,16 @@ def api_stock_announcements(code: str, days: int = 30, force: bool = False):
 @app.get("/api/stocks/{code}/intraday")
 def api_stock_intraday(code: str):
     return fetch_intraday_series(code)
+
+
+@app.get("/api/stocks/{code}/fiveday")
+def api_stock_fiveday(code: str):
+    return fetch_five_day_series(code)
+
+
+@app.get("/api/stocks/{code}/orderbook")
+def api_stock_orderbook(code: str):
+    return fetch_orderbook_and_ticks(code)
 
 
 @app.post("/api/calculator/evaluate")

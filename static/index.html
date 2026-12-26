@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.3.1</title>
-  <meta name="description" content="浅色清爽的个人A股选股、K线看图、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
+  <title>A股一体化选股与盯盘工作台 v1.4.0</title>
+  <meta name="description" content="浅色清爽的个人A股选股、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
 <body>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.3.1 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.4.0 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -352,9 +352,9 @@
               <div id="watchListContainer" class="watch-list"></div>
             </div>
 
-            <!-- 中栏：体检灯 + 交互式 K线/分时图 -->
+            <!-- 中栏：券商头部行情 + 体检灯 + 多周期 K线/分时 + 实时五档与成交明细 -->
             <div class="card" style="margin-bottom:0">
-              <div class="card-head" style="margin-bottom:10px;flex-wrap:wrap">
+              <div class="card-head" style="margin-bottom:8px;flex-wrap:wrap">
                 <div>
                   <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap">
                     <span id="cStockName" style="font-size:18px;font-weight:700">--</span>
@@ -362,42 +362,78 @@
                     <span id="cStockSector" class="badge badge-gray">--</span>
                     <span id="cStockPrice" class="num" style="font-size:20px;font-weight:700">--</span>
                     <span id="cStockChg" class="num" style="font-weight:600">--</span>
+                    <span id="cLiveBadge" class="badge badge-gray" style="font-size:11px">行情加载中</span>
                   </div>
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button id="btnRefreshChartNow" class="btn btn-sm" title="立即刷新现价、五档与分时/K线">↻ 刷新</button>
                   <button id="btnStarStock" class="btn btn-sm">☆ 加入重点盯盘</button>
                   <a id="btnOpenF10" class="btn btn-sm" target="_blank" rel="noopener">东财 F10 ↗</a>
                   <button id="btnAiRiskCheck" class="btn btn-sm btn-primary">AI 一键排雷</button>
                 </div>
               </div>
 
+              <!-- 券商级头部关键指标条（高/低/开/换手/量比/成交额/流通市值/PE） -->
+              <div id="quoteStatsBar" class="quote-stats-bar num">
+                <span>高<b id="qsHigh">--</b></span>
+                <span>低<b id="qsLow">--</b></span>
+                <span>开<b id="qsOpen">--</b></span>
+                <span>换手<b id="qsTurnover">--</b></span>
+                <span>量比<b id="qsVratio">--</b></span>
+                <span>额<b id="qsAmount">--</b></span>
+                <span>流通<b id="qsFloatCap">--</b></span>
+                <span>PE<b id="qsPe">--</b></span>
+              </div>
+
               <!-- 5 盏体检灯 -->
               <div id="healthLightsStrip" class="lights-strip"></div>
 
-              <!-- 图表切换栏 -->
+              <!-- 多周期切换栏：分时 / 5日 / 日K / 周K / 月K -->
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                  <div class="seg-group">
-                    <button id="btnModeKline" class="seg-btn active">日线 K 线</button>
-                    <button id="btnModeIntraday" class="seg-btn">盘中分时 (含黄线)</button>
+                  <div class="seg-group" id="chartPeriodGroup">
+                    <button id="btnModeIntraday" class="seg-btn" data-period="intraday">分时</button>
+                    <button id="btnModeFiveDay" class="seg-btn" data-period="fiveday">5日</button>
+                    <button id="btnModeDay" class="seg-btn active" data-period="day">日K</button>
+                    <button id="btnModeWeek" class="seg-btn" data-period="week">周K</button>
+                    <button id="btnModeMonth" class="seg-btn" data-period="month">月K</button>
                   </div>
                   <div id="subChartToggleGroup" class="seg-group">
-                    <button id="btnSubVol" class="seg-btn active">成交量+均量</button>
+                    <button id="btnSubVol" class="seg-btn active">成交量</button>
                     <button id="btnSubMacd" class="seg-btn">MACD</button>
                   </div>
                 </div>
-                <div style="display:flex;align-items:center;gap:12px;font-size:12px;color:var(--text-muted)">
+                <div style="display:flex;align-items:center;gap:10px;font-size:12px;color:var(--text-muted)">
                   <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
                     <input id="chkShowLines" type="checkbox" checked />
-                    <span>显示止损/止盈线</span>
+                    <span>止损/止盈线</span>
                   </label>
-                  <span>滚轮缩放 · 拖拽平移</span>
+                  <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+                    <input id="chkShowOrderbook" type="checkbox" checked />
+                    <span>五档/明细</span>
+                  </label>
                 </div>
               </div>
 
-              <div class="chart-box">
-                <div id="chartHud" class="chart-hud">移动鼠标查看详情</div>
-                <canvas id="mainChartCanvas" class="chart-canvas"></canvas>
+              <!-- 图表 + 右侧免费五档与成交明细 -->
+              <div class="chart-stage">
+                <div class="chart-box">
+                  <div id="chartHud" class="chart-hud">移动鼠标查看详情</div>
+                  <canvas id="mainChartCanvas" class="chart-canvas"></canvas>
+                </div>
+
+                <aside id="orderbookPanel" class="orderbook-panel">
+                  <div class="ob-tabs">
+                    <button id="btnObTabFive" class="ob-tab active" data-obtab="five">五档</button>
+                    <button id="btnObTabTicks" class="ob-tab" data-obtab="ticks">明细</button>
+                  </div>
+                  <div id="obBodyFive" class="ob-body">
+                    <div class="muted" style="text-align:center;padding:24px 0">加载五档盘口...</div>
+                  </div>
+                  <div id="obBodyTicks" class="ob-body" style="display:none">
+                    <div class="muted" style="text-align:center;padding:24px 0">加载成交明细...</div>
+                  </div>
+                </aside>
               </div>
             </div>
 

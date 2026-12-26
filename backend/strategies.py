@@ -334,9 +334,12 @@ def build_health_lights(code: str, ind: dict, fund: dict, plan: dict, market: di
     ]
 
 
-def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
+def get_stock_detail(code: str, with_announcements: bool = False, period: str = "day") -> dict:
+    from backend.market_data import load_stock_period_bars
+
     c = str(code).zfill(6)
-    bars, is_demo = load_stock_bars(c, limit=160)
+    p_mode = period if period in ("day", "week", "month") else "day"
+    bars, is_demo = load_stock_period_bars(c, period=p_mode, limit=160)
     u_map = load_universe_map()
     f_map = load_fundamentals_map()
     float_map = load_float_shares_map()
@@ -344,9 +347,35 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
     live_turn = live_q.get("turnover") if live_q.get("is_live") else None
     fs = live_q.get("float_shares") or float_map.get(c)
 
+    # Stitch live trading bar onto daily K-line so intraday chart is always real-time!
+    if p_mode == "day" and live_q.get("is_live") and (live_q.get("price") or 0) > 0 and bars:
+        t_raw = str(live_q.get("time") or "")
+        q_date = f"{t_raw[:4]}-{t_raw[4:6]}-{t_raw[6:8]}" if len(t_raw) >= 8 and t_raw[:8].isdigit() else ""
+        if q_date:
+            live_bar = {
+                "date": q_date,
+                "open": round(float(live_q.get("open") or live_q["price"]), 2),
+                "high": round(float(live_q.get("high") or live_q["price"]), 2),
+                "low": round(float(live_q.get("low") or live_q["price"]), 2),
+                "close": round(float(live_q["price"]), 2),
+                "volume": int(live_q.get("volume") or 0),
+                "amount": round(float(live_q.get("amount") or 0), 2),
+                "turnover": round(float(live_turn), 2) if live_turn else 0.0,
+            }
+            if bars[-1]["date"] == q_date:
+                bars = [*bars[:-1], live_bar]
+            elif q_date > bars[-1]["date"] and live_bar["volume"] > 0:
+                bars = [*bars, live_bar][-160:]
+
+    # Always compute strategy indicators/plan on daily bars for accuracy even when viewing week/month K-line
+    if p_mode == "day":
+        daily_bars = bars
+    else:
+        daily_bars, _ = load_stock_bars(c, limit=120)
+
     meta = u_map.get(c, {"code": c, "name": live_q.get("name") or c, "sector": "沪深主板"})
     fund = f_map.get(c, {"ocf": None, "deduct_yoy": None, "pe": None, "sector": meta.get("sector", "沪深主板")})
-    ind = compute_indicators(bars, float_shares=fs, live_turnover=live_turn)
+    ind = compute_indicators(daily_bars, float_shares=fs, live_turnover=live_turn)
     market = get_market_thermometer()
     acct = get_settings()["account"]
 
@@ -361,7 +390,7 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
     ann = fetch_recent_announcements(c, days=30) if with_announcements else None
     lights = build_health_lights(c, ind, fund, plan, market, ann)
 
-    # Precompute MA, VOL MA5/10, and MACD (12, 26, 9) series for chart
+    # Precompute MA, VOL MA5/10, and MACD (12, 26, 9) series for current period bars
     closes = [b["close"] for b in bars]
     vols = [b["volume"] for b in bars]
     ma_series = {"ma5": [], "ma10": [], "ma20": [], "ma60": [], "vma5": [], "vma10": []}
@@ -395,6 +424,7 @@ def get_stock_detail(code: str, with_announcements: bool = False) -> dict:
         "code": c,
         "name": meta.get("name", c),
         "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
+        "period": p_mode,
         "is_demo": is_demo,
         "indicators": ind,
         "fundamentals": fund,

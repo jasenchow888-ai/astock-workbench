@@ -14,8 +14,11 @@ const state = {
   currentCode: "600872",
   currentDetail: null,
   currentIntraday: null,
-  chartMode: "kline",
+  currentOrderbook: null,
+  chartPeriod: "day", // intraday | fiveday | day | week | month
+  obTab: "five", // five | ticks
   chart: null,
+  chartLiveTimer: null,
   lastCalcResult: null,
   journalAccountType: "real",
   journalTrades: [],
@@ -215,6 +218,7 @@ function closeModal(id) {
 // ---------------- 导航切换 ----------------
 function switchPage(page) {
   state.page = page;
+  if (page !== "chart") stopChartLiveLoop();
   $("topPageTitle").textContent = PAGE_TITLES[page] || "工作台";
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.page === page);
@@ -654,11 +658,216 @@ function renderWatchlist() {
     .join("");
 }
 
+function stopChartLiveLoop() {
+  if (state.chartLiveTimer) {
+    clearInterval(state.chartLiveTimer);
+    state.chartLiveTimer = null;
+  }
+}
+
+function startChartLiveLoop() {
+  stopChartLiveLoop();
+  state.chartLiveTimer = setInterval(() => {
+    if (state.page !== "chart" || document.hidden) return;
+    const isOpen = !!state.overview?.market?.session?.is_open;
+    if (isOpen) {
+      refreshCurrentChartLive(true);
+    }
+  }, 5000);
+}
+
+function renderQuoteHeaderAndOrderbook(ob) {
+  if (!ob || !ob.quote) return;
+  state.currentOrderbook = ob;
+  const q = ob.quote;
+  const prevC = Number(q.prev_close || q.price || 0);
+  const priceCls = q.chg_pct >= 0 ? "up" : "down";
+
+  if (q.price > 0) {
+    $("cStockPrice").textContent = Number(q.price).toFixed(2);
+    $("cStockPrice").className = `num ${priceCls}`;
+    const chgYuan = q.chg != null ? `${Number(q.chg) >= 0 ? "+" : ""}${Number(q.chg).toFixed(2)}` : "";
+    $("cStockChg").textContent = `${chgYuan} (${fmtSigned(q.chg_pct, "%")})`;
+    $("cStockChg").className = `num ${priceCls}`;
+  }
+
+  // Broker header stats bar
+  const pCls = (v) => (v > prevC + 0.001 ? "up" : v < prevC - 0.001 ? "down" : "");
+  $("qsHigh").textContent = q.high > 0 ? q.high.toFixed(2) : "--";
+  $("qsHigh").className = pCls(q.high);
+  $("qsLow").textContent = q.low > 0 ? q.low.toFixed(2) : "--";
+  $("qsLow").className = pCls(q.low);
+  $("qsOpen").textContent = q.open > 0 ? q.open.toFixed(2) : "--";
+  $("qsOpen").className = pCls(q.open);
+  $("qsTurnover").textContent = fmtTurnover(q.turnover);
+  $("qsVratio").textContent = q.v_ratio != null ? Number(q.v_ratio).toFixed(2) : "--";
+  $("qsAmount").textContent = q.amount_yi > 0 ? `${Number(q.amount_yi).toFixed(2)}亿` : "--";
+  $("qsFloatCap").textContent = q.float_cap_yi != null ? `${Number(q.float_cap_yi).toFixed(1)}亿` : "--";
+  $("qsPe").textContent = q.pe_ttm != null ? Number(q.pe_ttm).toFixed(2) : "--";
+
+  // Live refresh badge
+  const isOpen = !!state.overview?.market?.session?.is_open;
+  const liveBadge = $("cLiveBadge");
+  if (liveBadge) {
+    if (isOpen && ob.is_live) {
+      liveBadge.className = "badge badge-green";
+      liveBadge.textContent = `● 盘中5s实时刷新 (${ob.fetched_at || q.time || ""})`;
+    } else if (ob.is_live) {
+      liveBadge.className = "badge badge-blue";
+      liveBadge.textContent = `已收盘 · 实时盘口 (${q.date || ""} ${q.time || ""})`;
+    } else {
+      liveBadge.className = "badge badge-gray";
+      liveBadge.textContent = "离线/演示数据";
+    }
+  }
+
+  // 5-Level Order Book (卖5~卖1 / 买1~买5 + latest 4 ticks)
+  const asks = ob.asks || [];
+  const bids = ob.bids || [];
+  const ticks = ob.ticks || [];
+  const maxLot = Math.max(1, ...asks.map((x) => x.lots || 0), ...bids.map((x) => x.lots || 0));
+  const askSum = asks.reduce((a, b) => a + (b.lots || 0), 0);
+  const bidSum = bids.reduce((a, b) => a + (b.lots || 0), 0);
+  const bidPct = askSum + bidSum > 0 ? Math.round((bidSum / (askSum + bidSum)) * 100) : 50;
+
+  const obFiveEl = $("obBodyFive");
+  if (!asks.length && !bids.length) {
+    obFiveEl.innerHTML = `<div class="muted" style="text-align:center;padding:24px 0">暂无五档盘口数据</div>`;
+  } else {
+    const renderLevelRow = (item, kind) => {
+      const w = Math.min(100, Math.round(((item.lots || 0) / maxLot) * 100));
+      const c = item.price > prevC + 0.001 ? "up" : item.price < prevC - 0.001 ? "down" : "muted";
+      return `
+        <div class="ob-row num">
+          <div class="ob-bar ${kind}" style="width:${w}%"></div>
+          <span class="muted">${item.level}</span>
+          <span class="${c}" style="font-weight:600">${item.price > 0 ? item.price.toFixed(2) : "--"}</span>
+          <span style="text-align:right;color:var(--text-main)">${item.lots || 0}</span>
+        </div>`;
+    };
+    const miniTicks = ticks.slice(0, 5).map((tk) => {
+      const sCls = tk.side === "B" ? "up" : tk.side === "S" ? "down" : "muted";
+      const pc = tk.price > prevC + 0.001 ? "up" : tk.price < prevC - 0.001 ? "down" : "";
+      return `
+        <div class="tick-row num">
+          <span class="muted">${esc(tk.time)}</span>
+          <span class="${pc}" style="font-weight:600">${tk.price.toFixed(2)}</span>
+          <span class="${sCls}" style="text-align:right">${tk.lots}</span>
+          <span class="${sCls}" style="font-weight:700">${tk.side === "B" ? "B" : tk.side === "S" ? "S" : ""}</span>
+        </div>`;
+    }).join("");
+
+    obFiveEl.innerHTML = `
+      ${asks.map((a) => renderLevelRow(a, "ask")).join("")}
+      <div class="ob-ratio-bar" title="委买占比 ${bidPct}% / 委卖占比 ${100 - bidPct}%">
+        <div style="width:${bidPct}%;background:#dc2626"></div>
+        <div style="width:${100 - bidPct}%;background:#16a34a"></div>
+      </div>
+      ${bids.map((b) => renderLevelRow(b, "bid")).join("")}
+      <div class="ob-divider">
+        <div class="muted" style="font-size:11px;margin-bottom:2px;display:flex;justify-content:space-between">
+          <span>最新成交</span><span>委买 ${bidPct}%</span>
+        </div>
+        ${miniTicks || `<div class="muted" style="text-align:center;font-size:11px;padding:6px 0">暂无成交明细</div>`}
+      </div>
+    `;
+  }
+
+  // Full Tick Trades Tab (最新 20 笔逐笔成交明细)
+  const obTicksEl = $("obBodyTicks");
+  if (!ticks.length) {
+    obTicksEl.innerHTML = `<div class="muted" style="text-align:center;padding:24px 0">暂无当日成交明细</div>`;
+  } else {
+    obTicksEl.innerHTML = `
+      <div class="tick-row muted" style="font-size:11px;border-bottom:1px solid var(--border);padding-bottom:4px;margin-bottom:3px">
+        <span>时间</span><span>成交价</span><span style="text-align:right">手数</span><span>向</span>
+      </div>
+      ${ticks
+        .map((tk) => {
+          const sCls = tk.side === "B" ? "up" : tk.side === "S" ? "down" : "muted";
+          const pc = tk.price > prevC + 0.001 ? "up" : tk.price < prevC - 0.001 ? "down" : "";
+          return `
+            <div class="tick-row num">
+              <span class="muted">${esc(tk.time)}</span>
+              <span class="${pc}" style="font-weight:600">${tk.price.toFixed(2)}</span>
+              <span class="${sCls}" style="text-align:right">${tk.lots}</span>
+              <span class="${sCls}" style="font-weight:700">${tk.side === "B" ? "B" : tk.side === "S" ? "S" : "-"}</span>
+            </div>`;
+        })
+        .join("")}
+    `;
+  }
+}
+
+async function refreshCurrentChartLive(silent = false) {
+  const code = state.currentCode;
+  if (!code) return;
+  try {
+    const ob = await api(`/api/stocks/${code}/orderbook`);
+    renderQuoteHeaderAndOrderbook(ob);
+
+    // Live-update current chart canvas according to active period
+    if (state.chartPeriod === "intraday") {
+      await loadIntradayForCurrent();
+      if (state.chart) state.chart.setMode("intraday");
+    } else if (state.chartPeriod === "fiveday") {
+      await loadFiveDayForCurrent();
+      if (state.chart) state.chart.setMode("intraday");
+    } else if (state.chartPeriod === "day" && ob.is_live && ob.quote?.price > 0 && state.currentDetail?.bars?.length) {
+      // Seamlessly patch today's candle on the daily K-line canvas (real-time live candle!)
+      const q = ob.quote;
+      const bars = state.currentDetail.bars;
+      const last = bars[bars.length - 1];
+      if (q.date && last && last.date === q.date) {
+        last.open = q.open || last.open;
+        last.high = Math.max(last.high, q.high || q.price);
+        last.low = Math.min(last.low, q.low || q.price);
+        last.close = q.price;
+        if (q.volume > 0) last.volume = q.volume;
+        if (state.chart) state.chart.render();
+      }
+    }
+    if (!silent) toast(`已刷新 ${ob.quote?.name || code} 最新盘口与行情`);
+  } catch (e) {
+    if (!silent) toast("刷新行情失败：" + e.message);
+  }
+}
+
+async function switchChartPeriod(period) {
+  state.chartPeriod = period;
+  document.querySelectorAll("#chartPeriodGroup .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.period === period);
+  });
+  const isKline = period === "day" || period === "week" || period === "month";
+  $("subChartToggleGroup").style.display = isKline ? "inline-flex" : "none";
+
+  if (!state.chart) {
+    state.chart = new AStockChart($("mainChartCanvas"), $("chartHud"));
+  }
+  if (period === "intraday") {
+    await loadIntradayForCurrent();
+    state.chart.setMode("intraday");
+  } else if (period === "fiveday") {
+    await loadFiveDayForCurrent();
+    state.chart.setMode("intraday");
+  } else {
+    const detail = await api(`/api/stocks/${state.currentCode}/detail?period=${period}`);
+    state.currentDetail = detail;
+    state.chart.setKlineData(detail.bars, detail.ma, detail.macd);
+    state.chart.setMode("kline");
+    await recalculateAndDrawLines();
+  }
+}
+
 window.openStockChart = async function (code) {
   state.currentCode = String(code).padStart(6, "0");
   renderWatchlist();
   try {
-    const detail = await api(`/api/stocks/${state.currentCode}/detail`);
+    const kPeriod = state.chartPeriod === "week" || state.chartPeriod === "month" ? state.chartPeriod : "day";
+    const [detail, ob] = await Promise.all([
+      api(`/api/stocks/${state.currentCode}/detail?period=${kPeriod}`),
+      api(`/api/stocks/${state.currentCode}/orderbook`),
+    ]);
     state.currentDetail = detail;
 
     $("cStockName").textContent = detail.name;
@@ -668,6 +877,8 @@ window.openStockChart = async function (code) {
     $("cStockPrice").className = `num ${chgCls(detail.indicators.chg_pct)}`;
     $("cStockChg").textContent = fmtSigned(detail.indicators.chg_pct, "%");
     $("cStockChg").className = `num ${chgCls(detail.indicators.chg_pct)}`;
+
+    renderQuoteHeaderAndOrderbook(ob);
 
     const emPrefix = detail.code.startsWith("6") ? "SH" : "SZ";
     $("btnOpenF10").href = `https://emweb.securities.eastmoney.com/pc_hsf10/pages/index.html?type=web&code=${emPrefix}${detail.code}`;
@@ -689,11 +900,17 @@ window.openStockChart = async function (code) {
       state.chart = new AStockChart($("mainChartCanvas"), $("chartHud"));
     }
     state.chart.setKlineData(detail.bars, detail.ma, detail.macd);
-    if (state.chartMode === "intraday") {
+    if (state.chartPeriod === "intraday") {
       await loadIntradayForCurrent();
+      state.chart.setMode("intraday");
+    } else if (state.chartPeriod === "fiveday") {
+      await loadFiveDayForCurrent();
+      state.chart.setMode("intraday");
+    } else {
+      state.chart.setMode("kline");
     }
-    state.chart.setMode(state.chartMode);
     await recalculateAndDrawLines();
+    startChartLiveLoop();
   } catch (e) {
     toast("加载股票详情失败：" + e.message);
   }
@@ -716,6 +933,14 @@ async function loadIntradayForCurrent() {
   state.currentIntraday = intra;
   if (state.chart) {
     state.chart.setIntradayData(intra);
+  }
+}
+
+async function loadFiveDayForCurrent() {
+  const fd = await api(`/api/stocks/${state.currentCode}/fiveday`);
+  state.currentIntraday = fd;
+  if (state.chart) {
+    state.chart.setIntradayData(fd);
   }
 }
 
@@ -1349,22 +1574,40 @@ function bindEvents() {
     loadOverview();
   });
 
-  // Chart mode, sub-chart (VOL/MACD), & calculator events
-  $("btnModeKline").addEventListener("click", () => {
-    state.chartMode = "kline";
-    $("btnModeKline").classList.add("active");
-    $("btnModeIntraday").classList.remove("active");
-    $("subChartToggleGroup").style.display = "inline-flex";
-    if (state.chart) state.chart.setMode("kline");
+  // Chart multi-period (分时/5日/日K/周K/月K), sub-chart (VOL/MACD), orderbook & live refresh events
+  document.querySelectorAll("#chartPeriodGroup .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchChartPeriod(btn.dataset.period));
   });
-  $("btnModeIntraday").addEventListener("click", async () => {
-    state.chartMode = "intraday";
-    $("btnModeIntraday").classList.add("active");
-    $("btnModeKline").classList.remove("active");
-    $("subChartToggleGroup").style.display = "none";
-    await loadIntradayForCurrent();
-    if (state.chart) state.chart.setMode("intraday");
-  });
+  if ($("btnRefreshChartNow")) {
+    $("btnRefreshChartNow").addEventListener("click", () => refreshCurrentChartLive(false));
+  }
+  if ($("chkShowOrderbook")) {
+    $("chkShowOrderbook").addEventListener("change", () => {
+      const show = $("chkShowOrderbook").checked;
+      $("orderbookPanel").style.display = show ? "flex" : "none";
+      if (state.chart) {
+        setTimeout(() => state.chart._resize(), 30);
+      }
+    });
+  }
+  if ($("btnObTabFive")) {
+    $("btnObTabFive").addEventListener("click", () => {
+      state.obTab = "five";
+      $("btnObTabFive").classList.add("active");
+      $("btnObTabTicks").classList.remove("active");
+      $("obBodyFive").style.display = "flex";
+      $("obBodyTicks").style.display = "none";
+    });
+  }
+  if ($("btnObTabTicks")) {
+    $("btnObTabTicks").addEventListener("click", () => {
+      state.obTab = "ticks";
+      $("btnObTabTicks").classList.add("active");
+      $("btnObTabFive").classList.remove("active");
+      $("obBodyTicks").style.display = "flex";
+      $("obBodyFive").style.display = "none";
+    });
+  }
   $("btnSubVol").addEventListener("click", () => {
     $("btnSubVol").classList.add("active");
     $("btnSubMacd").classList.remove("active");

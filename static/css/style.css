@@ -770,8 +770,10 @@ tbody tr:hover {
 /* Chart Container */
 .chart-box {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
-  height: 430px;
+  height: 440px;
   background: #fff;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -779,13 +781,16 @@ tbody tr:hover {
 }
 
 .chart-canvas {
+  flex: 1;
+  min-height: 0;
   width: 100%;
-  height: 100%;
+  height: 0;
   display: block;
   cursor: crosshair;
 }
 
 .chart-hud {
+  flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
   gap: 12px;
@@ -1043,6 +1048,121 @@ tbody tr:hover {
   font-size: 13.5px;
   color: var(--text-main);
   line-height: 1.45;
+}
+
+/* v1.4.0 Broker Quote Header & 5-Level Order Book + Tick Trades */
+.quote-stats-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 7px 11px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-sub);
+}
+.quote-stats-bar b {
+  color: var(--text-main);
+  margin-left: 3px;
+}
+
+.chart-stage {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+}
+.chart-stage .chart-box {
+  flex: 1;
+  min-width: 0;
+}
+
+.orderbook-panel {
+  width: 196px;
+  flex-shrink: 0;
+  height: 440px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-size: 12px;
+}
+.ob-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.ob-tab {
+  flex: 1;
+  border: none;
+  background: transparent;
+  padding: 7px 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.ob-tab.active {
+  background: #fff;
+  color: var(--primary);
+  border-bottom: 2px solid var(--primary);
+}
+.ob-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+}
+.ob-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: 32px 1fr auto;
+  align-items: center;
+  padding: 3px 4px;
+  border-radius: 4px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.ob-bar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  right: 0;
+  border-radius: 3px;
+  pointer-events: none;
+}
+.ob-bar.ask { background: rgba(22, 163, 74, 0.12); }
+.ob-bar.bid { background: rgba(220, 38, 38, 0.12); }
+.ob-row > span { position: relative; z-index: 1; }
+.ob-ratio-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+  display: flex;
+  margin: 5px 0;
+}
+.ob-divider {
+  border-top: 1px dashed var(--border);
+  margin: 5px 0 4px;
+  padding-top: 4px;
+}
+.tick-row {
+  display: grid;
+  grid-template-columns: 44px 1fr auto 14px;
+  align-items: center;
+  padding: 2.5px 2px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+@media (max-width: 1100px) {
+  .chart-stage { flex-direction: column; }
+  .orderbook-panel { width: 100%; height: 280px; }
 }
 
 /* Toast */

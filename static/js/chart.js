@@ -462,8 +462,9 @@ class AStockChart {
     const minP = prevClose - maxDev * 1.12;
     const yOf = (p) => padT + ((maxP - p) / (maxP - minP)) * priceH;
 
-    const totalSlots = Math.max(242, pts.length);
-    const xOf = (i) => padL + (i / (totalSlots - 1)) * plotW;
+    const isFiveDay = Array.isArray(this.intraday.day_breaks) && this.intraday.day_breaks.length > 1;
+    const totalSlots = isFiveDay ? Math.max(pts.length, 2) : Math.max(242, pts.length);
+    const xOf = (i) => padL + (i / Math.max(1, totalSlots - 1)) * plotW;
 
     // Grid & Symmetric % Axis
     ctx.strokeStyle = "#f1f5f9";
@@ -484,6 +485,21 @@ class AStockChart {
       ctx.fillText(pv.toFixed(2), padL - 6, y + 4);
       ctx.textAlign = "left";
       ctx.fillText(`${Number(pct) >= 0 ? "+" : ""}${pct}%`, padL + plotW + 6, y + 4);
+    }
+
+    // 5-day vertical day separators
+    if (isFiveDay) {
+      ctx.save();
+      ctx.strokeStyle = "#cbd5e1";
+      ctx.setLineDash([3, 3]);
+      for (let d = 1; d < this.intraday.day_breaks.length; d++) {
+        const bx = xOf(this.intraday.day_breaks[d].index);
+        ctx.beginPath();
+        ctx.moveTo(bx, padT);
+        ctx.lineTo(bx, volTop + volH);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
     // 0% Prev Close Dashed Line
@@ -536,7 +552,7 @@ class AStockChart {
     ctx.stroke();
 
     // Minute Volume Bars
-    const vw = Math.max(1.2, plotW / totalSlots - 0.5);
+    const vw = Math.max(1.0, plotW / totalSlots - (isFiveDay ? 0.1 : 0.5));
     for (let i = 0; i < pts.length; i++) {
       const prevP = i > 0 ? pts[i - 1].price : prevClose;
       const isUp = pts[i].price >= prevP;
@@ -545,18 +561,28 @@ class AStockChart {
       ctx.fillRect(xOf(i) - vw / 2, volTop + volH - vh, vw, vh);
     }
 
-    // Time Labels
+    // Time / Date Labels
     ctx.fillStyle = "#64748b";
     ctx.textAlign = "center";
-    const labels = [
-      [0, "09:30"],
-      [Math.floor(totalSlots * 0.25), "10:30"],
-      [Math.floor(totalSlots * 0.5), "11:30/13:00"],
-      [Math.floor(totalSlots * 0.75), "14:00"],
-      [totalSlots - 1, "15:00"],
-    ];
-    for (const [idx, txt] of labels) {
-      ctx.fillText(txt, xOf(idx), this.h - 6);
+    if (isFiveDay) {
+      const breaks = this.intraday.day_breaks;
+      for (let d = 0; d < breaks.length; d++) {
+        const startI = breaks[d].index;
+        const endI = d + 1 < breaks.length ? breaks[d + 1].index : totalSlots - 1;
+        const midI = Math.floor((startI + endI) / 2);
+        ctx.fillText(breaks[d].date, xOf(midI), this.h - 6);
+      }
+    } else {
+      const labels = [
+        [0, "09:30"],
+        [Math.floor(totalSlots * 0.25), "10:30"],
+        [Math.floor(totalSlots * 0.5), "11:30/13:00"],
+        [Math.floor(totalSlots * 0.75), "14:00"],
+        [totalSlots - 1, "15:00"],
+      ];
+      for (const [idx, txt] of labels) {
+        ctx.fillText(txt, xOf(idx), this.h - 6);
+      }
     }
 
     // Hover point
@@ -582,9 +608,9 @@ class AStockChart {
       this.hudEl.innerHTML = `
         <span>时间 <b>${pt.time}</b></span>
         <span>现价 <b class="num ${pt.price >= prevClose ? "up" : "down"}">${pt.price.toFixed(2)} (${Number(chg) >= 0 ? "+" : ""}${chg}%)</b></span>
-        <span style="color:#d97706">分时黄线(均价) <b class="num">${pt.vwap.toFixed(2)}</b></span>
+        <span style="color:#d97706">均价黄线 <b class="num">${pt.vwap.toFixed(2)}</b></span>
         <span class="badge ${above ? "badge-green" : "badge-gray"}">${above ? "站稳黄线上方" : "位于黄线下方"}</span>
-        <span class="muted">${this.intraday.is_live ? "实时分时" : "演示分时"}</span>
+        <span class="muted">${isFiveDay ? "近5日分时" : (this.intraday.is_live ? "实时分时" : "演示分时")}</span>
       `;
     }
   }

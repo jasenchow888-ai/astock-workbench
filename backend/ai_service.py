@@ -7,10 +7,8 @@ import urllib.request
 
 from backend.db import get_settings, list_trades
 from backend.market_data import fetch_recent_announcements
+from backend.net import detect_ai_route_group, smart_post_json
 from backend.strategies import get_market_thermometer, get_stock_detail
-
-# 默认遵循系统代理设置（国内接口按系统分流直连，OpenAI / Gemini 在开启代理时可正常直通）
-_OPENER = urllib.request.build_opener()
 
 
 def _call_openai_compat(base_url: str, api_key: str, model: str, system_prompt: str, user_prompt: str) -> str:
@@ -23,17 +21,17 @@ def _call_openai_compat(base_url: str, api_key: str, model: str, system_prompt: 
             {"role": "user", "content": user_prompt},
         ],
     }
-    req = urllib.request.Request(
+    data = smart_post_json(
         url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
+        payload,
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=45.0,
+        route_group=detect_ai_route_group(url),
     )
-    with _OPENER.open(req, timeout=45) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        return data["choices"][0]["message"]["content"].strip()
+    if "choices" not in data:
+        err_msg = (data.get("error") or {}).get("message") if isinstance(data.get("error"), dict) else str(data)[:240]
+        raise RuntimeError(err_msg or "AI 未返回有效回复")
+    return data["choices"][0]["message"]["content"].strip()
 
 
 def _call_gemini_native(api_key: str, model: str, system_prompt: str, user_prompt: str) -> str:
@@ -43,18 +41,19 @@ def _call_gemini_native(api_key: str, model: str, system_prompt: str, user_promp
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
         "generationConfig": {"temperature": 0.3},
     }
-    req = urllib.request.Request(
+    data = smart_post_json(
         url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        payload,
+        timeout=45.0,
+        route_group="overseas",
     )
-    with _OPENER.open(req, timeout=45) as resp:
-        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        cands = data.get("candidates") or []
-        if not cands:
-            return "Gemini 未返回文本内容。"
-        parts = cands[0].get("content", {}).get("parts", [])
-        return "\n".join(p.get("text", "") for p in parts).strip()
+    if "error" in data and isinstance(data["error"], dict):
+        raise RuntimeError(data["error"].get("message") or str(data["error"])[:240])
+    cands = data.get("candidates") or []
+    if not cands:
+        return "Gemini 未返回文本内容。"
+    parts = cands[0].get("content", {}).get("parts", [])
+    return "\n".join(p.get("text", "") for p in parts).strip()
 
 
 def invoke_ai(user_prompt: str, override_system: str | None = None) -> dict:
