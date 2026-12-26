@@ -79,6 +79,12 @@ def get_code_exchange(code: str) -> str:
     return "sz"
 
 
+def _is_mainboard_ashare(code: str) -> bool:
+    """仅保留纯沪深主板 A 股代码，排除 B 股（200/201/900）及非主板代码"""
+    c = str(code).zfill(6)
+    return c.startswith(("000", "001", "002", "003", "600", "601", "603", "605"))
+
+
 def _find_v2_dirs() -> list[str]:
     candidates = []
     p1 = os.path.dirname(BASE_DIR)
@@ -308,28 +314,57 @@ def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
     cached = _cache_get("idx_sh000001", ttl=300.0)
     if cached is not None:
         return cached
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000001,day,,,{count},qfq"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param=sh000001,day,,,{count},qfq"
+    for attempt in range(2):
+        try:
+            txt = _http_get(url, timeout=5.0)
+            obj = json.loads(txt)
+            node = obj.get("data", {}).get("sh000001", {})
+            raw = node.get("day") or node.get("qfqday") or []
+            bars = []
+            for x in raw:
+                if len(x) >= 6:
+                    amt_wan = _parse_optional_float(x[8]) if len(x) > 8 else None
+                    turn = _parse_optional_float(x[7]) if len(x) > 7 else None
+                    bars.append(
+                        {
+                            "date": str(x[0])[:10],
+                            "open": round(float(x[1]), 2),
+                            "close": round(float(x[2]), 2),
+                            "high": round(float(x[3]), 2),
+                            "low": round(float(x[4]), 2),
+                            "volume": int(float(x[5]) * 100),
+                            "amount": round(amt_wan * 10000.0, 2) if amt_wan else 0.0,
+                            "turnover": round(turn, 2) if turn else 0.0,
+                        }
+                    )
+            if len(bars) >= 60:
+                return _cache_set("idx_sh000001", bars)
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.35)
+    # 二级兜底：新浪财经上证指数日线
     try:
-        txt = _http_get(url, timeout=3.5)
-        obj = json.loads(txt)
-        node = obj.get("data", {}).get("sh000001", {})
-        raw = node.get("day") or node.get("qfqday") or []
-        bars = [
-            {
-                "date": str(x[0])[:10],
-                "open": round(float(x[1]), 2),
-                "close": round(float(x[2]), 2),
-                "high": round(float(x[3]), 2),
-                "low": round(float(x[4]), 2),
-                "volume": int(float(x[5]) * 100),
-                "amount": 0.0,
-                "turnover": 0.0,
-            }
-            for x in raw
-            if len(x) >= 6
-        ]
-        if len(bars) >= 60:
-            return _cache_set("idx_sh000001", bars)
+        sina_url = f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol=sh000001&scale=240&ma=no&datalen={count}"
+        txt = _http_get(sina_url, timeout=6.0, referer="https://finance.sina.com.cn/")
+        arr = json.loads(txt)
+        if isinstance(arr, list) and len(arr) >= 60:
+            bars = [
+                {
+                    "date": str(x.get("day", ""))[:10],
+                    "open": round(float(x["open"]), 2),
+                    "close": round(float(x["close"]), 2),
+                    "high": round(float(x["high"]), 2),
+                    "low": round(float(x["low"]), 2),
+                    "volume": int(float(x.get("volume") or 0)),
+                    "amount": 0.0,
+                    "turnover": 0.0,
+                }
+                for x in arr
+                if x.get("day")
+            ]
+            if len(bars) >= 60:
+                return _cache_set("idx_sh000001", bars)
     except Exception:
         pass
     return []
@@ -356,7 +391,7 @@ def load_index_bars() -> tuple[list[dict], bool]:
 
 
 def load_universe_map() -> dict[str, dict]:
-    """返回 {code: {code, name, ex, sector}}"""
+    """返回 {code: {code, name, ex, sector}}（自动剔除 B 股与 ST/退市股）"""
     out = {}
     for p in (
         UNIVERSE_CSV,
@@ -366,13 +401,17 @@ def load_universe_map() -> dict[str, dict]:
             with open(p, "r", encoding="utf-8", errors="ignore") as f:
                 for r in csv.DictReader(f):
                     code = str(r.get("code", "")).zfill(6)
-                    if code:
-                        out[code] = {
-                            "code": code,
-                            "name": r.get("name", code),
-                            "ex": r.get("ex", get_code_exchange(code)),
-                            "sector": r.get("sector", _DEMO_MAP.get(code, {}).get("sector", "沪深主板")),
-                        }
+                    name = str(r.get("name", code) or code).strip()
+                    if not code or not _is_mainboard_ashare(code):
+                        continue
+                    if "ST" in name or "退" in name:
+                        continue
+                    out[code] = {
+                        "code": code,
+                        "name": name,
+                        "ex": r.get("ex", get_code_exchange(code)),
+                        "sector": r.get("sector", _DEMO_MAP.get(code, {}).get("sector", "沪深主板")),
+                    }
             if out:
                 return out
     for s in DEMO_STOCKS:
@@ -555,41 +594,86 @@ def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
     return _generate_demo_klines(c, min(limit, 120)), True
 
 
-def fetch_tencent_daily_bars(code: str, count: int = 120) -> list[dict]:
-    """直连腾讯免费前复权日线接口，无需 akshare 也能拉单只股票 K 线"""
+def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
+    """二级日线兜底源：新浪财经免费日线接口（当腾讯接口偶发限流时自动顶上）"""
+    c = str(code).zfill(6)
+    sym = f"{get_code_exchange(c)}{c}"
+    url = f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={sym}&scale=240&ma=no&datalen={count}"
+    try:
+        txt = _http_get(url, timeout=6.0, referer="https://finance.sina.com.cn/")
+        arr = json.loads(txt)
+        if not isinstance(arr, list):
+            return []
+        bars = []
+        for x in arr:
+            d_str = str(x.get("day") or "")[:10]
+            if not d_str:
+                continue
+            o = float(x["open"])
+            cl = float(x["close"])
+            hi = float(x["high"])
+            lo = float(x["low"])
+            vol = int(float(x.get("volume") or 0))
+            bars.append(
+                {
+                    "date": d_str,
+                    "open": round(o, 2),
+                    "close": round(cl, 2),
+                    "high": round(hi, 2),
+                    "low": round(lo, 2),
+                    "volume": vol,
+                    "amount": round(vol * cl, 2),
+                    "turnover": 0.0,
+                }
+            )
+        return bars
+    except Exception:
+        return []
+
+
+def fetch_tencent_daily_bars(code: str, count: int = 120, allow_sina_fallback: bool = True) -> list[dict]:
+    """直连腾讯新版 newfqkline 免费前复权日线接口（含真实换手率与成交额），自动重试并支持新浪兜底"""
     c = str(code).zfill(6)
     cache_key = f"day_{c}_{count}"
     cached = _cache_get(cache_key, ttl=300.0)
     if cached is not None:
         return cached
     sym = f"{get_code_exchange(c)}{c}"
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{count},qfq"
-    try:
-        txt = _http_get(url, timeout=4.0)
-        obj = json.loads(txt)
-        node = obj.get("data", {}).get(sym, {})
-        raw_bars = node.get("qfqday") or node.get("day") or []
-        bars = []
-        for item in raw_bars:
-            if len(item) >= 6:
-                o, cl, hi, lo, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
-                bars.append(
-                    {
-                        "date": str(item[0])[:10],
-                        "open": round(o, 2),
-                        "close": round(cl, 2),
-                        "high": round(hi, 2),
-                        "low": round(lo, 2),
-                        "volume": int(vol * 100),
-                        "amount": round(vol * 100 * cl, 2),
-                        "turnover": 0.0,
-                    }
-                )
-        if bars:
-            return _cache_set(cache_key, bars)
-        return bars
-    except Exception:
-        return []
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={sym},day,,,{count},qfq"
+    for attempt in range(2):
+        try:
+            txt = _http_get(url, timeout=5.5 if attempt == 0 else 7.5)
+            obj = json.loads(txt)
+            node = obj.get("data", {}).get(sym, {})
+            raw_bars = node.get("qfqday") or node.get("day") or []
+            bars = []
+            for item in raw_bars:
+                if len(item) >= 6:
+                    o, cl, hi, lo, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
+                    turn = _parse_optional_float(item[7]) if len(item) > 7 else None
+                    amt_wan = _parse_optional_float(item[8]) if len(item) > 8 else None
+                    bars.append(
+                        {
+                            "date": str(item[0])[:10],
+                            "open": round(o, 2),
+                            "close": round(cl, 2),
+                            "high": round(hi, 2),
+                            "low": round(lo, 2),
+                            "volume": int(vol * 100),
+                            "amount": round(amt_wan * 10000.0, 2) if (amt_wan and amt_wan > 0) else round(vol * 100 * cl, 2),
+                            "turnover": round(turn, 2) if (turn and turn > 0) else 0.0,
+                        }
+                    )
+            if bars:
+                return _cache_set(cache_key, bars)
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3 + random.uniform(0.05, 0.2))
+    if allow_sina_fallback:
+        sina_bars = _fetch_sina_daily_bars(c, count=count)
+        if sina_bars:
+            return _cache_set(cache_key, sina_bars)
+    return []
 
 
 def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
@@ -1241,6 +1325,8 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
             if idx_bars and idx_bars[-1]["close"] > 500:
                 _save_bars_csv(INDEX_CSV, idx_bars)
 
+            latest_idx_date = idx_bars[-1]["date"] if (idx_bars and idx_bars[-1].get("date")) else ""
+
             # 2. Decide stock list
             codes = []
             if scope == "all":
@@ -1274,12 +1360,14 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                             rows = []
                             for _, r in sh.iterrows():
                                 nm = str(r["证券简称"])
-                                if "ST" not in nm and "退" not in nm:
-                                    rows.append({"code": str(r["证券代码"]).zfill(6), "name": nm, "ex": "sh", "sector": "沪市主板"})
+                                code_s = str(r["证券代码"]).zfill(6)
+                                if _is_mainboard_ashare(code_s) and "ST" not in nm and "退" not in nm:
+                                    rows.append({"code": code_s, "name": nm, "ex": "sh", "sector": "沪市主板"})
                             for _, r in sz.iterrows():
                                 nm = str(r["A股简称"])
-                                if "ST" not in nm and "退" not in nm:
-                                    rows.append({"code": str(r["A股代码"]).zfill(6), "name": nm, "ex": "sz", "sector": "深市主板"})
+                                code_s = str(r["A股代码"]).zfill(6)
+                                if _is_mainboard_ashare(code_s) and "ST" not in nm and "退" not in nm:
+                                    rows.append({"code": code_s, "name": nm, "ex": "sz", "sector": "深市主板"})
                             if rows:
                                 os.makedirs(STORAGE_DIR, exist_ok=True)
                                 with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
@@ -1289,7 +1377,7 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                                 u_map = {r["code"]: r for r in rows}
                         except Exception:
                             pass
-                codes = list(u_map.keys())
+                codes = [c for c in u_map.keys() if _is_mainboard_ashare(c)]
             else:
                 from backend.db import list_watchlist
                 w_codes = [w["code"] for w in list_watchlist()]
@@ -1297,35 +1385,88 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
 
             UPDATE_STATE["stage"] = "klines"
             UPDATE_STATE["total"] = len(codes)
-            UPDATE_STATE["message"] = f"正在增量更新 {len(codes)} 只股票日线..."
 
-            def _dl(c):
-                bars = fetch_tencent_daily_bars(c, count=140)
+            def _is_csv_fresh(c: str) -> bool:
+                if scope != "all" or not latest_idx_date:
+                    return False
+                p = os.path.join(LOCAL_DATA_DIR, f"{c}.csv")
+                if not os.path.exists(p):
+                    return False
+                try:
+                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
+                        lines = [ln.strip() for ln in f if ln.strip()]
+                    if len(lines) < 61:
+                        return False
+                    last_d = lines[-1].split(",", 1)[0][:10]
+                    return last_d >= latest_idx_date
+                except Exception:
+                    return False
+
+            need_codes = []
+            skipped = 0
+            for c in codes:
+                if _is_csv_fresh(c):
+                    skipped += 1
+                    UPDATE_STATE["done"] += 1
+                    UPDATE_STATE["ok"] += 1
+                else:
+                    need_codes.append(c)
+
+            if skipped > 0:
+                UPDATE_STATE["message"] = f"已跳过最新日线 {skipped} 只，正在拉取其余 {len(need_codes)} 只..."
+            else:
+                UPDATE_STATE["message"] = f"正在使用新版高速接口拉取 {len(need_codes)} 只股票日线..."
+
+            def _dl(c: str, slow: bool = False) -> tuple[str, bool]:
+                if slow:
+                    time.sleep(0.18 + random.uniform(0.02, 0.12))
+                bars = fetch_tencent_daily_bars(c, count=140, allow_sina_fallback=True)
                 if bars:
                     _save_bars_csv(os.path.join(LOCAL_DATA_DIR, f"{c}.csv"), bars)
-                    return True
-                return False
+                    return c, True
+                return c, False
 
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                futs = [ex.submit(_dl, c) for c in codes]
-                for fut in as_completed(futs):
-                    ok = fut.result()
-                    UPDATE_STATE["done"] += 1
-                    if ok:
-                        UPDATE_STATE["ok"] += 1
-                    else:
-                        UPDATE_STATE["fail"] += 1
-                    if UPDATE_STATE["done"] % 20 == 0 or UPDATE_STATE["done"] == UPDATE_STATE["total"]:
-                        UPDATE_STATE["message"] = f"已更新 {UPDATE_STATE['done']}/{UPDATE_STATE['total']}（成功 {UPDATE_STATE['ok']}）"
+            failed_pass1: list[str] = []
+            if need_codes:
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    futs = [ex.submit(_dl, c, False) for c in need_codes]
+                    for fut in as_completed(futs):
+                        c_code, ok = fut.result()
+                        UPDATE_STATE["done"] += 1
+                        if ok:
+                            UPDATE_STATE["ok"] += 1
+                        else:
+                            UPDATE_STATE["fail"] += 1
+                            failed_pass1.append(c_code)
+                        if UPDATE_STATE["done"] % 20 == 0 or UPDATE_STATE["done"] == UPDATE_STATE["total"]:
+                            UPDATE_STATE["message"] = f"已处理 {UPDATE_STATE['done']}/{UPDATE_STATE['total']}（成功 {UPDATE_STATE['ok']}，待补齐 {len(failed_pass1)}）"
+
+            # 自动二轮降速补齐（应对腾讯偶发限流/抖动，自动走重试+新浪兜底）
+            if failed_pass1:
+                UPDATE_STATE["message"] = f"首轮完成，正在自动降速补齐剩余 {len(failed_pass1)} 只股票日线..."
+                time.sleep(0.8)
+                still_failed = []
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    futs = [ex.submit(_dl, c, True) for c in failed_pass1]
+                    for idx_r, fut in enumerate(as_completed(futs), 1):
+                        c_code, ok = fut.result()
+                        if ok:
+                            UPDATE_STATE["ok"] += 1
+                            UPDATE_STATE["fail"] = max(0, UPDATE_STATE["fail"] - 1)
+                        else:
+                            still_failed.append(c_code)
+                        if idx_r % 10 == 0 or idx_r == len(failed_pass1):
+                            UPDATE_STATE["message"] = f"自动补齐中 {idx_r}/{len(failed_pass1)}（累计成功 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']}）"
 
             if UPDATE_STATE["ok"] > 0:
-                UPDATE_STATE["message"] = f"日线已更新 {UPDATE_STATE['ok']} 只，正在同步真实流通股本缓存..."
+                UPDATE_STATE["message"] = f"日线已就绪 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']} 只，正在同步真实流通股本..."
                 try:
                     fetch_batch_real_turnovers(codes)
                 except Exception:
                     pass
                 save_settings({"data": {"last_update_date": dt.date.today().strftime("%Y-%m-%d")}})
-                UPDATE_STATE["message"] = f"行情更新完成：成功 {UPDATE_STATE['ok']} 只，失败 {UPDATE_STATE['fail']} 只（已同步真实流通股本）。"
+                skip_note = f"（其中跳过已是最新 {skipped} 只）" if skipped > 0 else ""
+                UPDATE_STATE["message"] = f"行情更新完成：成功 {UPDATE_STATE['ok']} 只{skip_note}，失败 {UPDATE_STATE['fail']} 只（已同步真实流通股本）。"
             else:
                 UPDATE_STATE["message"] = "当前网络无法直连外部行情源，继续使用本地/演示数据。"
             UPDATE_STATE["stage"] = "done"
@@ -1402,20 +1543,27 @@ def _latest_report_dates() -> list[str]:
 
 
 def get_data_inventory() -> dict:
-    """统计本地已缓存的日线股票数量与季报行业数量"""
+    """统计本地已缓存的纯主板 A 股日线、季报行业与真实流通股本数量"""
     data_dir, has_real = resolve_data_dir()
-    kline_count = len(glob.glob(os.path.join(data_dir, "*.csv"))) if has_real else 0
-    fund_count = 0
-    if os.path.exists(FUNDAMENTALS_CSV):
-        try:
-            with open(FUNDAMENTALS_CSV, "r", encoding="utf-8", errors="ignore") as f:
-                fund_count = max(0, sum(1 for _ in f) - 1)
-        except Exception:
-            fund_count = 0
-    float_count = len(load_float_shares_map())
+    u_map = load_universe_map()
+    universe_count = len(u_map) if len(u_map) >= 100 else 0
+
+    kline_count = 0
+    if has_real:
+        for p in glob.glob(os.path.join(data_dir, "*.csv")):
+            stem = os.path.splitext(os.path.basename(p))[0]
+            if stem.isdigit() and _is_mainboard_ashare(stem):
+                kline_count += 1
+
+    fund_map = load_fundamentals_map()
+    fund_count = sum(1 for c in fund_map if _is_mainboard_ashare(c))
+    float_map = load_float_shares_map()
+    float_count = sum(1 for c in float_map if _is_mainboard_ashare(c))
+
     cfg_data = get_settings().get("data", {})
     return {
         "has_real_klines": has_real,
+        "universe_count": universe_count,
         "kline_count": kline_count,
         "fund_count": fund_count,
         "float_count": float_count,
@@ -1426,7 +1574,7 @@ def get_data_inventory() -> dict:
 
 
 def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], str]:
-    """直连东方财富数据中心 RPT_LICO_FN_CPD，并发拉取全沪深主板股票名单、所属行业、每股经营现金流与净利同比"""
+    """直连东方财富数据中心 RPT_LICO_FN_CPD，并发拉取全沪深主板 A 股名单、所属行业、每股经营现金流与净利同比"""
     merged: dict[str, dict] = {}
     used_rdate = ""
 
@@ -1455,7 +1603,7 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
                 continue
             c = str(r.get("SECURITY_CODE") or "").zfill(6)
             nm = str(r.get("SECURITY_NAME_ABBR") or "").strip()
-            if not c or not nm or "ST" in nm or "退" in nm:
+            if not c or not nm or not _is_mainboard_ashare(c) or "ST" in nm or "退" in nm:
                 continue
             sec = str(r.get("PUBLISHNAME") or r.get("BOARD_NAME") or "沪深主板").strip()
             ocf_v = r.get("MGJYXJJE")

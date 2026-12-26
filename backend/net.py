@@ -16,6 +16,8 @@ _PROXY_OPENER = urllib.request.build_opener()
 _PREF_LOCK = threading.Lock()
 # route_group -> (preferred_route_name, updated_timestamp)
 _ROUTE_PREF: dict[str, tuple[str, float]] = {}
+# route_group -> consecutive failure count on current preferred route
+_FAIL_STREAK: dict[str, int] = {}
 
 _DOMESTIC_AI_HOSTS = (
     "deepseek.com",
@@ -54,9 +56,18 @@ def _get_ordered_routes(route_group: str) -> list[tuple[str, urllib.request.Open
     return [("系统代理", _PROXY_OPENER), ("直连", _DIRECT_OPENER)]
 
 
-def _remember_route(route_group: str, route_name: str) -> None:
+def _remember_route(route_group: str, route_name: str, is_fallback: bool = False) -> None:
+    """仅当主通路连续失败 3 次且备用通路成功时才切换记忆路由，防止批量并发偶发抖动误把国内批量请求拖进 VPN 代理"""
     with _PREF_LOCK:
-        _ROUTE_PREF[route_group] = (route_name, time.time())
+        if not is_fallback:
+            _FAIL_STREAK[route_group] = 0
+            _ROUTE_PREF[route_group] = (route_name, time.time())
+        else:
+            streak = _FAIL_STREAK.get(route_group, 0) + 1
+            _FAIL_STREAK[route_group] = streak
+            if streak >= 3:
+                _ROUTE_PREF[route_group] = (route_name, time.time())
+                _FAIL_STREAK[route_group] = 0
 
 
 def _has_system_proxy() -> bool:
@@ -76,7 +87,7 @@ def smart_get(
 ) -> str:
     """智能双通路 GET：自动兼容开/关梯子"""
     hdrs = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         **(headers or {}),
     }
     routes = _get_ordered_routes(route_group)
@@ -91,10 +102,13 @@ def smart_get(
             req = urllib.request.Request(url, headers=hdrs, method="GET")
             with opener.open(req, timeout=t) as resp:
                 raw = resp.read()
-            _remember_route(route_group, rname)
+            _remember_route(route_group, rname, is_fallback=(idx > 0))
             return raw.decode(encoding, errors="ignore")
-        except urllib.error.HTTPError:
-            # HTTP 4xx/5xx means network reached server; don't waste time retrying unless 502/503/504
+        except urllib.error.HTTPError as e:
+            # 429/502/503/504 may be proxy/edge transient errors; allow fallback route
+            if e.code in (429, 502, 503, 504) and idx + 1 < len(routes):
+                last_err = e
+                continue
             raise
         except Exception as e:
             last_err = e

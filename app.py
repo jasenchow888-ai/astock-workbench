@@ -78,7 +78,7 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.4.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.4.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 

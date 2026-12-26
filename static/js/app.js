@@ -1273,9 +1273,22 @@ async function loadDataInventory() {
     const inv = await api("/api/data/inventory");
     const box = $("dataInventoryBox");
     if (!box) return;
+    const target = Number(inv.universe_count || 0);
+    const fmtTag = (cnt, label) => {
+      if (target < 100) return `${label} <b class="num">${cnt}</b> 只`;
+      const ratio = cnt / target;
+      const missing = Math.max(0, target - cnt);
+      if (ratio >= 0.98) {
+        return `${label} <b class="num">${cnt}</b>/${target} <span style="color:#16a34a;font-weight:600">完整</span>`;
+      }
+      return `${label} <b class="num">${cnt}</b>/${target} <span style="color:#d97706;font-weight:600">缺 ${missing} 只</span>`;
+    };
+    const tipLine = target >= 100
+      ? `纯沪深主板 A 股共 ${target} 只（已自动剔除 ST/退市与 B 股）`
+      : "尚未同步全沪深主板名单，点右侧「更新全市场季报与行业缓存」即可拉取";
     box.innerHTML = `
-      <div>当前已缓存：本地日线 <b class="num">${inv.kline_count}</b> 只 ｜ 季报与行业 <b class="num">${inv.fund_count}</b> 只 ｜ 真实流通股本 <b class="num">${inv.float_count || 0}</b> 只</div>
-      <div class="muted" style="font-size:11.5px;margin-top:3px">日线最近更新：${inv.last_update_date || "复用本地/尚未记录"} ｜ 季报最近更新：${inv.last_fundamentals_date || "尚未同步"}</div>
+      <div>${fmtTag(inv.kline_count || 0, "本地日线")} ｜ ${fmtTag(inv.fund_count || 0, "季报与行业")} ｜ ${fmtTag(inv.float_count || 0, "真实流通股本")}</div>
+      <div class="muted" style="font-size:11.5px;margin-top:3px">${tipLine} ｜ 日线最近更新：${inv.last_update_date || "尚未记录"} ｜ 季报最近更新：${inv.last_fundamentals_date || "尚未同步"}</div>
     `;
   } catch (_) {}
 }
