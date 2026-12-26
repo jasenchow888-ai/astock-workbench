@@ -1,9 +1,14 @@
 """盘中实时盯盘监控与多渠道提醒（桌面/应用内弹窗 + QQ邮箱推微信 + 飞书 + 钉钉）"""
+import base64
 import datetime as dt
+import hashlib
+import hmac
 import json
 import smtplib
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from email.mime.text import MIMEText
 
@@ -32,80 +37,213 @@ def _can_emit(key: str, cooldown_sec: int = 900) -> bool:
     return True
 
 
-def dispatch_external_notification(title: str, body: str, return_detail: bool = False):
+def _post_json_smart(url: str, payload: dict) -> tuple[dict, str]:
+    """智能发送 Webhook JSON：优先直连（国内极快且不受代理节点干扰），直连不通自动切换系统代理（兼容全局梯子/Clash/v2rayN）。
+    返回 (解析后的JSON字典, 实际通路标签 '直连' | '系统代理')。
+    """
+    raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AStockWorkbench/1.3",
+    }
+    routes = [
+        ("直连", urllib.request.build_opener(urllib.request.ProxyHandler({})), 6.0),
+        ("系统代理", urllib.request.build_opener(), 8.0),
+    ]
+    last_err = None
+    for route_name, opener, timeout_sec in routes:
+        try:
+            req = urllib.request.Request(url, data=raw_bytes, headers=headers, method="POST")
+            with opener.open(req, timeout=timeout_sec) as resp:
+                body = resp.read().decode("utf-8", errors="ignore")
+            try:
+                return json.loads(body), route_name
+            except Exception:
+                return {"_raw": body}, route_name
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            try:
+                return json.loads(body), route_name
+            except Exception:
+                last_err = RuntimeError(f"HTTP {e.code} {e.reason}: {body[:160]}")
+        except Exception as e:
+            last_err = e
+    raise last_err or RuntimeError("网络请求失败")
+
+
+def _build_feishu_payload(title: str, body: str, secret: str = "", keyword: str = "") -> dict:
+    kw_prefix = f"[{keyword}] " if (keyword and keyword not in title and keyword not in body) else ""
+    text = f"{kw_prefix}【A股工作台】{title}\n{body}"
+    payload: dict = {"msg_type": "text", "content": {"text": text}}
+    if secret:
+        ts = str(int(time.time()))
+        string_to_sign = f"{ts}\n{secret}"
+        hmac_code = hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+        payload["timestamp"] = ts
+        payload["sign"] = base64.b64encode(hmac_code).decode("utf-8")
+    return payload
+
+
+def _build_dingtalk_request(webhook: str, title: str, body: str, secret: str = "", keyword: str = "") -> tuple[str, dict]:
+    url = webhook
+    if secret:
+        ts = str(round(time.time() * 1000))
+        string_to_sign = f"{ts}\n{secret}"
+        hmac_code = hmac.new(
+            secret.encode("utf-8"),
+            string_to_sign.encode("utf-8"),
+            digestmod=hashlib.sha256,
+        ).digest()
+        sign = urllib.parse.quote_plus(base64.b64encode(hmac_code))
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}timestamp={ts}&sign={sign}"
+    kw_prefix = f"[{keyword}] " if (keyword and keyword not in title and keyword not in body) else ""
+    content = f"{kw_prefix}【A股工作台】{title}\n{body}"
+    # 钉钉官方字段必须为 msgtype（无下划线），之前误写为 msg_type 会被钉钉静默拒收
+    payload = {"msgtype": "text", "text": {"content": content}}
+    return url, payload
+
+
+def _explain_feishu_error(resp: dict) -> str:
+    code = resp.get("code", resp.get("StatusCode"))
+    msg = str(resp.get("msg") or resp.get("StatusMessage") or resp.get("_raw") or "未知错误")
+    if code == 19024 or "Key Words" in msg:
+        return f"飞书拒收(code={code})：未命中机器人【自定义关键词】，请把飞书里设置的关键词填到上方「飞书关键词」框中"
+    if code == 19021 or "sign" in msg.lower():
+        return f"飞书拒收(code={code})：签名校验失败，请检查「飞书加签密钥」是否完整复制"
+    if code == 19022 or "ip" in msg.lower():
+        return f"飞书拒收(code={code})：开启了 IP 白名单（开梯子会变 IP），建议在飞书机器人设置改用「自定义关键词」或「签名校验」"
+    return f"飞书返回失败(code={code})：{msg}"
+
+
+def _explain_dingtalk_error(resp: dict) -> str:
+    errcode = resp.get("errcode")
+    errmsg = str(resp.get("errmsg") or resp.get("_raw") or "未知错误")
+    low = errmsg.lower()
+    if errcode == 310000 and "keyword" in low:
+        return "钉钉拒收(310000)：未命中机器人【自定义关键词】，请把钉钉里设置的关键词填到上方「钉钉关键词」框中（或把钉钉关键词设为“A股”）"
+    if errcode == 310000 and ("sign" in low or "timestamp" in low):
+        return "钉钉拒收(310000)：开启了【加签】，请把钉钉机器人的 SEC... 密钥复制到上方「钉钉加签密钥」框中"
+    if errcode == 310000 and "ip" in low:
+        return "钉钉拒收(310000)：开启了【IP白名单】（开梯子后 IP 会变化），建议在钉钉机器人设置改用「自定义关键词」或「加签」"
+    return f"钉钉返回失败(errcode={errcode})：{errmsg}"
+
+
+def dispatch_external_notification(
+    title: str,
+    body: str,
+    return_detail: bool = False,
+    only_channel: str | None = None,
+):
     cfg = get_settings().get("notify", {})
     sent = []
     errors = []
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    details = []
 
-    # 1. Feishu
+    want_feishu = only_channel in (None, "all", "feishu")
+    want_ding = only_channel in (None, "all", "dingtalk")
+    want_email = only_channel in (None, "all", "email")
+
+    # 1. Feishu (飞书)
+    feishu_enabled = bool(cfg.get("feishu_enabled")) if only_channel in (None, "all") else want_feishu
     feishu = (cfg.get("feishu_webhook") or "").strip()
-    if feishu:
-        try:
-            req = urllib.request.Request(
-                feishu,
-                data=json.dumps({"msg_type": "text", "content": {"text": f"{title}\n{body}"}}).encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
-            )
-            with opener.open(req, timeout=10):
-                sent.append("飞书")
-        except Exception as e:
-            errors.append(f"飞书发送失败：{e}")
+    feishu_secret = (cfg.get("feishu_secret") or "").strip()
+    feishu_keyword = (cfg.get("feishu_keyword") or "").strip()
+    if want_feishu and feishu_enabled:
+        if not feishu:
+            errors.append("飞书已开启，但尚未填写 Webhook 地址")
+        else:
+            try:
+                payload = _build_feishu_payload(title, body, secret=feishu_secret, keyword=feishu_keyword)
+                resp, route = _post_json_smart(feishu, payload)
+                ok_feishu = (resp.get("code") == 0) or (resp.get("StatusCode") == 0)
+                if ok_feishu:
+                    sent.append(f"飞书({route})")
+                    details.append({"channel": "feishu", "ok": True, "route": route, "message": f"发送成功（{route}）"})
+                else:
+                    err_txt = _explain_feishu_error(resp)
+                    errors.append(err_txt)
+                    details.append({"channel": "feishu", "ok": False, "route": route, "message": err_txt})
+            except Exception as e:
+                err_txt = f"飞书网络发送失败：{e}"
+                errors.append(err_txt)
+                details.append({"channel": "feishu", "ok": False, "route": "", "message": err_txt})
 
-    # 2. DingTalk
+    # 2. DingTalk (钉钉)
+    ding_enabled = bool(cfg.get("dingtalk_enabled")) if only_channel in (None, "all") else want_ding
     ding = (cfg.get("dingtalk_webhook") or "").strip()
-    if ding:
-        try:
-            req = urllib.request.Request(
-                ding,
-                data=json.dumps({"msg_type": "text", "text": {"content": f"【A股工作台】{title}\n{body}"}}).encode("utf-8"),
-                headers={"Content-Type": "application/json; charset=utf-8"},
-            )
-            with opener.open(req, timeout=10):
-                sent.append("钉钉")
-        except Exception as e:
-            errors.append(f"钉钉发送失败：{e}")
+    ding_secret = (cfg.get("dingtalk_secret") or "").strip()
+    ding_keyword = (cfg.get("dingtalk_keyword") or "").strip()
+    if want_ding and ding_enabled:
+        if not ding:
+            errors.append("钉钉已开启，但尚未填写 Webhook 地址")
+        else:
+            try:
+                url, payload = _build_dingtalk_request(ding, title, body, secret=ding_secret, keyword=ding_keyword)
+                resp, route = _post_json_smart(url, payload)
+                if resp.get("errcode") == 0:
+                    sent.append(f"钉钉({route})")
+                    details.append({"channel": "dingtalk", "ok": True, "route": route, "message": f"发送成功（{route}）"})
+                else:
+                    err_txt = _explain_dingtalk_error(resp)
+                    errors.append(err_txt)
+                    details.append({"channel": "dingtalk", "ok": False, "route": route, "message": err_txt})
+            except Exception as e:
+                err_txt = f"钉钉网络发送失败：{e}"
+                errors.append(err_txt)
+                details.append({"channel": "dingtalk", "ok": False, "route": "", "message": err_txt})
 
     # 3. Email (QQ邮箱免费推微信：自动兼容 SSL 465 与 STARTTLS 587 双端口，并自动去除授权码空格)
     ecfg = cfg.get("email", {})
+    email_enabled = bool(ecfg.get("enabled")) if only_channel in (None, "all") else want_email
     sender = (ecfg.get("sender") or "").strip()
     auth_code = (ecfg.get("auth_code") or "").replace(" ", "").strip()
     receiver = (ecfg.get("receiver") or "").strip()
-    if ecfg.get("enabled") and sender and auth_code and receiver:
-        msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = f"【A股工作台】{title}"
-        msg["From"] = sender
-        msg["To"] = receiver
-        host = (ecfg.get("smtp_host") or "smtp.qq.com").strip()
-        port = int(ecfg.get("smtp_port") or 465)
-        methods = [("starttls", 587), ("ssl", 465)] if port == 587 else [("ssl", port), ("starttls", 587)]
-        last_err = None
-        ok_email = False
-        for mode, p in methods:
-            try:
-                if mode == "ssl":
-                    with smtplib.SMTP_SSL(host, p, timeout=12) as s:
-                        s.login(sender, auth_code)
-                        s.sendmail(sender, [receiver], msg.as_string())
-                else:
-                    with smtplib.SMTP(host, p, timeout=12) as s:
-                        s.ehlo()
-                        s.starttls()
-                        s.ehlo()
-                        s.login(sender, auth_code)
-                        s.sendmail(sender, [receiver], msg.as_string())
-                sent.append("邮箱")
-                ok_email = True
-                break
-            except Exception as e:
-                last_err = e
-        if not ok_email and last_err is not None:
-            errors.append(f"邮箱发送失败：{last_err}")
-    elif ecfg.get("enabled"):
-        errors.append("请补全发件邮箱、16位授权码和收件邮箱")
+    if want_email and email_enabled:
+        if not (sender and auth_code and receiver):
+            err_txt = "QQ邮箱已开启，请补全发件邮箱、16位授权码和收件邮箱"
+            errors.append(err_txt)
+            details.append({"channel": "email", "ok": False, "route": "", "message": err_txt})
+        else:
+            msg = MIMEText(body, "plain", "utf-8")
+            msg["Subject"] = f"【A股工作台】{title}"
+            msg["From"] = sender
+            msg["To"] = receiver
+            host = (ecfg.get("smtp_host") or "smtp.qq.com").strip()
+            port = int(ecfg.get("smtp_port") or 465)
+            methods = [("starttls", 587), ("ssl", 465)] if port == 587 else [("ssl", port), ("starttls", 587)]
+            last_err = None
+            ok_email = False
+            for mode, p in methods:
+                try:
+                    if mode == "ssl":
+                        with smtplib.SMTP_SSL(host, p, timeout=12) as s:
+                            s.login(sender, auth_code)
+                            s.sendmail(sender, [receiver], msg.as_string())
+                    else:
+                        with smtplib.SMTP(host, p, timeout=12) as s:
+                            s.ehlo()
+                            s.starttls()
+                            s.ehlo()
+                            s.login(sender, auth_code)
+                            s.sendmail(sender, [receiver], msg.as_string())
+                    sent.append("QQ邮箱")
+                    details.append({"channel": "email", "ok": True, "route": f"SMTP:{p}", "message": f"发送成功（SMTP {p}）"})
+                    ok_email = True
+                    break
+                except Exception as e:
+                    last_err = e
+            if not ok_email and last_err is not None:
+                err_txt = f"邮箱发送失败：{last_err}"
+                errors.append(err_txt)
+                details.append({"channel": "email", "ok": False, "route": "", "message": err_txt})
 
     if return_detail:
-        return {"ok": len(sent) > 0, "channels": sent, "errors": errors}
+        return {"ok": len(sent) > 0 and len(errors) == 0, "partial_ok": len(sent) > 0, "channels": sent, "errors": errors, "details": details}
     return sent
 
 

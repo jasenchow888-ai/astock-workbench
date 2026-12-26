@@ -76,7 +76,7 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.3.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.3.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -574,8 +574,16 @@ def api_save_settings(payload: dict):
 
 
 @app.post("/api/notify/test")
-def api_notify_test():
-    return dispatch_external_notification("测试提醒", "你的 A 股一体化工作台推送通道配置成功！", return_detail=True)
+def api_notify_test(payload: dict | None = Body(default=None)):
+    channel = (payload or {}).get("channel") or "all"
+    if channel not in ("all", "feishu", "dingtalk", "email"):
+        channel = "all"
+    return dispatch_external_notification(
+        "测试提醒",
+        "你的 A 股一体化工作台推送通道配置成功！当前预警监控正常待命中。",
+        return_detail=True,
+        only_channel=channel,
+    )
 
 
 @app.get("/api/backup/export")

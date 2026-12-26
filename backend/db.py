@@ -26,8 +26,14 @@ DEFAULT_SETTINGS = {
     "notify": {
         "in_app_sound": True,
         "desktop_popup": True,
+        "feishu_enabled": False,
         "feishu_webhook": "",
+        "feishu_secret": "",
+        "feishu_keyword": "",
+        "dingtalk_enabled": False,
         "dingtalk_webhook": "",
+        "dingtalk_secret": "",
+        "dingtalk_keyword": "",
         "email": {
             "enabled": False,
             "smtp_host": "smtp.qq.com",
@@ -395,7 +401,13 @@ def get_settings() -> dict:
             return json.loads(json.dumps(DEFAULT_SETTINGS))
         try:
             saved = json.loads(row["value_json"])
-            return _deep_merge(DEFAULT_SETTINGS, saved)
+            merged = _deep_merge(DEFAULT_SETTINGS, saved)
+            saved_notify = saved.get("notify") or {}
+            if "feishu_enabled" not in saved_notify and (merged["notify"].get("feishu_webhook") or "").strip():
+                merged["notify"]["feishu_enabled"] = True
+            if "dingtalk_enabled" not in saved_notify and (merged["notify"].get("dingtalk_webhook") or "").strip():
+                merged["notify"]["dingtalk_enabled"] = True
+            return merged
         except Exception:
             return json.loads(json.dumps(DEFAULT_SETTINGS))
 

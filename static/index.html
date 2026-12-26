@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.3.0</title>
+  <title>A股一体化选股与盯盘工作台 v1.3.1</title>
   <meta name="description" content="浅色清爽的个人A股选股、K线看图、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
   <link rel="stylesheet" href="/static/css/style.css" />
 </head>
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.3.0 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.3.1 最新版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -629,24 +629,94 @@
             </div>
 
             <div class="card">
-              <div class="card-head">
+              <div class="card-head" style="flex-wrap:wrap">
                 <h2 class="card-title">3. 免费手机推送 &amp; Windows 定时任务</h2>
-                <button id="btnTestNotify" class="btn btn-sm">发一条测试提醒</button>
+                <button id="btnTestNotify" class="btn btn-sm btn-primary">测试已勾选通道</button>
               </div>
-              <div class="grid-2" style="gap:10px">
-                <div class="field"><label>飞书机器人 Webhook（可选）</label><input id="s_feishu_webhook" type="text" placeholder="https://open.feishu.cn/..." /></div>
-                <div class="field"><label>钉钉机器人 Webhook（可选）</label><input id="s_dingtalk_webhook" type="text" placeholder="https://oapi.dingtalk.com/..." /></div>
+
+              <!-- 快捷防刷屏通道切换栏 -->
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border);margin-bottom:10px">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                  <span style="font-size:12px;font-weight:600;color:var(--text-sub)">发送模式：</span>
+                  <button type="button" class="btn btn-sm" onclick="setNotifyPreset('feishu')">仅飞书</button>
+                  <button type="button" class="btn btn-sm" onclick="setNotifyPreset('dingtalk')">仅钉钉</button>
+                  <button type="button" class="btn btn-sm" onclick="setNotifyPreset('email')">仅QQ邮箱</button>
+                  <button type="button" class="btn btn-sm" onclick="setNotifyPreset('all')">全部开启</button>
+                  <button type="button" class="btn btn-sm" onclick="setNotifyPreset('none')">全部关闭</button>
+                </div>
+                <span class="muted" style="font-size:11.5px">开/关梯子均自动直连优先，失败自动切代理</span>
               </div>
-              <label class="checkbox-row" style="padding-top:10px;margin-bottom:8px">
-                <input id="s_email_enabled" type="checkbox" />
-                <span>开启 QQ 邮箱免费推微信（微信关注【QQ邮箱提醒】公众号即可 0 元接收）</span>
-              </label>
-              <div class="grid-3" style="gap:8px">
-                <div class="field"><label>发件 QQ 邮箱</label><input id="s_email_sender" type="text" placeholder="12345@qq.com" /></div>
-                <div class="field"><label>16 位授权码</label><input id="s_email_auth_code" type="password" /></div>
-                <div class="field"><label>收件邮箱</label><input id="s_email_receiver" type="text" placeholder="12345@qq.com" /></div>
+
+              <!-- 飞书通道 -->
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:#fff">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                  <label class="checkbox-row" style="padding:0;font-weight:600">
+                    <input id="s_feishu_enabled" type="checkbox" />
+                    <span>开启飞书机器人推送</span>
+                  </label>
+                  <button type="button" class="btn btn-sm" onclick="testSingleNotify('feishu')">单测飞书</button>
+                </div>
+                <div class="field" style="margin-bottom:8px">
+                  <label>飞书机器人 Webhook 地址</label>
+                  <input id="s_feishu_webhook" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                </div>
+                <div class="grid-2" style="gap:8px">
+                  <div class="field">
+                    <label>飞书加签密钥 <span class="tip" data-tip="若飞书机器人安全设置勾选了「签名校验」，请把密钥填到这里；未开启请留空。">?</span></label>
+                    <input id="s_feishu_secret" type="password" placeholder="开启签名校验时填（选填）" />
+                  </div>
+                  <div class="field">
+                    <label>飞书自定义关键词 <span class="tip" data-tip="若飞书机器人勾选了「自定义关键词」（如 预警 / 股票），填到这里发送时会自动带上；未开启请留空。">?</span></label>
+                    <input id="s_feishu_keyword" type="text" placeholder="开启关键词时填，如：预警（选填）" />
+                  </div>
+                </div>
               </div>
-              <div style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border)">
+
+              <!-- 钉钉通道 -->
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px;background:#fff">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                  <label class="checkbox-row" style="padding:0;font-weight:600">
+                    <input id="s_dingtalk_enabled" type="checkbox" />
+                    <span>开启钉钉机器人推送</span>
+                  </label>
+                  <button type="button" class="btn btn-sm" onclick="testSingleNotify('dingtalk')">单测钉钉</button>
+                </div>
+                <div class="field" style="margin-bottom:8px">
+                  <label>钉钉机器人 Webhook 地址</label>
+                  <input id="s_dingtalk_webhook" type="text" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+                </div>
+                <div class="grid-2" style="gap:8px">
+                  <div class="field">
+                    <label>钉钉加签密钥 (SEC...) <span class="tip" data-tip="若钉钉机器人安全设置勾选了「加签」，请把 SEC 开头的密钥完整填到这里；未开启请留空。">?</span></label>
+                    <input id="s_dingtalk_secret" type="password" placeholder="SEC...（开启加签时填，选填）" />
+                  </div>
+                  <div class="field">
+                    <label>钉钉自定义关键词 <span class="tip" data-tip="若钉钉机器人勾选了「自定义关键词」（如 预警 / A股），填到这里发送时会自动带上；未开启请留空。">?</span></label>
+                    <input id="s_dingtalk_keyword" type="text" placeholder="开启关键词时填，如：预警（选填）" />
+                  </div>
+                </div>
+              </div>
+
+              <!-- QQ 邮箱推微信通道 -->
+              <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:10px;background:#fff">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                  <label class="checkbox-row" style="padding:0;font-weight:600">
+                    <input id="s_email_enabled" type="checkbox" />
+                    <span>开启 QQ 邮箱免费推微信（关注【QQ邮箱提醒】公众号 0 元接收）</span>
+                  </label>
+                  <button type="button" class="btn btn-sm" onclick="testSingleNotify('email')">单测邮箱</button>
+                </div>
+                <div class="grid-3" style="gap:8px">
+                  <div class="field"><label>发件 QQ 邮箱</label><input id="s_email_sender" type="text" placeholder="12345@qq.com" /></div>
+                  <div class="field"><label>16 位授权码</label><input id="s_email_auth_code" type="password" /></div>
+                  <div class="field"><label>收件邮箱</label><input id="s_email_receiver" type="text" placeholder="12345@qq.com" /></div>
+                </div>
+              </div>
+
+              <!-- 测试结果与错误诊断展示区 -->
+              <div id="notifyTestResultBox" style="display:none;padding:9px 12px;border-radius:8px;font-size:12.5px;margin-bottom:10px;line-height:1.55"></div>
+
+              <div style="margin-top:8px;padding-top:12px;border-top:1px dashed var(--border)">
                 <div class="grid-2" style="gap:10px;margin-bottom:8px">
                   <div class="field">
                     <label>临近止损/止盈提前预警 (%) <span class="tip" data-tip="默认 1%：股价距软止损或目标止盈仅差 1% 时提前发提醒，给你留足反应时间！填 0 表示关闭提前预警。">?</span></label>

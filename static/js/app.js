@@ -978,8 +978,14 @@ async function loadSettingsPage() {
   toggleAiProviderUI();
 
   const n = state.settings.notify;
+  $("s_feishu_enabled").checked = !!n.feishu_enabled;
   $("s_feishu_webhook").value = n.feishu_webhook || "";
+  $("s_feishu_secret").value = n.feishu_secret || "";
+  $("s_feishu_keyword").value = n.feishu_keyword || "";
+  $("s_dingtalk_enabled").checked = !!n.dingtalk_enabled;
   $("s_dingtalk_webhook").value = n.dingtalk_webhook || "";
+  $("s_dingtalk_secret").value = n.dingtalk_secret || "";
+  $("s_dingtalk_keyword").value = n.dingtalk_keyword || "";
   $("s_email_enabled").checked = !!n.email?.enabled;
   $("s_email_sender").value = n.email?.sender || "";
   $("s_email_auth_code").value = n.email?.auth_code || "";
@@ -1601,8 +1607,14 @@ function bindEvents() {
       method: "PUT",
       body: {
         notify: {
+          feishu_enabled: $("s_feishu_enabled").checked,
           feishu_webhook: $("s_feishu_webhook").value.trim(),
+          feishu_secret: $("s_feishu_secret").value.trim(),
+          feishu_keyword: $("s_feishu_keyword").value.trim(),
+          dingtalk_enabled: $("s_dingtalk_enabled").checked,
           dingtalk_webhook: $("s_dingtalk_webhook").value.trim(),
+          dingtalk_secret: $("s_dingtalk_secret").value.trim(),
+          dingtalk_keyword: $("s_dingtalk_keyword").value.trim(),
           email: {
             enabled: $("s_email_enabled").checked,
             sender: $("s_email_sender").value.trim(),
@@ -1618,32 +1630,74 @@ function bindEvents() {
       },
     });
     state.settings = res.settings;
-    if (!silent) toast("推送与盘中盯盘预警配置已保存");
+    if (!silent) toast("推送通道与盘中盯盘预警配置已保存");
   }
 
-  $("btnSaveNotifySettings").addEventListener("click", () => saveNotifySettings(false));
+  function showNotifyTestBox(isOk, lines) {
+    const box = $("notifyTestResultBox");
+    if (!box) return;
+    box.style.display = "block";
+    box.style.background = isOk ? "#f0fdf4" : "#fef2f2";
+    box.style.border = `1px solid ${isOk ? "#86efac" : "#fecaca"}`;
+    box.style.color = isOk ? "#166534" : "#991b1b";
+    box.innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join("");
+  }
 
-  $("btnTestNotify").addEventListener("click", async () => {
+  window.setNotifyPreset = async function (mode) {
+    $("s_feishu_enabled").checked = mode === "feishu" || mode === "all";
+    $("s_dingtalk_enabled").checked = mode === "dingtalk" || mode === "all";
+    $("s_email_enabled").checked = mode === "email" || mode === "all";
+    await saveNotifySettings(true);
+    const labelMap = {
+      feishu: "已切换为【仅飞书推送】（不打扰钉钉/邮箱）",
+      dingtalk: "已切换为【仅钉钉推送】（不打扰飞书/邮箱）",
+      email: "已切换为【仅 QQ 邮箱推微信】",
+      all: "已开启【全部通道同步推送】",
+      none: "已关闭所有外部手机推送（仅保留网页内提醒）",
+    };
+    toast(labelMap[mode] || "已切换推送通道");
+  };
+
+  async function runNotifyTest(channel = "all") {
     const btn = $("btnTestNotify");
     btn.disabled = true;
     btn.textContent = "发送中...";
     try {
       await saveNotifySettings(true);
-      const res = await api("/api/notify/test", { method: "POST" });
-      if (res.ok) {
-        toast(`✅ 测试提醒已发送到：${res.channels.join("、")}`);
-      } else if (res.errors?.length) {
-        toast("❌ " + res.errors.join("；"));
-      } else {
-        toast("尚未勾选或填写有效的邮箱/飞书/钉钉通道");
+      const res = await api("/api/notify/test", { method: "POST", body: { channel } });
+      const lines = [];
+      if (res.channels?.length) {
+        lines.push(`✅ 发送成功：${res.channels.join("、")}`);
       }
+      if (res.errors?.length) {
+        for (const err of res.errors) lines.push(`❌ ${err}`);
+      }
+      if (!lines.length) {
+        lines.push("⚠ 当前没有勾选任何推送通道！请先勾选飞书、钉钉或 QQ 邮箱（或点上方快捷模式按钮）。");
+      }
+      showNotifyTestBox(res.ok && !res.errors?.length, lines);
+      toast(lines[0]);
     } catch (e) {
+      showNotifyTestBox(false, [`❌ 测试发送异常：${e.message}`]);
       toast("测试发送异常：" + e.message);
     } finally {
       btn.disabled = false;
-      btn.textContent = "发一条测试提醒";
+      btn.textContent = "测试已勾选通道";
     }
+  }
+
+  window.testSingleNotify = (ch) => runNotifyTest(ch);
+
+  // Auto-check channel switch when user pastes a new webhook
+  $("s_feishu_webhook").addEventListener("input", () => {
+    if ($("s_feishu_webhook").value.trim()) $("s_feishu_enabled").checked = true;
   });
+  $("s_dingtalk_webhook").addEventListener("input", () => {
+    if ($("s_dingtalk_webhook").value.trim()) $("s_dingtalk_enabled").checked = true;
+  });
+
+  $("btnSaveNotifySettings").addEventListener("click", () => saveNotifySettings(false));
+  $("btnTestNotify").addEventListener("click", () => runNotifyTest("all"));
 
   $("btnApplySchedule").addEventListener("click", async () => {
     const res = await api("/api/schedule/windows", {
