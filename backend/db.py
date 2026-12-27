@@ -69,6 +69,20 @@ DEFAULT_SETTINGS = {
         "last_fundamentals_date": "",
         "data_mode": "auto",
     },
+    "discovery": {
+        "enabled": True,
+        "push_live_enabled": False,  # 须用户1日工程验收后手动开启，绝不按日期自动解锁
+        "poll_seconds": 60,
+        "tail_poll_seconds": 45,
+        "daily_max_alerts": 3,
+        "morning_max_alerts": 2,
+        "afternoon_max_alerts": 2,
+        "strategies": ["v1_ultrashort", "v2_slowbull"],
+        "struct_stop_min_pct": 3.0,
+        "struct_stop_max_pct": 7.5,
+        "soft_stop_ratio": 0.6,
+        "freshness_mode": "strict",
+    },
 }
 
 BUILTIN_STRATEGIES = [
@@ -362,6 +376,53 @@ def init_db():
                 result_count INTEGER NOT NULL DEFAULT 0,
                 results_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS daily_voids (
+                trade_date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'all',
+                reason TEXT NOT NULL,
+                invalid_price REAL DEFAULT 0,
+                triggered_price REAL DEFAULT 0,
+                triggered_at TEXT NOT NULL,
+                PRIMARY KEY (trade_date, code, source, reason)
+            );
+
+            CREATE TABLE IF NOT EXISTS opportunity_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_id TEXT NOT NULL UNIQUE,
+                trade_date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                strategy_id TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT 'dynamic',
+                session_bucket TEXT NOT NULL DEFAULT 'morning',
+                status TEXT NOT NULL DEFAULT 'observed',
+                delivery_status TEXT NOT NULL DEFAULT 'none',
+                buy_price REAL DEFAULT 0,
+                max_buy_price REAL DEFAULT 0,
+                soft_stop REAL DEFAULT 0,
+                hard_stop REAL DEFAULT 0,
+                target_price REAL DEFAULT 0,
+                invalid_price REAL DEFAULT 0,
+                shares INTEGER DEFAULT 0,
+                hard_net_loss REAL DEFAULT 0,
+                target_net_profit REAL DEFAULT 0,
+                exact_rr REAL DEFAULT 0,
+                buy_amt REAL DEFAULT 0,
+                reserved_cash REAL DEFAULT 0,
+                cash_released INTEGER NOT NULL DEFAULT 0,
+                market_prev_light TEXT DEFAULT '',
+                market_today_light TEXT DEFAULT '',
+                idx_quote_time TEXT DEFAULT '',
+                stk_quote_time TEXT DEFAULT '',
+                ann_checked_at TEXT DEFAULT '',
+                reason_text TEXT DEFAULT '',
+                reject_reason TEXT DEFAULT '',
+                payload_json TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );
             """
         )
@@ -1286,3 +1347,296 @@ def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
         "trades_replaced": validated_trades is not None,
         "trades_count": len(validated_trades) if validated_trades is not None else None,
     }
+
+
+# ---------------- v1.7 盘中作废记录、原子额度占位与资金互斥辅助 ----------------
+def record_daily_void(
+    trade_date: str,
+    code: str,
+    reason: str,
+    *,
+    source: str = "all",
+    invalid_price: float = 0.0,
+    triggered_price: float = 0.0,
+    triggered_at: str = "",
+) -> None:
+    c = str(code).zfill(6)
+    ts = triggered_at or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO daily_voids (
+                trade_date, code, source, reason, invalid_price, triggered_price, triggered_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (trade_date, c, source, reason, float(invalid_price or 0), float(triggered_price or 0), ts),
+        )
+
+
+def list_daily_voids(trade_date: str, code: str | None = None) -> list[dict]:
+    with get_conn() as conn:
+        if code:
+            rows = conn.execute(
+                "SELECT * FROM daily_voids WHERE trade_date = ? AND code = ? ORDER BY triggered_at ASC",
+                (trade_date, str(code).zfill(6)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM daily_voids WHERE trade_date = ? ORDER BY triggered_at ASC",
+                (trade_date,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def is_code_voided_today(trade_date: str, code: str, reasons: tuple[str, ...] | None = None) -> dict | None:
+    rows = list_daily_voids(trade_date, code)
+    for r in rows:
+        if reasons is None or r["reason"] in reasons:
+            return r
+    return None
+
+
+def get_quota_usage(trade_date: str, *, include_shadow: bool = False) -> dict:
+    """统计当日新机会额度：
+    - 默认仅计实盘推送占位（pending / sent / unknown 且 delivery_status 为 pending/platform_accepted/unknown）；
+    - include_shadow=True 时另统计工程观察模式拟推送（shadow_ready）额度，便于 1 日实网演练验证 2+1/1+2/0+2，且不污染实盘额度。
+    """
+    with get_conn() as conn:
+        live_rows = conn.execute(
+            """
+            SELECT code, session_bucket, status, delivery_status
+            FROM opportunity_events
+            WHERE trade_date = ? AND status IN ('pending', 'sent', 'unknown')
+              AND delivery_status IN ('pending', 'platform_accepted', 'unknown')
+            """,
+            (trade_date,),
+        ).fetchall()
+        shadow_rows = conn.execute(
+            """
+            SELECT code, session_bucket, status, delivery_status
+            FROM opportunity_events
+            WHERE trade_date = ? AND status = 'shadow_ready'
+            """,
+            (trade_date,),
+        ).fetchall()
+    rows = list(live_rows) + (list(shadow_rows) if include_shadow else [])
+    morning = sum(1 for r in rows if r["session_bucket"] == "morning")
+    afternoon = sum(1 for r in rows if r["session_bucket"] == "afternoon")
+    codes = sorted({r["code"] for r in rows})
+    return {
+        "trade_date": trade_date,
+        "total_used": len(rows),
+        "morning_used": morning,
+        "afternoon_used": afternoon,
+        "occupied_codes": codes,
+        "live_total_used": len(live_rows),
+        "live_morning_used": sum(1 for r in live_rows if r["session_bucket"] == "morning"),
+        "live_afternoon_used": sum(1 for r in live_rows if r["session_bucket"] == "afternoon"),
+        "shadow_total_used": len(shadow_rows),
+        "shadow_morning_used": sum(1 for r in shadow_rows if r["session_bucket"] == "morning"),
+        "shadow_afternoon_used": sum(1 for r in shadow_rows if r["session_bucket"] == "afternoon"),
+    }
+
+
+def get_active_reserved_cash(trade_date: str, *, include_shadow: bool = False) -> tuple[float, list[dict]]:
+    """返回当日未释放的已推送/待发实盘机会计划资金占位总额（防同一笔钱同时推两只股票）。
+    include_shadow=True 时同时计入 shadow_ready，用于工程观察模式演练资金互斥。
+    """
+    statuses = ("pending", "sent", "unknown", "shadow_ready") if include_shadow else ("pending", "sent", "unknown")
+    placeholders = ",".join("?" for _ in statuses)
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"""
+            SELECT signal_id, code, name, reserved_cash, buy_price, shares, status, created_at
+            FROM opportunity_events
+            WHERE trade_date = ?
+              AND cash_released = 0
+              AND reserved_cash > 0
+              AND status IN ({placeholders})
+            ORDER BY id ASC
+            """,
+            (trade_date, *statuses),
+        ).fetchall()
+    items = [dict(r) for r in rows]
+    total = round(sum(float(x["reserved_cash"] or 0.0) for x in items), 2)
+    return total, items
+
+
+def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow_mode: bool = False) -> dict:
+    """在单事务中原子校验并落盘机会事件。
+    当 consume_quota=True（实盘推送或工程观察拟推送）时严格执行：
+    - 每股每日最多 1 次；
+    - 上午 ≤ morning_max_alerts (默认2)、下午 ≤ afternoon_max_alerts (默认2)、全天 ≤ daily_max_alerts (默认3)。
+    """
+    cfg = get_settings().get("discovery", {})
+    max_daily = int(cfg.get("daily_max_alerts", 3))
+    max_morning = int(cfg.get("morning_max_alerts", 2))
+    max_afternoon = int(cfg.get("afternoon_max_alerts", 2))
+
+    trade_date = str(event["trade_date"])
+    code = str(event["code"]).zfill(6)
+    bucket = str(event.get("session_bucket") or "morning")
+    now = event.get("created_at") or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if consume_quota:
+            if shadow_mode:
+                rows = conn.execute(
+                    """
+                    SELECT code, session_bucket
+                    FROM opportunity_events
+                    WHERE trade_date = ?
+                      AND (
+                        status = 'shadow_ready'
+                        OR (status IN ('pending', 'sent', 'unknown') AND delivery_status IN ('pending', 'platform_accepted', 'unknown'))
+                      )
+                    """,
+                    (trade_date,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT code, session_bucket
+                    FROM opportunity_events
+                    WHERE trade_date = ?
+                      AND status IN ('pending', 'sent', 'unknown')
+                      AND delivery_status IN ('pending', 'platform_accepted', 'unknown')
+                    """,
+                    (trade_date,),
+                ).fetchall()
+            if any(r["code"] == code for r in rows):
+                return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已占用过 1 次提醒额度"}
+            if len(rows) >= max_daily:
+                return {"ok": False, "reason": "daily_quota_full", "message": f"今日全天新机会额度({max_daily}只)已用满"}
+            if bucket == "morning" and sum(1 for r in rows if r["session_bucket"] == "morning") >= max_morning:
+                return {"ok": False, "reason": "morning_quota_full", "message": f"上午新机会额度({max_morning}只)已用满（保留名额给下午）"}
+            if bucket == "afternoon" and sum(1 for r in rows if r["session_bucket"] == "afternoon") >= max_afternoon:
+                return {"ok": False, "reason": "afternoon_quota_full", "message": f"下午新机会额度({max_afternoon}只)已用满"}
+
+        conn.execute(
+            """
+            INSERT INTO opportunity_events (
+                signal_id, trade_date, code, name, strategy_id, source, session_bucket,
+                status, delivery_status, buy_price, max_buy_price, soft_stop, hard_stop,
+                target_price, invalid_price, shares, hard_net_loss, target_net_profit,
+                exact_rr, buy_amt, reserved_cash, cash_released, market_prev_light,
+                market_today_light, idx_quote_time, stk_quote_time, ann_checked_at,
+                reason_text, reject_reason, payload_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(signal_id) DO UPDATE SET
+                status = excluded.status,
+                delivery_status = excluded.delivery_status,
+                reject_reason = excluded.reject_reason,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                str(event["signal_id"]),
+                trade_date,
+                code,
+                str(event.get("name") or code),
+                str(event.get("strategy_id") or ""),
+                str(event.get("source") or "dynamic"),
+                bucket,
+                str(event.get("status") or ("shadow_ready" if shadow_mode else ("pending" if consume_quota else "observed"))),
+                str(event.get("delivery_status") or ("shadow" if shadow_mode else ("pending" if consume_quota else "none"))),
+                float(event.get("buy_price") or 0.0),
+                float(event.get("max_buy_price") or 0.0),
+                float(event.get("soft_stop") or 0.0),
+                float(event.get("hard_stop") or 0.0),
+                float(event.get("target_price") or 0.0),
+                float(event.get("invalid_price") or 0.0),
+                int(event.get("shares") or 0),
+                float(event.get("hard_net_loss") or 0.0),
+                float(event.get("target_net_profit") or 0.0),
+                float(event.get("exact_rr") or 0.0),
+                float(event.get("buy_amt") or 0.0),
+                float(event.get("reserved_cash") or 0.0),
+                int(event.get("cash_released") or 0),
+                str(event.get("market_prev_light") or ""),
+                str(event.get("market_today_light") or ""),
+                str(event.get("idx_quote_time") or ""),
+                str(event.get("stk_quote_time") or ""),
+                str(event.get("ann_checked_at") or ""),
+                str(event.get("reason_text") or ""),
+                str(event.get("reject_reason") or ""),
+                json.dumps(event.get("payload") or {}, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+    return {"ok": True, "signal_id": str(event["signal_id"])}
+
+
+def update_opportunity_delivery(
+    signal_id: str,
+    *,
+    status: str,
+    delivery_status: str,
+    reject_reason: str | None = None,
+    release_cash: bool = False,
+) -> None:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        if reject_reason is not None:
+            conn.execute(
+                """
+                UPDATE opportunity_events
+                SET status = ?, delivery_status = ?, reject_reason = ?,
+                    cash_released = CASE WHEN ? THEN 1 ELSE cash_released END,
+                    updated_at = ?
+                WHERE signal_id = ?
+                """,
+                (status, delivery_status, reject_reason, 1 if release_cash else 0, now, signal_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE opportunity_events
+                SET status = ?, delivery_status = ?,
+                    cash_released = CASE WHEN ? THEN 1 ELSE cash_released END,
+                    updated_at = ?
+                WHERE signal_id = ?
+                """,
+                (status, delivery_status, 1 if release_cash else 0, now, signal_id),
+            )
+
+
+def dismiss_opportunity_event(signal_id: str, reason: str = "用户主动放弃该计划，释放资金占用") -> bool:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE opportunity_events
+            SET cash_released = 1, reject_reason = CASE WHEN reject_reason = '' THEN ? ELSE reject_reason END,
+                updated_at = ?
+            WHERE signal_id = ?
+            """,
+            (reason, now, signal_id),
+        )
+        return cur.rowcount > 0
+
+
+def list_opportunity_events(trade_date: str | None = None, limit: int = 80) -> list[dict]:
+    with get_conn() as conn:
+        if trade_date:
+            rows = conn.execute(
+                "SELECT * FROM opportunity_events WHERE trade_date = ? ORDER BY id DESC LIMIT ?",
+                (trade_date, int(limit)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM opportunity_events ORDER BY id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d.pop("payload_json", "{}") or "{}")
+        except Exception:
+            d["payload"] = {}
+        out.append(d)
+    return out
+

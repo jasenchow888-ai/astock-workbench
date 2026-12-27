@@ -688,6 +688,81 @@ window.removeWatchItem = async function (ev, code, name) {
 
 function renderWatchlist() {
   const box = $("watchListContainer");
+  if (state.watchTab === "dynamic") {
+    const disc = state.discovery || {};
+    const events = disc.events || [];
+    const s1 = disc.stage1_candidates || [];
+    const tailV2 = disc.tail_v2_previews || [];
+    if (!events.length && !s1.length && !tailV2.length) {
+      box.innerHTML = `<div class="muted" style="padding:18px;text-align:center;font-size:12px">今日暂无盘中动态发现候选。<br/>开市后每分钟自动扫描可达池（09:55–11:30 / 13:00–14:50 严控终审）。</div>`;
+      return;
+    }
+    const statusMap = {
+      shadow_ready: { cls: "badge-yellow", lbl: "拟推送(观察模式)" },
+      sent: { cls: "badge-green", lbl: "已推送复核" },
+      pending: { cls: "badge-blue", lbl: "待发送" },
+      cash_conflict_standby: { cls: "badge-yellow", lbl: "资金互斥备选" },
+      observed: { cls: "badge-gray", lbl: "仅本地观察" },
+      failed: { cls: "badge-red", lbl: "发送失败" },
+      unknown: { cls: "badge-yellow", lbl: "结果未知" },
+    };
+    let html = "";
+    if (events.length) {
+      html += events
+        .map((ev) => {
+          const st = statusMap[ev.status] || { cls: "badge-gray", lbl: ev.status || "观察" };
+          const canDismiss = !ev.cash_released && Number(ev.reserved_cash || 0) > 0 && ["shadow_ready", "sent", "pending", "unknown"].includes(ev.status);
+          return `
+          <div class="watch-item ${ev.code === state.currentCode ? "active" : ""}" style="flex-direction:column;align-items:stretch;gap:4px" onclick="openStockChart('${ev.code}')">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
+              <span style="font-weight:600;font-size:12.5px">${esc(ev.name)} <span class="num muted" style="font-weight:400">${ev.code}</span></span>
+              <span class="badge ${st.cls}" style="font-size:10px;padding:1px 5px">${st.lbl}</span>
+            </div>
+            <div class="num muted" style="font-size:11px">
+              买≤${Number(ev.max_buy_price || ev.buy_price || 0).toFixed(2)} ｜ 止损 ${Number(ev.hard_stop || 0).toFixed(2)} ｜ 目标 ${Number(ev.target_price || 0).toFixed(2)} ｜ 净比 ${Number(ev.exact_rr || 0).toFixed(2)}
+            </div>
+            ${ev.reject_reason ? `<div style="font-size:11px;color:#b45309">${esc(ev.reject_reason)}</div>` : ""}
+            ${canDismiss ? `<div style="display:flex;justify-content:flex-end"><button class="btn btn-sm" style="height:22px;font-size:11px" onclick="dismissDiscoverySignal(event,'${esc(ev.signal_id)}')">放弃并释放 ${Number(ev.reserved_cash).toFixed(0)}元占位</button></div>` : ""}
+          </div>`;
+        })
+        .join("");
+    }
+    if (s1.length) {
+      html += `<div class="muted" style="padding:6px 10px;font-size:11px;background:#f8fafc;border-top:1px solid var(--border)">阶段一回踩追踪（${s1.length}只，待3根完整分钟线企稳）</div>`;
+      html += s1
+        .slice(0, 10)
+        .map(
+          (c) => `
+          <div class="watch-item ${c.code === state.currentCode ? "active" : ""}" onclick="openStockChart('${c.code}')">
+            <div>
+              <div style="font-weight:600;font-size:12.5px">${esc(c.name)} <span class="num muted">${c.code}</span></div>
+              <div class="muted" style="font-size:11px">${esc(c.stage2_reason || "等待1分钟企稳")}</div>
+            </div>
+            <div style="text-align:right">
+              <div class="num" style="font-weight:600">${Number(c.price || 0).toFixed(2)}</div>
+              <div class="num ${chgCls(c.chg_pct)}" style="font-size:11px">${fmtSigned(c.chg_pct, "%")}</div>
+            </div>
+          </div>`
+        )
+        .join("");
+    }
+    if (tailV2.length) {
+      html += `<div class="muted" style="padding:6px 10px;font-size:11px;background:#eff6ff;border-top:1px solid var(--border)">V2.1 尾盘预览（${tailV2.length}只，须收盘后确认）</div>`;
+      html += tailV2
+        .slice(0, 8)
+        .map(
+          (c) => `
+          <div class="watch-item ${c.code === state.currentCode ? "active" : ""}" onclick="openStockChart('${c.code}')">
+            <div><div style="font-weight:600;font-size:12.5px">${esc(c.name)}</div><div class="num muted" style="font-size:11px">${c.code}</div></div>
+            <div class="num" style="font-weight:600">${Number(c.price || 0).toFixed(2)}</div>
+          </div>`
+        )
+        .join("");
+    }
+    box.innerHTML = html;
+    return;
+  }
+
   let list = state.watchlist;
   if (state.watchTab === "focus") list = list.filter((w) => w.status === "focus");
   else if (state.watchTab === "holding") list = list.filter((w) => w.status === "holding");
@@ -2606,10 +2681,86 @@ function bindEvents() {
     }
     e.target.value = "";
   });
+
+  // v1.7.0 全市场盘中机会监控开关（绝不自动解锁正式推手机）
+  if ($("chkDiscEnabled")) {
+    $("chkDiscEnabled").addEventListener("change", async (e) => {
+      try {
+        const res = await api("/api/discovery/toggle", { method: "POST", body: { enabled: e.target.checked } });
+        renderDiscoveryStatusBar(res);
+        toast(e.target.checked ? "已开启全市场盘中机会发现" : "已暂停全市场盘中发现（持仓风控与当日作废/额度保持有效）");
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast("切换失败：" + err.message);
+      }
+    });
+  }
+  if ($("chkDiscPushLive")) {
+    $("chkDiscPushLive").addEventListener("change", async (e) => {
+      if (e.target.checked) {
+        const ok = confirm(
+          "确认要手动开启【正式手机推送】吗？\n\n" +
+            "建议先在工程观察模式下完整运行至少 1 个交易日（09:20–15:10），核对覆盖率、时效与拟推送记录无误后再开启。\n" +
+            "开启后符合全套风控（硬止损≤预算、精确净比≥1.5、完整公告无高危、非红灯、09:55–11:30/13:00–14:50）的新机会将推送到您已开启的手机通道。"
+        );
+        if (!ok) {
+          e.target.checked = false;
+          return;
+        }
+      }
+      try {
+        const res = await api("/api/discovery/toggle", { method: "POST", body: { push_live_enabled: e.target.checked } });
+        renderDiscoveryStatusBar(res);
+        toast(e.target.checked ? "已手动开启正式手机推送" : "已切回工程观察模式（仅本地记录拟推送，不推手机）");
+      } catch (err) {
+        e.target.checked = !e.target.checked;
+        toast("切换失败：" + err.message);
+      }
+    });
+  }
+  if ($("btnDiscRunOnce")) {
+    $("btnDiscRunOnce").addEventListener("click", async () => {
+      const btn = $("btnDiscRunOnce");
+      btn.disabled = true;
+      btn.textContent = "扫描中...";
+      try {
+        const res = await api("/api/discovery/run-once", { method: "POST" });
+        renderDiscoveryStatusBar(res);
+        toast(res.last_summary || "已完成一轮可达池扫描");
+      } catch (err) {
+        toast("扫描失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "立即扫一轮";
+      }
+    });
+  }
 }
 
-// ---------------- 启动 + 后台预警弹窗/TTS 语音轮询 ----------------
+window.openDynamicCandidatesTab = function () {
+  state.watchTab = "dynamic";
+  document.querySelectorAll(".watch-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.wtab === "dynamic");
+  });
+  switchPage("chart");
+  setTimeout(renderWatchlist, 60);
+};
+
+window.dismissDiscoverySignal = async function (ev, signalId) {
+  ev.stopPropagation();
+  try {
+    const res = await api(`/api/discovery/dismiss/${encodeURIComponent(signalId)}`, { method: "POST" });
+    if (res.discovery) renderDiscoveryStatusBar(res.discovery);
+    renderWatchlist();
+    toast("已标记放弃该计划，对应资金占位已释放");
+  } catch (err) {
+    toast("释放失败：" + err.message);
+  }
+};
+
+// ---------------- 启动 + 后台预警弹窗/TTS 语音与 15s 共享状态同步 ----------------
 let _lastKnownAlertId = 0;
+let _liveFailCount = 0;
 
 async function pollAlertsQuietly() {
   try {
@@ -2626,6 +2777,30 @@ async function pollAlertsQuietly() {
   } catch (_) {}
 }
 
+async function pollLiveStatus() {
+  if (document.hidden) return;
+  try {
+    const res = await api("/api/live-status");
+    _liveFailCount = 0;
+    if (res.market) {
+      if (state.overview) state.overview.market = res.market;
+      renderMarketHeader(res.market);
+    }
+    if (res.monitor_state) updateMonitorUI(res.monitor_state);
+    if (res.discovery) renderDiscoveryStatusBar(res.discovery);
+    if (res.unread_alerts != null) {
+      $("alertUnreadDot").style.display = res.unread_alerts > 0 ? "inline-flex" : "none";
+      $("alertUnreadDot").textContent = res.unread_alerts;
+    }
+  } catch (_) {
+    _liveFailCount += 1;
+    if (_liveFailCount >= 2 && $("topMarketBadge")) {
+      $("topMarketBadge").className = "badge badge-red";
+      $("topMarketBadge").textContent = "⚠ 后端连接中断·请核对服务";
+    }
+  }
+}
+
 async function boot() {
   bindEvents();
   const s = await api("/api/settings");
@@ -2634,6 +2809,7 @@ async function boot() {
   await loadOverview();
   await pollAlertsQuietly();
   setInterval(pollAlertsQuietly, 12000);
+  setInterval(pollLiveStatus, 15000);
 }
 
 boot();

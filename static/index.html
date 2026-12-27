@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.6.2</title>
-  <meta name="description" content="浅色清爽的个人A股选股、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.6.2" />
+  <title>A股一体化选股与盯盘工作台 v1.7.0</title>
+  <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.7.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.6.2 严控版</div>
+        <div class="brand-sub">浅色个人版 · v1.7.0 盘中发现版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -89,20 +89,49 @@
           </div>
 
           <div id="marketCard" class="card">
-            <div class="card-head" style="margin-bottom:6px">
+            <div class="card-head" style="margin-bottom:6px;flex-wrap:wrap">
               <div class="card-title">
                 <span>市场温度计</span>
                 <span id="dashMarketLight" class="badge badge-gray">--</span>
+                <span id="dashPrevCloseBadge" class="badge badge-gray" style="font-weight:500">昨收: --</span>
               </div>
               <div id="dashMarketSuggest" class="badge badge-blue">--</div>
             </div>
-            <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:baseline;margin-bottom:6px">
+            <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:baseline;margin-bottom:6px">
               <span style="font-size:13px;color:var(--text-sub)">上证指数 <b id="dashShClose" class="num" style="font-size:20px;color:var(--text-main)">--</b> <span id="dashShChg" class="num">--</span></span>
               <span class="muted">MA20: <b id="dashShMa20" class="num">--</b></span>
               <span class="muted">MA60: <b id="dashShMa60" class="num">--</b></span>
-              <span class="muted">更新日期: <span id="dashShDate">--</span></span>
+              <span class="muted">状态日期: <span id="dashShDate">--</span></span>
+              <span id="dashQuoteTimeInfo" class="muted" style="font-size:12px">源时间: --</span>
             </div>
             <div id="dashMarketAdvice" style="font-size:13px;color:var(--text-sub)">--</div>
+          </div>
+
+          <!-- v1.7.0 全市场盘中机会监控 1 行精简状态条 -->
+          <div id="discoveryStatusBar" class="card" style="padding:10px 14px;margin-bottom:14px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">
+                <b style="color:var(--text-main)">盘中机会监控</b>
+                <span id="discModeBadge" class="badge badge-amber">工程观察模式(未推手机)</span>
+                <span id="discPoolStats" class="muted num">可达池 -- ｜ 覆盖 --</span>
+                <span id="discQuotaBadge" class="badge badge-gray num">今日额度 上0/2 · 下0/2 · 总0/3</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px">
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" title="开启或暂停全市场盘中机会扫描（不影响实盘持仓风控与当日作废/额度）">
+                  <input id="chkDiscEnabled" type="checkbox" checked />
+                  <span>盘中发现</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer" title="默认关闭（工程观察模式仅本地记录拟推送）；完成1个完整交易日工程验收后由您手动开启">
+                  <input id="chkDiscPushLive" type="checkbox" />
+                  <span>正式推手机</span>
+                </label>
+                <button id="btnDiscRunOnce" class="btn btn-sm" type="button">立即扫一轮</button>
+                <button class="btn btn-sm" type="button" onclick="openDynamicCandidatesTab()">查看动态候选</button>
+              </div>
+            </div>
+            <div id="discSubLine" style="margin-top:5px;font-size:12px;color:var(--text-sub)">
+              09:55–11:30 / 13:00–14:50 严控终审（结构硬止损 3%~7.5% + 真实前60日高点×0.99 + 净亏≤80元 + 净比≥1.5）；绝不接入自动下单。
+            </div>
           </div>
 
           <div class="grid-4" style="margin-bottom:16px">
@@ -1057,7 +1086,7 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.6.2"></script>
-  <script src="/static/js/app.js?v=1.6.2"></script>
+  <script src="/static/js/chart.js?v=1.7.0"></script>
+  <script src="/static/js/app.js?v=1.7.0"></script>
 </body>
 </html>

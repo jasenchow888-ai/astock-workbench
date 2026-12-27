@@ -15,9 +15,12 @@ from email.mime.text import MIMEText
 from backend.db import (
     add_alert,
     get_meta,
+    get_quota_usage,
     get_settings,
+    is_code_voided_today,
     list_trades,
     list_watchlist,
+    record_daily_void,
     set_meta,
     update_trade_peak_price,
 )
@@ -29,14 +32,17 @@ from backend.market_data import (
     now_beijing,
 )
 from backend.net import smart_post_json
-from backend.strategies import get_market_session_info, get_market_thermometer
+from backend.strategies import get_market_session_info, get_market_thermometer, update_shared_market_state
 
 MONITOR_STATE = {
     "running": False,
     "last_check_at": "",
+    "last_duration_ms": 0.0,
     "checked_count": 0,
     "last_summary": "盘中监控尚未启动",
     "quote_warnings": {},
+    "holding_protection_degraded": False,
+    "holding_quote_fail_streak": {},
     "snapshots": {},
 }
 _STOP_EVENT = threading.Event()
@@ -106,13 +112,39 @@ def _save_delivery_state(today_str: str) -> None:
 
 
 def _is_voided_today(today_str: str, code: str, reason: str) -> bool:
+    try:
+        if is_code_voided_today(today_str, code, reasons=(reason,)):
+            return True
+    except Exception:
+        pass
     voids = get_meta("watchlist_daily_voids", {})
     if not isinstance(voids, dict):
         return False
     return bool(voids.get(f"{today_str}:{code}:{reason}"))
 
 
-def _mark_voided_today(today_str: str, code: str, reason: str) -> None:
+def _mark_voided_today(
+    today_str: str,
+    code: str,
+    reason: str,
+    *,
+    source: str = "watchlist",
+    invalid_price: float = 0.0,
+    triggered_price: float = 0.0,
+    triggered_at: str = "",
+) -> None:
+    try:
+        record_daily_void(
+            today_str,
+            code,
+            reason,
+            source=source,
+            invalid_price=invalid_price,
+            triggered_price=triggered_price,
+            triggered_at=triggered_at,
+        )
+    except Exception:
+        pass
     voids = get_meta("watchlist_daily_voids", {})
     if not isinstance(voids, dict):
         voids = {}
@@ -547,16 +579,23 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             _RECENT_ALERT_KEYS[full_key] = rec
             return "retrying"
 
+        t_start = time.perf_counter()
         # 1. Check market thermometer & light transition (index failure NEVER stops holding risk checks!)
         mkt = {}
         try:
             mkt = get_market_thermometer(now_bj=now_dt)
+            if now_bj is None:
+                update_shared_market_state(mkt)
             _check_market_light_transition(mkt, _emit)
         except Exception as e:
             mkt = {"level": "unconfirmed", "entry_blocked": True, "freshness": "stale", "is_demo": False}
             quote_warnings["000001"] = f"大盘指数状态异常：{e}"
 
         market_entry_blocked = bool(mkt.get("entry_blocked", True)) or mkt.get("level") in ("red", "unconfirmed")
+        morning_guard_enabled = bool(settings.get("schedule", {}).get("morning_guard_enabled", True))
+        in_morning_guard = bool(session.get("morning_guard", False)) and morning_guard_enabled
+        mins_now = now_dt.hour * 60 + now_dt.minute
+        after_buy_cutoff = mins_now >= (14 * 60 + 50)
 
         wl = list_watchlist()
         focus_items = [w for w in wl if w["status"] == "focus"]
@@ -567,14 +606,18 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if state_dirty:
                 _save_delivery_state(today_str)
             MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+            MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
             MONITOR_STATE["checked_count"] = 0
             MONITOR_STATE["quote_warnings"] = quote_warnings
+            MONITOR_STATE["holding_protection_degraded"] = False
             MONITOR_STATE["last_summary"] = "当前暂无重点盯盘或实盘持仓标的（已同步监测大盘红绿灯）"
             return {**MONITOR_STATE, "new_alerts": new_alerts}
 
         quotes = fetch_realtime_quotes(codes)
+        streak_map: dict[str, int] = dict(MONITOR_STATE.get("holding_quote_fail_streak") or {})
+        holding_degraded = False
 
-        # A. 实盘持仓股：硬止损全天生效，软止损与破MA5仅尾盘 14:40-14:57 确认；风险严格优先于止盈
+        # A. 实盘持仓股：硬止损全天生效，软止损与破MA5仅尾盘 14:40-14:57 确认；风险严格优先于止盈；不受早盘保护与额度限制
         for t in open_trades:
             c = t["code"]
             name = t["name"]
@@ -582,7 +625,14 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt)
             if not q_ok:
                 quote_warnings[c] = q_reason
+                holding_degraded = True
+                streak_map[c] = int(streak_map.get(c, 0)) + 1
+                # 连续 3 轮以上持仓行情失联时主动提示监控失联（单次抖动仅记入 quote_warnings 不误报）
+                if streak_map[c] >= 3:
+                    msg = f"持仓监控失联：{name}({c}) 连续 {streak_map[c]} 轮未获有效实时报价（{q_reason}），请直接在券商App核对持仓与条件单。"
+                    _emit(c, name, f"trade_{t['id']}", "holding_quote_lost", "lost", "info", "持仓行情失联警示", msg, 0.0)
                 continue
+            streak_map[c] = 0
 
             price = float(q["price"])
             high_today = float(q.get("high") or price)
@@ -641,7 +691,11 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                         msg = f"注意，{name}已到达+6%移动止盈启动价 {trail6:.2f} 元（现价 {price:.2f} 元），后续改按尾盘跌破5日线止盈。"
                         _emit(c, name, entity, "tp_trail6", f"{trail6:.2f}", "take_profit", "触及+6%移动止盈", msg, price)
 
+        occupied_dynamic_codes = set(get_quota_usage(today_str).get("occupied_codes") or [])
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
         # B. 重点盯盘池（仅 status == 'focus'；无实盘持仓的幽灵 holding 不再触发兜底预警）
+        # 顺序严格修正（GPT v0.4 3⑤）：先记录高开/破位作废（即使红灯或早盘保护期内也立即落盘持久化），再执行大盘与时段限制！
         for w in focus_items:
             c = w["code"]
             name = w["name"]
@@ -662,26 +716,55 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
             entity = f"wl_{c}"
 
-            # 规则 4-A：大盘红灯或指数未确认时，静默实盘自选的接近与到价买点提醒
-            if market_entry_blocked:
+            # 1) 高开严格 > 3%（分单位整数判定）-> 无论红绿灯/早盘保护期，立即持久化当日作废！
+            if _is_high_open_gt_3pct(open_p, prev_c):
+                was_voided = _is_voided_today(today_str, c, "high_open")
+                _mark_voided_today(
+                    today_str,
+                    c,
+                    "high_open",
+                    source="watchlist",
+                    invalid_price=round(prev_c * 1.03, 2) if prev_c > 0 else 0.0,
+                    triggered_price=open_p,
+                    triggered_at=now_str,
+                )
+                if not was_voided and not market_entry_blocked:
+                    open_pct = (open_p / prev_c - 1.0) * 100.0
+                    msg = f"纪律作废：{name}今日高开 +{open_pct:.2f}%（严格超+3%上限），放弃追高，今日不再播报买点。"
+                    _emit(c, name, entity, "high_open_void", f"{buy_plan:.2f}", "info", "高开超3%·今日放弃", msg, open_p)
                 continue
 
-            # 高开严格 > 3%（分单位整数判定）-> 当日作废
-            if _is_high_open_gt_3pct(open_p, prev_c):
-                _mark_voided_today(today_str, c, "high_open")
-                open_pct = (open_p / prev_c - 1.0) * 100.0
-                msg = f"纪律作废：{name}今日高开 +{open_pct:.2f}%（严格超+3%上限），放弃追高，今日不再播报买点。"
-                _emit(c, name, entity, "high_open_void", f"{buy_plan:.2f}", "info", "高开超3%·今日放弃", msg, open_p)
+            # 2) 跌破计划软止损（或硬止损）-> 无论红绿灯/早盘保护期，立即持久化当日作废，防红转绿或反弹复活！
+            if (soft_stop > 0 and price <= soft_stop) or (hard_stop > 0 and price <= hard_stop):
+                was_voided = _is_voided_today(today_str, c, "soft_stop")
+                inv_ref = soft_stop if soft_stop > 0 else hard_stop
+                _mark_voided_today(
+                    today_str,
+                    c,
+                    "soft_stop",
+                    source="watchlist",
+                    invalid_price=inv_ref,
+                    triggered_price=price,
+                    triggered_at=now_str,
+                )
+                if not was_voided and not market_entry_blocked:
+                    msg = f"计划作废：{name}现价 {price:.2f} 元已跌破计划软止损({inv_ref:.2f}元)，今日不再触发买点提醒。"
+                    _emit(c, name, entity, "buy_void_soft", f"{inv_ref:.2f}", "info", "跌破计划软止损·今日作废", msg, price)
                 continue
 
             if _is_voided_today(today_str, c, "high_open") or _is_voided_today(today_str, c, "soft_stop"):
                 continue
 
-            # 跌破计划软止损（或硬止损）-> 当日买点作废，即使之后反弹也不再报买点
-            if (soft_stop > 0 and price <= soft_stop) or (hard_stop > 0 and price <= hard_stop):
-                _mark_voided_today(today_str, c, "soft_stop")
-                msg = f"计划作废：{name}现价 {price:.2f} 元已跌破计划软止损({soft_stop:.2f}元)，今日不再触发买点提醒。"
-                _emit(c, name, entity, "buy_void_soft", f"{soft_stop:.2f}", "info", "跌破计划软止损·今日作废", msg, price)
+            # 3) 规则 4-A：大盘红灯或指数未确认时，静默实盘自选的接近与到价买点提醒
+            if market_entry_blocked:
+                continue
+
+            # 4) 09:25-09:55 早盘保护期 & 14:50 后：不播报新买点提醒（保护期触达须在 09:55 后重新确认）
+            if in_morning_guard or after_buy_cutoff:
+                continue
+
+            # 5) 同代码当日去重：若动态扫描当日已对该股发过实盘终审提醒，不再重复轰炸买点（不混用止损目标）
+            if c in occupied_dynamic_codes:
                 continue
 
             if price <= buy_plan:
@@ -696,8 +779,11 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
         MONITOR_STATE["snapshots"] = quotes
         MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+        MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
         MONITOR_STATE["checked_count"] = len(codes)
         MONITOR_STATE["quote_warnings"] = quote_warnings
+        MONITOR_STATE["holding_protection_degraded"] = holding_degraded
+        MONITOR_STATE["holding_quote_fail_streak"] = streak_map
         win_tag = "尾盘确认窗口" if is_tail_window else "盘中防洗盘模式(软止损静默)"
         warn_suffix = f"，{len(quote_warnings)} 只行情异常已跳过" if quote_warnings else ""
         MONITOR_STATE["last_summary"] = f"已巡检 {len(codes)} 只标的（{win_tag}{warn_suffix}），本次新增预警 {len(new_alerts)} 条"

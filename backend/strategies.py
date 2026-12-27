@@ -127,12 +127,27 @@ def get_market_session_info(now_bj: dt.datetime | None = None) -> dict:
     }
 
 
-def get_market_thermometer(now_bj: dt.datetime | None = None, allow_live_fetch: bool = True) -> dict:
-    """计算上证指数红黄绿灯，并严格区分数据新鲜度（confirmed_close / intraday_live / prev_close / stale / demo）。
-    - 当日只计入一次均线（不重复计数）。
-    - 过期、演示或盘中未获取当日实时数据时，entry_blocked=True，禁止实盘新开仓。
+def get_market_thermometer(
+    now_bj: dt.datetime | None = None,
+    allow_live_fetch: bool = True,
+    max_stale_seconds: int = 300,
+    require_afternoon_fresh: bool = False,
+    live_index_quote: dict | None = None,
+) -> dict:
+    """计算上证指数红黄绿灯（v1.7 双均线严控版）：
+    - 绿灯：指数同时 >= MA20 且 >= MA60；
+    - 黄灯：仅站上 MA20 或仅站上 MA60（明确标注具体均线关系）；
+    - 红灯：同时跌破 MA20 与 MA60；
+    - 未确认：数据过期/演示/午后未获午后新报价等（禁止新开仓，持仓风控独立运行）。
+    - 同时返回 prev_close（上一完整交易日确认收盘）与当日盘中状态，严格区分 V1 与 V2.1 资格。
     """
-    bars, demo, meta = load_index_bars_with_status(now_bj=now_bj, allow_live_fetch=allow_live_fetch)
+    bars, demo, meta = load_index_bars_with_status(
+        now_bj=now_bj,
+        allow_live_fetch=allow_live_fetch,
+        max_stale_seconds=max_stale_seconds,
+        require_afternoon_fresh=require_afternoon_fresh,
+        live_index_quote=live_index_quote,
+    )
     closes = [b["close"] for b in bars]
     last = bars[-1]
     prev = bars[-2] if len(bars) >= 2 else last
@@ -142,53 +157,76 @@ def get_market_thermometer(now_bj: dt.datetime | None = None, allow_live_fetch: 
     ok20 = last["close"] >= ma20
     ok60 = last["close"] >= ma60
 
+    if ok20 and ok60:
+        raw_level = "green"
+        ma_relation = "站上MA20与MA60"
+    elif ok20:
+        raw_level = "yellow"
+        ma_relation = "站上MA20但压在MA60下方"
+    elif ok60:
+        raw_level = "yellow"
+        ma_relation = "跌破MA20但守住MA60"
+    else:
+        raw_level = "red"
+        ma_relation = "跌破MA20与MA60"
+
     freshness = meta.get("freshness", "demo" if demo else "stale")
     freshness_labels = {
         "confirmed_close": "已确认收盘",
         "intraday_live": "盘中实时观察",
-        "prev_close": "仅前日收盘（盘中未确认）",
+        "prev_close": "仅前日收盘（盘中待确认）",
         "stale": "指数缓存过期（未确认）",
         "demo": "演示数据（不可实盘）",
     }
     freshness_label = freshness_labels.get(freshness, freshness)
     is_data_valid_for_entry = freshness in ("confirmed_close", "intraday_live") and (not demo)
 
+    prev_close_summary = meta.get("prev_close_summary")
+    prev_level = (prev_close_summary or {}).get("level", "")
+
     if not is_data_valid_for_entry:
-        raw_level = "green" if ok20 else ("yellow" if ok60 else "red")
         light = "数据未确认"
         level = "unconfirmed"
         mode_suggest = "大盘数据未确认：暂停实盘新开仓（持仓风控照常运行）"
         advice = meta.get("reason") or "指数数据过期或为演示数据，无法确认大盘是否站稳均线，纪律禁止据此实盘开新仓。"
         entry_blocked = True
+        v1_eligible = False
         v2_eligible = False
-    elif ok20:
-        raw_level = "green"
+        v2_status_text = "数据未确认，暂停"
+    elif raw_level == "green":
         light = "绿灯"
         level = "green"
-        if freshness == "intraday_live":
-            mode_suggest = "盘中绿灯观察：V2.1 / VCP（最终以 15:00 收盘确认为准）"
-            advice = "盘中上证暂位于 20 日线上方（未收盘确认，14:45 仅作观察），可按纪律核对计划后谨慎执行。"
-        else:
-            mode_suggest = "建议策略：V2.1 低波波段 / VCP 缩量蓄势"
-            advice = "上证已确认站稳 20 日线，趋势健康，可按计划仓位正常执行波段或强势回调。"
         entry_blocked = False
-        v2_eligible = True
-    elif ok60:
-        raw_level = "yellow"
+        v1_eligible = True
+        if freshness == "intraday_live":
+            # 盘中绿灯：V2.1 仅允许复核上一交易日已确认绿灯的计划，当日新发现须等收盘确认
+            v2_eligible = prev_level == "green"
+            v2_status_text = "可复核昨日已确认计划（今日新发现待收盘确认）" if v2_eligible else "昨收非绿，今日新发现等待收盘确认"
+            mode_suggest = f"盘中绿灯（{ma_relation}）：V1 可复核 ｜ V2.1 {v2_status_text}"
+            advice = "盘中上证暂同时站上 20 日与 60 日线（未收盘确认）；V1 可按终审纪律复核，V2.1 不因盘中翻绿直接开新仓。"
+        else:
+            v2_eligible = True
+            v2_status_text = "已确认收盘绿灯，可生成次日计划"
+            mode_suggest = f"建议策略：V2.1 低波波段 / V1 回踩（{ma_relation}）"
+            advice = "上证已确认同时站上 20 日与 60 日线，趋势健康，可按计划仓位正常执行。"
+    elif raw_level == "yellow":
         light = "黄灯"
         level = "yellow"
-        mode_suggest = "建议策略：V1 震荡模拟/轻仓观察（V2.1 需大盘绿灯）"
-        advice = "上证跌破 20 日线但在 60 日线上方，属存量震荡市，V2.1 波段不具备绿灯资格，严控追高。"
         entry_blocked = False
+        v1_eligible = True
         v2_eligible = False
+        v2_status_text = "大盘黄灯，仅观察不开新仓"
+        mode_suggest = f"大盘黄灯（{ma_relation}）：V1 可进入终审 ｜ V2.1 只观察"
+        advice = f"上证处于两线之间（{ma_relation}），属存量震荡市：V1 可按严格终审复核，V2.1 暂停新开仓。"
     else:
-        raw_level = "red"
         light = "红灯"
         level = "red"
-        mode_suggest = "建议策略：全部策略防守观望（暂停实盘新开仓）"
-        advice = "上证跌破 20 日与 60 日线，所有策略（V1 / V2.1 / VCP / RPS）统一进入防守状态：暂停实盘新开仓，优先管好现有持仓，仅可做模拟盘测试。"
         entry_blocked = True
+        v1_eligible = False
         v2_eligible = False
+        v2_status_text = "大盘红灯，禁止新开仓"
+        mode_suggest = f"建议策略：全部策略防守观望（{ma_relation}，暂停实盘新开仓）"
+        advice = "上证同时跌破 20 日与 60 日线，所有策略（V1 / V2.1 / VCP / RPS）统一进入防守状态：禁止新入场提醒，优先管好现有持仓。"
 
     session = get_market_session_info(now_bj=now_bj)
     return {
@@ -197,21 +235,73 @@ def get_market_thermometer(now_bj: dt.datetime | None = None, allow_live_fetch: 
         "chg_pct": chg_pct,
         "ma20": ma20,
         "ma60": ma60,
+        "ok20": ok20,
+        "ok60": ok60,
+        "ma_relation": ma_relation,
         "light": light,
         "level": level,
         "raw_level": raw_level,
         "freshness": freshness,
         "freshness_label": freshness_label,
         "freshness_reason": meta.get("reason", ""),
+        "quote_time": meta.get("quote_time", ""),
+        "fetched_at": meta.get("fetched_at", ""),
+        "live_quote": meta.get("live_quote"),
+        "prev_close": prev_close_summary,
         "is_confirmed": bool(meta.get("is_confirmed", False)),
         "is_intraday": bool(meta.get("is_intraday", False)),
         "entry_blocked": entry_blocked,
+        "v1_eligible": v1_eligible,
         "v2_eligible": v2_eligible,
+        "v2_status_text": v2_status_text,
         "mode_suggest": mode_suggest,
         "advice": advice,
         "is_demo": demo,
         "session": session,
     }
+
+
+_SHARED_MKT_LOCK = __import__("threading").Lock()
+_SHARED_MKT_CACHE: dict = {"ts": 0.0, "data": None}
+
+
+def update_shared_market_state(mkt: dict) -> dict:
+    with _SHARED_MKT_LOCK:
+        _SHARED_MKT_CACHE["ts"] = __import__("time").time()
+        _SHARED_MKT_CACHE["data"] = mkt
+    return mkt
+
+
+def get_shared_market_state(
+    max_age_sec: float = 12.0,
+    *,
+    force: bool = False,
+    now_bj: dt.datetime | None = None,
+    allow_live_fetch: bool = True,
+) -> dict:
+    """全端（顶部栏/首页/看图/计算器/推送）共享的单飞市场状态缓存。
+    多开网页只读内存缓存不重复拉接口；且刷新页面绝不延长旧报价本身的源时间戳寿命。
+    """
+    now_t = __import__("time").time()
+    with _SHARED_MKT_LOCK:
+        cached = _SHARED_MKT_CACHE.get("data")
+        age = now_t - float(_SHARED_MKT_CACHE.get("ts") or 0.0)
+        if (not force) and cached is not None and age <= max_age_sec and now_bj is None:
+            # Verify cached live_quote has not expired relative to wall clock
+            lq = cached.get("live_quote")
+            if cached.get("freshness") == "intraday_live" and lq:
+                from backend.market_data import is_quote_fresh_for_live
+
+                ok_q, _ = is_quote_fresh_for_live(lq, max_stale_seconds=300)
+                if ok_q:
+                    return dict(cached)
+            else:
+                return dict(cached)
+
+    mkt = get_market_thermometer(now_bj=now_bj, allow_live_fetch=allow_live_fetch)
+    if now_bj is None:
+        update_shared_market_state(mkt)
+    return mkt
 
 
 def _to_cents(val: float) -> int:
@@ -1234,3 +1324,437 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         "matched_count": len(candidates),
         "results": top_candidates,
     }
+
+
+# ---------------- v1.7 盘中实盘候选：反推最高买价上限、结构化计划与无损预筛 ----------------
+def compute_max_buy_price_ceiling(
+    hard_stop: float,
+    target_price: float,
+    shares: int,
+    acct_cfg: dict,
+    *,
+    used_mv: float = 0.0,
+    same_code_mv: float = 0.0,
+    available_cash: float | None = None,
+    pattern_upper_bound: float | None = None,
+    soft_ratio: float = 0.6,
+) -> dict:
+    """固定股数、硬止损与目标价，逐分核验最高允许买价上限：
+    - 仅按费用、硬止损预算（<= max_risk_yuan）、精确 Decimal 扣费净盈亏比（>= min_rr）、仓位上限与可用资金求得 rr_fee_max_buy；
+    - 若外部给出形态上限 pattern_upper_bound（如均线回踩上沿），最终 max_buy_price = min(rr_fee_max_buy, floor_cent(pattern_upper_bound))；
+    - 绝不通过下移硬止损或扩大股数凑出更高上限。
+    """
+    if shares <= 0 or shares % 100 != 0 or hard_stop <= 0 or target_price <= hard_stop + 0.02:
+        return {
+            "rr_fee_max_buy": None,
+            "pattern_upper_bound": pattern_upper_bound,
+            "max_buy_price": None,
+            "ceiling_metrics": None,
+        }
+
+    total_asset = float(acct_cfg.get("total_asset", 7700))
+    max_risk = float(acct_cfg.get("max_risk_yuan", 80))
+    min_rr = float(acct_cfg.get("min_rr", 1.5))
+    comm_wan = float(acct_cfg.get("commission_wan", 2.5))
+    min5 = bool(acct_cfg.get("min_commission_5", True))
+    max_single_pct = float(acct_cfg.get("max_single_pos_pct", 40.0)) / 100.0
+    max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
+
+    eff_cash = max(0.0, round(total_asset - used_mv, 2)) if available_cash is None else max(0.0, float(available_cash))
+    single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv, 2))
+    total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv, 2))
+    mv_cap = min(single_mv_cap, total_mv_cap)
+
+    lo_c = int(round(hard_stop * 100)) + 2
+    hi_c = int(round(target_price * 100)) - 1
+    if hi_c < lo_c:
+        return {
+            "rr_fee_max_buy": None,
+            "pattern_upper_bound": pattern_upper_bound,
+            "max_buy_price": None,
+            "ceiling_metrics": None,
+        }
+
+    # Exact cent-by-cent binary search (risk & RR & cost are strictly monotonic in buy_price for fixed hard_stop & target)
+    def _ok_at_cents(c_val: int) -> tuple[bool, dict]:
+        p = c_val / 100.0
+        soft_p = round(p - (p - hard_stop) * soft_ratio, 2)
+        if not (hard_stop < soft_p < p < target_price):
+            soft_p = round((hard_stop + p) / 2.0, 2)
+        if not (hard_stop < soft_p < p < target_price):
+            return False, {}
+        amt = round(p * shares, 2)
+        fee_b = calc_a_share_fee(amt, False, comm_wan, min5)
+        if amt > mv_cap + 0.005 or (amt + fee_b) > eff_cash + 0.005:
+            return False, {}
+        m = _eval_lot_metrics(p, soft_p, hard_stop, target_price, shares, comm_wan, min5, min_rr, max_risk)
+        return bool(m["risk_ok"] and m["rr_ok"]), m
+
+    best_c = None
+    best_m = None
+    left, right = lo_c, hi_c
+    while left <= right:
+        mid = (left + right) // 2
+        ok, m = _ok_at_cents(mid)
+        if ok:
+            best_c = mid
+            best_m = m
+            left = mid + 1
+        else:
+            right = mid - 1
+
+    rr_fee_max = round(best_c / 100.0, 2) if best_c is not None else None
+    pat_floor = (
+        math.floor(float(pattern_upper_bound) * 100.0 + 1e-9) / 100.0
+        if (pattern_upper_bound is not None and float(pattern_upper_bound) > 0)
+        else None
+    )
+    if rr_fee_max is None:
+        final_max = None
+    elif pat_floor is not None:
+        final_max = min(rr_fee_max, pat_floor)
+        if final_max <= hard_stop:
+            final_max = None
+    else:
+        final_max = rr_fee_max
+
+    final_metrics = best_m
+    if final_max is not None and final_max != rr_fee_max:
+        ok_f, m_f = _ok_at_cents(int(round(final_max * 100)))
+        final_metrics = m_f if ok_f else None
+        if not ok_f:
+            final_max = None
+
+    return {
+        "rr_fee_max_buy": rr_fee_max,
+        "pattern_upper_bound": pat_floor,
+        "max_buy_price": final_max,
+        "ceiling_metrics": final_metrics,
+    }
+
+
+def build_structural_opportunity_plan(
+    buy_price: float,
+    pullback_low: float,
+    prev_5d_low: float,
+    prior_60d_high: float | None,
+    insufficient_history_60: bool,
+    acct_cfg: dict,
+    *,
+    used_mv: float = 0.0,
+    same_code_mv: float = 0.0,
+    available_cash: float | None = None,
+    market: dict | None = None,
+    pattern_upper_bound: float | None = None,
+    stop_min_pct: float = 3.0,
+    stop_max_pct: float = 7.5,
+    soft_ratio: float = 0.6,
+    is_demo_data: bool = False,
+) -> dict:
+    """方案 A（结构化硬止损 + 真实前 60 日高点目标）：
+    1. 硬止损 = floor_cent(min(pullback_low, prev_5d_low) * 0.99)，按最终拟买价复算实际宽度，须含端点落在 [3.0%, 7.5%]；
+       过窄(<3%)或过宽(>7.5%)一律降级本地观察，严禁强行拉宽到 3% 或压缩到 7.5%；
+    2. 目标价 = round(prior_60d_high * 0.99, 2)，前高严格排除今日且须 60 根完整交易日；
+       历史不足或无上方前高或目标不高于买价，一律不推手机；
+    3. 软止损 = round(buy_price - (buy_price - hard_stop) * soft_ratio, 2)，严格校验 0 < hard < soft < buy < target；
+    4. 复用 v1.6.2 calculate_position_plan 严格 Decimal 扣费门禁与 compute_max_buy_price_ceiling。
+    """
+    reasons: list[str] = []
+    if buy_price is None or buy_price <= 0:
+        reasons.append("试算买价无效")
+    if pullback_low is None or pullback_low <= 0 or prev_5d_low is None or prev_5d_low <= 0:
+        reasons.append("缺少有效回踩低点或前5日低点")
+    if insufficient_history_60:
+        reasons.append("前60日完整交易日历史不足，无法核实真实上方压力位（仅本地观察）")
+    if prior_60d_high is None or prior_60d_high <= 0:
+        reasons.append("缺少真实前60日历史高点（仅本地观察）")
+
+    hard_stop = 0.0
+    soft_stop = 0.0
+    target_price = 0.0
+    stop_width_pct = 0.0
+
+    if buy_price and buy_price > 0 and pullback_low and pullback_low > 0 and prev_5d_low and prev_5d_low > 0:
+        struct_low = min(float(pullback_low), float(prev_5d_low))
+        hard_stop = math.floor(struct_low * 0.99 * 100.0 + 1e-9) / 100.0
+        stop_width_pct = round((buy_price - hard_stop) / buy_price * 100.0, 2)
+        if hard_stop <= 0 or hard_stop >= buy_price:
+            reasons.append(f"结构硬止损({hard_stop:.2f})不低于买价({buy_price:.2f})")
+        elif stop_width_pct < float(stop_min_pct):
+            reasons.append(f"结构止损过窄({stop_width_pct:.2f}% < {stop_min_pct:.1f}%)，易被正常波动扫损，不强行拉宽，仅本地观察")
+        elif stop_width_pct > float(stop_max_pct):
+            reasons.append(f"结构止损过宽({stop_width_pct:.2f}% > {stop_max_pct:.1f}%)，超出纪律上限，仅本地观察")
+
+        soft_stop = round(buy_price - (buy_price - hard_stop) * float(soft_ratio), 2)
+        if hard_stop > 0 and not (hard_stop < soft_stop < buy_price):
+            reasons.append(f"软硬止损价差过小（硬{hard_stop:.2f}/软{soft_stop:.2f}/买{buy_price:.2f}）")
+
+    if (not insufficient_history_60) and prior_60d_high and prior_60d_high > 0:
+        target_price = round(float(prior_60d_high) * 0.99, 2)
+        if buy_price and target_price <= buy_price:
+            reasons.append(f"真实前高×0.99({target_price:.2f})不高于买价({buy_price:.2f})，上方空间不足，仅本地观察")
+
+    plan = None
+    ceiling = {"rr_fee_max_buy": None, "pattern_upper_bound": pattern_upper_bound, "max_buy_price": None, "ceiling_metrics": None}
+    if not reasons:
+        plan = calculate_position_plan(
+            buy_price,
+            soft_stop,
+            hard_stop,
+            target_price,
+            acct_cfg,
+            used_mv=used_mv,
+            same_code_mv=same_code_mv,
+            available_cash=available_cash,
+            market=market,
+            is_demo_data=is_demo_data,
+        )
+        lot_for_ceil = plan["rec_shares"] if plan["rec_shares"] >= 100 else 100
+        ceiling = compute_max_buy_price_ceiling(
+            hard_stop,
+            target_price,
+            lot_for_ceil,
+            acct_cfg,
+            used_mv=used_mv,
+            same_code_mv=same_code_mv,
+            available_cash=available_cash,
+            pattern_upper_bound=pattern_upper_bound,
+            soft_ratio=soft_ratio,
+        )
+        if not plan["executable"]:
+            reasons.append(plan["verdict"])
+        elif ceiling["max_buy_price"] is None or buy_price > ceiling["max_buy_price"] + 1e-6:
+            reasons.append(
+                f"当前试算价({buy_price:.2f})高于最高允许买价({ceiling['max_buy_price'] or '--'})"
+            )
+
+    eligible = (len(reasons) == 0) and (plan is not None) and bool(plan["executable"])
+    return {
+        "eligible": eligible,
+        "observe_only": not eligible,
+        "reject_reason": "；".join(reasons),
+        "buy_price": round(float(buy_price or 0), 2),
+        "pullback_low": round(float(pullback_low or 0), 2),
+        "prev_5d_low": round(float(prev_5d_low or 0), 2),
+        "prior_60d_high": round(float(prior_60d_high), 2) if prior_60d_high is not None else None,
+        "hard_stop": hard_stop,
+        "soft_stop": soft_stop,
+        "soft_stop_ratio": float(soft_ratio),
+        "target_price": target_price,
+        "stop_width_pct": stop_width_pct,
+        "rr_fee_max_buy": ceiling["rr_fee_max_buy"],
+        "pattern_upper_bound": ceiling["pattern_upper_bound"],
+        "max_buy_price": ceiling["max_buy_price"],
+        "plan": plan,
+    }
+
+
+def _min_vol20_pct_lower_bound(prev19_rets: list[float]) -> float:
+    """给定前 19 个日收益率，求任意第 20 个收益率下 20 日样本标准差（百分比）的严格数学下界。
+    数学证明：sum_{i=1..20}(r_i - mu)^2 在 r_20 = mean(r_1..r_19) 时达到全局最小值 sum_{i=1..19}(r_i - m_19)^2，
+    因此 min_stdev = sqrt(S_19 / 19) * 100。
+    调用方须与 compute_indicators 一致使用 round(lb, 2) > max_vol20_pct 比较，绝不因未舍入精度误删边界票。
+    """
+    if len(prev19_rets) < 19:
+        return 0.0
+    sub = prev19_rets[-19:]
+    m19 = sum(sub) / 19.0
+    s19 = sum((r - m19) ** 2 for r in sub)
+    return math.sqrt(s19 / 19.0) * 100.0
+
+
+def build_daily_reachable_universe(
+    strategy_ids: list[str] | None = None,
+    trade_date: str | None = None,
+) -> dict:
+    """盘前/启动无损动态可达池（B-Lite）：
+    - 严禁使用任何经验成交额倍数剪枝（如 amt20 5倍假设），amt20 保留 sum_amt_prev19 到盘中实时精确算；
+    - V1 与 V2.1 按各自最新保存的策略参数独立预筛后取并集，绝不交叉污染；
+    - vol20_pct 仅用严格数学下界 + 与 compute_indicators 完全一致的 round(lb, 2) 比较，杜绝边界误删；
+    - 前 60 根完整交易日不足的股票不静默放行，单独记录到 pending_review。
+    """
+    from backend.market_data import UNIVERSE_CSV
+
+    t_date = trade_date or now_beijing().date().isoformat()
+    cfg_disc = get_settings().get("discovery", {})
+    s_ids = list(strategy_ids or cfg_disc.get("strategies") or ["v1_ultrashort", "v2_slowbull"])
+    strat_objs: dict[str, dict] = {}
+    for sid in s_ids:
+        st = get_strategy(sid)
+        if st:
+            strat_objs[sid] = st
+
+    u_map = load_universe_map()
+    f_map = load_fundamentals_map()
+    float_map = load_float_shares_map()
+    data_dir, has_real = resolve_data_dir()
+    has_real_universe = os.path.exists(UNIVERSE_CSV) and len(u_map) > 0
+
+    if has_real:
+        csv_files = sorted(glob.glob(os.path.join(data_dir, "*.csv")))
+        raw_codes = []
+        for f in csv_files:
+            stem = os.path.splitext(os.path.basename(f))[0]
+            if stem.isdigit() and len(stem) == 6:
+                raw_codes.append(stem)
+        all_codes = [c for c in raw_codes if (not has_real_universe or c in u_map)]
+    else:
+        all_codes = []
+
+    reachable_map: dict[str, dict] = {}
+    pending_review: list[dict] = []
+    strategy_counts: dict[str, int] = {sid: 0 for sid in strat_objs}
+    missing_fundamental_warnings: dict[str, str] = {}
+
+    has_any_ocf = any(v.get("ocf") is not None for v in f_map.values())
+    has_any_verified_deduct = any(v.get("deduct_verified") and v.get("deduct_yoy") is not None for v in f_map.values())
+    for sid, st in strat_objs.items():
+        p = st["params"]
+        if float(p.get("min_deduct_profit_yoy", -999)) > -900 and not has_any_verified_deduct:
+            missing_fundamental_warnings[sid] = "缺少已核验的扣非同比缓存"
+        elif bool(p.get("require_ocf_pos", False)) and not has_any_ocf:
+            missing_fundamental_warnings[sid] = "缺少经营现金流缓存"
+
+    for c in all_codes:
+        bars_raw, is_demo_bar = load_stock_bars(c, limit=120)
+        if is_demo_bar:
+            continue
+        # Strictly exclude today's row so prior indicators only use completed prior trading days
+        prior_bars = [b for b in bars_raw if str(b.get("date", "")) < t_date]
+        if len(prior_bars) < 60:
+            pending_review.append({"code": c, "reason": f"完整日线不足60根({len(prior_bars)}根)"})
+            continue
+
+        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
+        fund = f_map.get(c, {})
+        sector_name = fund.get("sector") or meta.get("sector", "沪深主板")
+
+        closes = [float(b["close"]) for b in prior_bars]
+        highs = [float(b["high"]) for b in prior_bars]
+        lows = [float(b["low"]) for b in prior_bars]
+        vols = [float(b["volume"]) for b in prior_bars]
+        prev_close = closes[-1]
+        if prev_close <= 0:
+            pending_review.append({"code": c, "reason": "昨收价无效"})
+            continue
+
+        # Exact prior-day return series (last 19 returns) for algebraic vol20 lower bound
+        prev20_closes = closes[-20:]
+        prev19_rets = [
+            (prev20_closes[i] / prev20_closes[i - 1] - 1.0)
+            for i in range(1, len(prev20_closes))
+            if prev20_closes[i - 1] > 0
+        ]
+        vol20_lb = _min_vol20_pct_lower_bound(prev19_rets) if len(prev19_rets) >= 19 else 0.0
+        vol20_lb_round2 = round(vol20_lb, 2)
+
+        sum_prev59 = sum(closes[-59:])
+        sum_prev19 = sum(closes[-19:])
+        sum_prev9 = sum(closes[-9:])
+        sum_prev4 = sum(closes[-4:])
+        prev_5d_low = min(lows[-5:])
+        prior_60d_high = max(highs[-60:])
+        hi20_prev = max(highs[-20:])
+        avg_vol5 = sum(vols[-5:]) / 5.0 if len(vols) >= 5 else 0.0
+
+        # Real amount sum of previous 19 completed trading days (NO synthetic fallback!)
+        prev19_bars = prior_bars[-19:]
+        sum_amt_prev19 = 0.0
+        real_amt_days_prev19 = 0
+        for b in prev19_bars:
+            if (not b.get("amount_estimated")) and (b.get("amount") is not None) and float(b["amount"]) > 0:
+                sum_amt_prev19 += float(b["amount"])
+                real_amt_days_prev19 += 1
+
+        # Conservative ±12% intraday price envelope (ordinary mainboard is ±10%, extra ±2% cushion)
+        p_lo = prev_close * 0.88
+        p_hi = prev_close * 1.12
+        ma60_at_hi = (sum_prev59 + p_hi) / 60.0
+        ma20_at_hi = (sum_prev19 + p_hi) / 20.0
+
+        eligible_strats: list[str] = []
+        for sid, st in strat_objs.items():
+            if sid in missing_fundamental_warnings:
+                continue
+            p = st["params"]
+            inc_sectors = [s.strip() for s in (p.get("include_sectors") or []) if s and s.strip()]
+            exc_sectors = [s.strip() for s in (p.get("exclude_sectors") or []) if s and s.strip()]
+            if inc_sectors and sector_name not in inc_sectors:
+                continue
+            if exc_sectors and any(ex in sector_name for ex in exc_sectors):
+                continue
+
+            min_price = float(p.get("min_price", 0) or 0)
+            max_price = float(p.get("max_price", 9999) or 9999)
+            if p_hi < min_price or p_lo > max_price:
+                continue
+
+            # Fundamental gates (strict — never bypass missing/unverified!)
+            if bool(p.get("require_ocf_pos", False)):
+                ocf_v = fund.get("ocf")
+                if ocf_v is None or float(ocf_v) <= 0:
+                    continue
+            min_yoy = float(p.get("min_deduct_profit_yoy", -999))
+            if min_yoy > -900:
+                yoy_v = fund.get("deduct_yoy")
+                if (not fund.get("deduct_verified")) or yoy_v is None or float(yoy_v) < min_yoy:
+                    continue
+
+            # Exact algebraic vol20 lower bound with IDENTICAL 2-decimal rounding parity!
+            max_vol20 = float(p.get("max_vol20_pct", 100) or 100)
+            if vol20_lb_round2 > max_vol20:
+                continue
+
+            # MA60 reachability (if require_above_ma60)
+            if bool(p.get("require_above_ma60", True)):
+                if p_hi < ma60_at_hi * 0.995:
+                    continue
+
+            # Trend MA20 >= MA60 * 0.98 reachability for V1 / V2.1
+            et = st.get("engine_type") or (sid if sid in BUILTIN_STRATEGY_IDS else "generic")
+            if et in ("v1_ultrashort", "v2_slowbull"):
+                # At p_hi, ma20 - 0.98 * ma60 attains its maximum on [p_lo, p_hi]
+                if ma20_at_hi < ma60_at_hi * 0.975:
+                    continue
+
+            eligible_strats.append(sid)
+            strategy_counts[sid] = strategy_counts.get(sid, 0) + 1
+
+        if eligible_strats:
+            reachable_map[c] = {
+                "code": c,
+                "name": meta.get("name", c),
+                "sector": sector_name,
+                "strategies": eligible_strats,
+                "prev_close_local": prev_close,
+                "sum_prev59": sum_prev59,
+                "sum_prev19": sum_prev19,
+                "sum_prev9": sum_prev9,
+                "sum_prev4": sum_prev4,
+                "prev19_rets": prev19_rets,
+                "vol20_lb_round2": vol20_lb_round2,
+                "sum_amt_prev19": sum_amt_prev19,
+                "real_amt_days_prev19": real_amt_days_prev19,
+                "prev_5d_low": prev_5d_low,
+                "prior_60d_high": prior_60d_high,
+                "hi20_prev": hi20_prev,
+                "avg_vol5": avg_vol5,
+                "float_shares": float_map.get(c),
+                "insufficient_history_60": False,
+                "fund": fund,
+            }
+
+    return {
+        "trade_date": t_date,
+        "total_universe": len(all_codes),
+        "reachable_count": len(reachable_map),
+        "pending_review_count": len(pending_review),
+        "reachable_map": reachable_map,
+        "pending_review": pending_review[:50],
+        "strategy_counts": strategy_counts,
+        "strategy_params": {sid: st["params"] for sid, st in strat_objs.items()},
+        "strategy_engines": {sid: (st.get("engine_type") or sid) for sid, st in strat_objs.items()},
+        "missing_fundamental_warnings": missing_fundamental_warnings,
+        "built_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+

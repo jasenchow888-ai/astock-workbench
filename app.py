@@ -27,6 +27,7 @@ from backend.db import (
     create_trade,
     delete_strategy,
     delete_trade,
+    dismiss_opportunity_event,
     export_backup,
     get_latest_scan,
     get_settings,
@@ -45,6 +46,14 @@ from backend.db import (
     update_latest_scan_risks,
     update_trade_note,
     upsert_watchlist,
+)
+from backend.intraday_scanner import (
+    auto_start_scanner_if_enabled,
+    ensure_daily_universe,
+    get_scanner_status,
+    run_discovery_round,
+    start_scanner,
+    stop_scanner,
 )
 from backend.market_data import (
     batch_fetch_announcements,
@@ -77,13 +86,14 @@ from backend.strategies import (
     calculate_position_plan,
     get_market_thermometer,
     get_real_portfolio_exposure,
+    get_shared_market_state,
     get_stock_detail,
     run_strategy_scan,
 )
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.6.2")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -107,6 +117,10 @@ def _on_startup():
             pass
     try:
         auto_start_if_enabled()
+    except Exception:
+        pass
+    try:
+        auto_start_scanner_if_enabled()
     except Exception:
         pass
 
@@ -533,10 +547,15 @@ def api_list_trades(account_type: str = Query("real")):
 def api_create_trade(payload: dict):
     try:
         if not payload.get("market_level"):
-            try:
-                payload = {**payload, "market_level": get_market_thermometer().get("level", "")}
-            except Exception:
-                pass
+            buy_d = str(payload.get("buy_date") or "").strip()
+            today_d = now_beijing().date().isoformat()
+            if buy_d and buy_d < today_d:
+                payload = {**payload, "market_level": "unknown_historical"}
+            else:
+                try:
+                    payload = {**payload, "market_level": get_market_thermometer().get("level", "")}
+                except Exception:
+                    pass
         return {"trade": create_trade(payload)}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -591,7 +610,7 @@ def api_export_trades_csv(account_type: str = Query("real")):
     )
 
 
-# ---------------- 6. 盘中监控、行情更新与预警 ----------------
+# ---------------- 6. 盘中监控、全市场机会发现、行情更新与预警 ----------------
 @app.get("/api/monitor/status")
 def api_monitor_status():
     return get_monitor_state()
@@ -610,6 +629,48 @@ def api_monitor_stop():
 @app.post("/api/monitor/check-now")
 def api_monitor_check_now():
     return evaluate_intraday_once(force=True)
+
+
+@app.get("/api/discovery/status")
+def api_discovery_status():
+    return get_scanner_status()
+
+
+@app.post("/api/discovery/toggle")
+def api_discovery_toggle(payload: dict):
+    """独立切换全市场盘中发现开关与正式手机推送开关（绝不按日期自动解锁，关闭发现时保留作废/额度与持仓风控）"""
+    patch_disc = {}
+    if "enabled" in payload:
+        patch_disc["enabled"] = bool(payload["enabled"])
+    if "push_live_enabled" in payload:
+        patch_disc["push_live_enabled"] = bool(payload["push_live_enabled"])
+    if patch_disc:
+        save_settings({"discovery": patch_disc})
+    if "enabled" in patch_disc:
+        if patch_disc["enabled"]:
+            start_scanner()
+        else:
+            stop_scanner()
+    return get_scanner_status()
+
+
+@app.post("/api/discovery/run-once")
+def api_discovery_run_once():
+    return run_discovery_round(force=True)
+
+
+@app.post("/api/discovery/rebuild-universe")
+def api_discovery_rebuild_universe():
+    ensure_daily_universe(force_rebuild=True)
+    return get_scanner_status()
+
+
+@app.post("/api/discovery/dismiss/{signal_id:path}")
+def api_discovery_dismiss(signal_id: str):
+    ok = dismiss_opportunity_event(signal_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该候选事件")
+    return {"ok": True, "discovery": get_scanner_status()}
 
 
 @app.get("/api/alerts")

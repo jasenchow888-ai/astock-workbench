@@ -25,7 +25,7 @@ from backend.db import (
     save_settings,
     set_meta,
 )
-from backend.net import smart_get
+from backend.net import RateLimitError, smart_get
 
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -77,9 +77,11 @@ def is_quote_fresh_for_live(
     now_bj: dt.datetime | None = None,
     max_stale_seconds: int = 300,
     allow_post_close: bool = False,
+    require_afternoon_fresh: bool = False,
 ) -> tuple[bool, str]:
     """严格核验实时报价是否可用于实盘/盘中风控判断。
     核查：is_live=True、is_demo!=True、价格>0、完整北京时间时间戳、交易日一致、非未来时间、盘中非冻结过期。
+    当 require_afternoon_fresh=True 时，13:00–15:00 强制要求报价时间戳 >= 13:00:00（严禁 13:02 沿用 11:29 上午价）。
     """
     if not isinstance(q, dict):
         return False, "缺少报价数据"
@@ -132,8 +134,10 @@ def is_quote_fresh_for_live(
 
     # Afternoon session (13:00 - 15:00)
     if 13 * 60 <= hm_now <= 15 * 60:
-        # First 5 minutes after 13:00 open allow 11:29-11:30 quote while feed warms up
-        if hm_now <= 13 * 60 + 5 and hm_q >= 11 * 60 + 25:
+        if require_afternoon_fresh and hm_q < 13 * 60:
+            return False, f"午后时段拒绝上午报价（停留在 {q_dt.strftime('%H:%M:%S')}，须取得 13:00 后新报价）"
+        # First 5 minutes after 13:00 open allow 11:29-11:30 quote ONLY when require_afternoon_fresh=False
+        if (not require_afternoon_fresh) and hm_now <= 13 * 60 + 5 and hm_q >= 11 * 60 + 25:
             return True, "ok"
         age = (now_dt - q_dt).total_seconds()
         if age > max_stale_seconds:
@@ -151,6 +155,69 @@ def is_quote_fresh_for_live(
     if age > max_stale_seconds:
         return False, f"竞价报价已过期（{q_dt.strftime('%H:%M:%S')}）"
     return True, "ok"
+
+
+def evaluate_dual_freshness(
+    idx_q: dict | None,
+    stk_q: dict | None,
+    now_bj: dt.datetime | None = None,
+) -> dict:
+    """并行评估新入场终审的两套时效阈值（GPT v0.4 第 3③ 节）：
+    - 严组（默认推送门槛）：指数 ≤ 30s、个股 ≤ 30s、两者源时间差 ≤ 15s，且午后均须 ≥ 13:00。
+    - 宽组（本地对照统计）：指数 ≤ 30s、个股 ≤ 60s、两者源时间差 ≤ 45s，且午后均须 ≥ 13:00。
+    """
+    now_dt = now_bj or now_beijing()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=BJ_TZ)
+
+    idx_strict_ok, idx_strict_msg = is_quote_fresh_for_live(
+        idx_q, now_bj=now_dt, max_stale_seconds=30, require_afternoon_fresh=True
+    )
+    stk_strict_ok, stk_strict_msg = is_quote_fresh_for_live(
+        stk_q, now_bj=now_dt, max_stale_seconds=30, require_afternoon_fresh=True
+    )
+    stk_wide_ok, stk_wide_msg = is_quote_fresh_for_live(
+        stk_q, now_bj=now_dt, max_stale_seconds=60, require_afternoon_fresh=True
+    )
+
+    idx_dt = parse_quote_timestamp_bj((idx_q or {}).get("time", ""))
+    stk_dt = parse_quote_timestamp_bj((stk_q or {}).get("time", ""))
+    idx_age = round((now_dt - idx_dt).total_seconds(), 1) if idx_dt else None
+    stk_age = round((now_dt - stk_dt).total_seconds(), 1) if stk_dt else None
+    skew_sec = round(abs((idx_dt - stk_dt).total_seconds()), 1) if (idx_dt and stk_dt) else None
+
+    strict_reasons = []
+    if not idx_strict_ok:
+        strict_reasons.append(f"指数:{idx_strict_msg}")
+    if not stk_strict_ok:
+        strict_reasons.append(f"个股:{stk_strict_msg}")
+    if skew_sec is None:
+        strict_reasons.append("缺少时间戳无法核验同步差")
+    elif skew_sec > 15.0:
+        strict_reasons.append(f"指数与个股源时间差 {skew_sec:.1f}s > 15s")
+
+    wide_reasons = []
+    if not idx_strict_ok:
+        wide_reasons.append(f"指数:{idx_strict_msg}")
+    if not stk_wide_ok:
+        wide_reasons.append(f"个股:{stk_wide_msg}")
+    if skew_sec is None:
+        wide_reasons.append("缺少时间戳无法核验同步差")
+    elif skew_sec > 45.0:
+        wide_reasons.append(f"指数与个股源时间差 {skew_sec:.1f}s > 45s")
+
+    return {
+        "strict_ok": len(strict_reasons) == 0,
+        "strict_reason": "；".join(strict_reasons) if strict_reasons else "ok",
+        "wide_ok": len(wide_reasons) == 0,
+        "wide_reason": "；".join(wide_reasons) if wide_reasons else "ok",
+        "idx_age_sec": idx_age,
+        "stk_age_sec": stk_age,
+        "skew_sec": skew_sec,
+        "idx_quote_time": idx_dt.strftime("%H:%M:%S") if idx_dt else "",
+        "stk_quote_time": stk_dt.strftime("%H:%M:%S") if stk_dt else "",
+    }
+
 
 UPDATE_STATE = {
     "running": False,
@@ -187,13 +254,19 @@ DEMO_STOCKS = [
 _DEMO_MAP = {s["code"]: s for s in DEMO_STOCKS}
 
 
-def _http_get(url: str, timeout: float = 8.0, encoding: str = "utf-8", referer: str = "https://gu.qq.com/") -> str:
+def _http_get(
+    url: str,
+    timeout: float = 8.0,
+    encoding: str = "utf-8",
+    referer: str = "https://gu.qq.com/",
+    route_group: str = "domestic",
+) -> str:
     return smart_get(
         url,
         headers={"Referer": referer},
         timeout=timeout,
         encoding=encoding,
-        route_group="domestic",
+        route_group=route_group,
     )
 
 
@@ -541,14 +614,51 @@ def fetch_tencent_index_bars(count: int = 140, bypass_cache: bool = False) -> li
     return []
 
 
+def _summarize_index_close(bars: list[dict]) -> dict | None:
+    if not bars or len(bars) < 60:
+        return None
+    closes = [float(b["close"]) for b in bars]
+    last = bars[-1]
+    prev = bars[-2] if len(bars) >= 2 else last
+    ma20 = round(sum(closes[-20:]) / 20.0, 2)
+    ma60 = round(sum(closes[-60:]) / 60.0, 2)
+    chg_pct = round((last["close"] / prev["close"] - 1.0) * 100.0, 2) if prev["close"] > 0 else 0.0
+    ok20 = last["close"] >= ma20
+    ok60 = last["close"] >= ma60
+    if ok20 and ok60:
+        level, light, ma_rel = "green", "绿灯", "站上MA20与MA60"
+    elif ok20:
+        level, light, ma_rel = "yellow", "黄灯", "站上MA20但压在MA60下方"
+    elif ok60:
+        level, light, ma_rel = "yellow", "黄灯", "跌破MA20但守住MA60"
+    else:
+        level, light, ma_rel = "red", "红灯", "跌破MA20与MA60"
+    return {
+        "date": last["date"],
+        "close": round(float(last["close"]), 2),
+        "chg_pct": chg_pct,
+        "ma20": ma20,
+        "ma60": ma60,
+        "ok20": ok20,
+        "ok60": ok60,
+        "level": level,
+        "light": light,
+        "ma_relation": ma_rel,
+        "is_confirmed": True,
+    }
+
+
 def load_index_bars_with_status(
     now_bj: dt.datetime | None = None,
     allow_live_fetch: bool = True,
+    max_stale_seconds: int = 300,
+    require_afternoon_fresh: bool = False,
+    live_index_quote: dict | None = None,
 ) -> tuple[list[dict], bool, dict]:
-    """加载上证指数日线并严格区分新鲜度状态：
+    """加载上证指数日线并严格区分新鲜度状态，同时附带上一完整交易日确认收盘摘要(prev_close_summary)：
     freshness:
-      - 'confirmed_close': 已确认最近完整交易日收盘数据（非交易日/开盘前含上交易日收盘，收盘后含当日确认收盘）
-      - 'intraday_live': 交易日盘中实时快照合并（当日只计入一次，用于盘中观察，15:00前不算收盘确认）
+      - 'confirmed_close': 已确认最近完整交易日收盘数据
+      - 'intraday_live': 交易日盘中实时快照合并（当日只计入一次，15:00前不算收盘确认）
       - 'prev_close': 仅含前一交易日收盘（盘中实时未拉通时不可当作当日站稳均线证明）
       - 'stale': 本地缓存日期落后于最近应有收盘交易日，且在线刷新失败
       - 'demo': 本地与在线均失败，仅离线演示数据（严禁参与实盘判定）
@@ -556,6 +666,7 @@ def load_index_bars_with_status(
     now_dt = now_bj or now_beijing()
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=BJ_TZ)
+    fetched_at_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
     today_d = now_dt.date()
     today_str = today_d.isoformat()
     today_is_trading = is_valid_cn_trading_date(today_str)
@@ -587,14 +698,12 @@ def load_index_bars_with_status(
 
     finalized_idx_date = str(get_meta("index_finalized_date", "") or "")
 
-    # Determine if local CSV needs online refresh
     need_online = not bars
     if bars:
         last_d = bars[-1]["date"]
         if last_d < expected_close_str:
             need_online = True
         elif is_post_close_today and last_d == today_str and finalized_idx_date != today_str:
-            # Today's bar might have been saved intraday before 15:05; re-confirm final close
             need_online = True
 
     if need_online and allow_live_fetch:
@@ -620,21 +729,36 @@ def load_index_bars_with_status(
                 "is_intraday": False,
                 "expected_close_date": expected_close_str,
                 "actual_date": "",
+                "quote_time": "",
+                "fetched_at": fetched_at_str,
                 "source": "demo",
+                "prev_close_summary": None,
                 "reason": "本地与在线上证指数均不可用，当前仅演示数据（禁止实盘开新仓）",
             },
         )
 
-    # Separate prior finalized bars vs any partial today bar
     hist_bars = [b for b in bars if b["date"] < today_str]
     today_bar_in_csv = next((b for b in bars if b["date"] == today_str), None)
+    prev_expected_d = latest_cn_trading_date(today_d, include_today=not today_is_trading).isoformat()
+    prev_summary = (
+        _summarize_index_close(hist_bars)
+        if (hist_bars and len(hist_bars) >= 60 and hist_bars[-1]["date"] >= prev_expected_d)
+        else None
+    )
 
     # Case 1: Trading day intraday (09:15 - 15:05) -> merge live quote ONCE on top of prior closes
     if is_intraday_window:
-        if allow_live_fetch:
+        iq = live_index_quote
+        if iq is None and allow_live_fetch:
             iq = fetch_tencent_index_quote()
-            q_ok, q_reason = is_quote_fresh_for_live(iq, now_bj=now_dt, max_stale_seconds=300)
-            if q_ok and iq and len(hist_bars) >= 59 and hist_bars[-1]["date"] >= expected_close_str:
+        if iq is not None:
+            q_ok, q_reason = is_quote_fresh_for_live(
+                iq,
+                now_bj=now_dt,
+                max_stale_seconds=max_stale_seconds,
+                require_afternoon_fresh=require_afternoon_fresh,
+            )
+            if q_ok and len(hist_bars) >= 59 and hist_bars[-1]["date"] >= expected_close_str:
                 merged_bars = hist_bars + [
                     {
                         "date": today_str,
@@ -658,11 +782,19 @@ def load_index_bars_with_status(
                         "expected_close_date": expected_close_str,
                         "actual_date": today_str,
                         "quote_time": iq.get("time", ""),
+                        "fetched_at": fetched_at_str,
                         "source": "live_quote",
+                        "live_quote": iq,
+                        "prev_close_summary": prev_summary,
                         "reason": "当日盘中实时指数（仅作盘中观察，最终需以 15:00 后收盘确认为准）",
                     },
                 )
-        # Live quote unavailable during trading hours: check if prior close is fresh
+            else:
+                # Explicitly record why live quote was rejected (e.g. 13:02 still showing 11:29)
+                reject_note = q_reason
+        else:
+            reject_note = "盘中实时指数未获取"
+
         if hist_bars and hist_bars[-1]["date"] >= expected_close_str:
             return (
                 hist_bars,
@@ -673,8 +805,11 @@ def load_index_bars_with_status(
                     "is_intraday": False,
                     "expected_close_date": expected_close_str,
                     "actual_date": hist_bars[-1]["date"],
+                    "quote_time": (iq or {}).get("time", ""),
+                    "fetched_at": fetched_at_str,
                     "source": source,
-                    "reason": f"盘中实时指数未获取，当前仅为上一交易日({hist_bars[-1]['date']})收盘，不可作为当日开仓依据",
+                    "prev_close_summary": prev_summary,
+                    "reason": f"{reject_note}，当前仅为上一交易日({hist_bars[-1]['date']})收盘，不可作为当日开仓依据",
                 },
             )
         return (
@@ -686,7 +821,10 @@ def load_index_bars_with_status(
                 "is_intraday": False,
                 "expected_close_date": expected_close_str,
                 "actual_date": bars[-1]["date"],
+                "quote_time": "",
+                "fetched_at": fetched_at_str,
                 "source": source,
+                "prev_close_summary": prev_summary,
                 "reason": f"上证指数缓存过期（停留在 {bars[-1]['date']}，应至少更新至 {expected_close_str}）",
             },
         )
@@ -703,13 +841,15 @@ def load_index_bars_with_status(
                     "is_intraday": False,
                     "expected_close_date": expected_close_str,
                     "actual_date": today_str,
+                    "quote_time": f"{today_str} 15:00:00",
+                    "fetched_at": fetched_at_str,
                     "source": source,
+                    "prev_close_summary": prev_summary,
                     "reason": f"已确认当日({today_str})收盘指数",
                 },
             )
-        # Try live post-close snapshot if daily kline endpoint hasn't settled yet
         if allow_live_fetch:
-            iq = fetch_tencent_index_quote()
+            iq = live_index_quote or fetch_tencent_index_quote()
             q_ok, _ = is_quote_fresh_for_live(iq, now_bj=now_dt, allow_post_close=True)
             if q_ok and iq and len(hist_bars) >= 59 and hist_bars[-1]["date"] >= latest_cn_trading_date(today_d, include_today=False).isoformat():
                 merged_bars = hist_bars + [
@@ -735,7 +875,9 @@ def load_index_bars_with_status(
                         "expected_close_date": expected_close_str,
                         "actual_date": today_str,
                         "quote_time": iq.get("time", ""),
+                        "fetched_at": fetched_at_str,
                         "source": "live_post_close",
+                        "prev_close_summary": prev_summary,
                         "reason": f"已确认当日({today_str})收盘后指数快照",
                     },
                 )
@@ -748,14 +890,18 @@ def load_index_bars_with_status(
                 "is_intraday": False,
                 "expected_close_date": expected_close_str,
                 "actual_date": bars[-1]["date"],
+                "quote_time": "",
+                "fetched_at": fetched_at_str,
                 "source": source,
+                "prev_close_summary": prev_summary,
                 "reason": f"尚未获取到今日({today_str})收盘后确认指数（本地仅至 {bars[-1]['date']}）",
             },
         )
 
-    # Case 3: Non-trading day or pre-open (< 09:15 on trading day) -> check against latest complete trading day
+    # Case 3: Non-trading day or pre-open (< 09:15 on trading day)
     final_bars = hist_bars if (today_is_trading and len(hist_bars) >= 60) else bars
     if final_bars and final_bars[-1]["date"] >= expected_close_str:
+        conf_summary = _summarize_index_close(final_bars)
         return (
             final_bars,
             False,
@@ -765,7 +911,10 @@ def load_index_bars_with_status(
                 "is_intraday": False,
                 "expected_close_date": expected_close_str,
                 "actual_date": final_bars[-1]["date"],
+                "quote_time": f"{final_bars[-1]['date']} 15:00:00",
+                "fetched_at": fetched_at_str,
                 "source": source,
+                "prev_close_summary": conf_summary,
                 "reason": f"最近完整交易日({final_bars[-1]['date']})确认收盘",
             },
         )
@@ -778,7 +927,10 @@ def load_index_bars_with_status(
             "is_intraday": False,
             "expected_close_date": expected_close_str,
             "actual_date": final_bars[-1]["date"] if final_bars else "",
+            "quote_time": "",
+            "fetched_at": fetched_at_str,
             "source": source,
+            "prev_close_summary": prev_summary,
             "reason": f"上证指数缓存过期（停留在 {final_bars[-1]['date'] if final_bars else '无'}，应更新至 {expected_close_str}）",
         },
     )
@@ -1216,22 +1368,314 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
     return out
 
 
-def fetch_intraday_series(code: str) -> dict:
-    """获取当日分时数据（时间、现价、累计均价黄线 VWAP、分钟量），支持离线演示"""
+def fetch_live_quotes_strict(
+    codes: list[str],
+    *,
+    include_index: bool = False,
+    route_group: str = "scanner",
+    max_workers: int = 2,
+    timeout: float = 4.0,
+) -> dict:
+    """v1.7 纯实时批量快照接口（专供盘中机会扫描与触发前终审）：
+    - 零磁盘写盘（绝不触碰 float_shares_cache.csv）；
+    - 零本地 CSV / 演示行情回退；
+    - 区分 valid / suspended / missing，并解析卖一价(ask1)与真实累计 VWAP（vol==0 时 vwap=None）；
+    - 遇到 HTTP 429 立即按源退避并显式返回 rate_limited=True，绝不污染 domestic 持仓路由。
+    """
+    clean_codes = [str(c).zfill(6) for c in dict.fromkeys(codes) if str(c).strip()]
+    fetched_at = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+    if not clean_codes and not include_index:
+        return {
+            "quotes": {},
+            "index_quote": None,
+            "suspended": [],
+            "missing": [],
+            "batches_total": 0,
+            "batches_failed": 0,
+            "rate_limited": False,
+            "rate_limit_msg": "",
+            "fetched_at": fetched_at,
+        }
+
+    chunks: list[list[str]] = []
+    if clean_codes:
+        for i in range(0, len(clean_codes), 60):
+            syms = [f"{get_code_exchange(c)}{c}" for c in clean_codes[i : i + 60]]
+            chunks.append(syms)
+    if include_index:
+        if chunks and len(chunks[0]) < 60:
+            chunks[0] = ["sh000001"] + chunks[0]
+        else:
+            chunks.insert(0, ["sh000001"])
+
+    quotes: dict[str, dict] = {}
+    index_quote: dict | None = None
+    suspended: list[str] = []
+    batches_failed = 0
+    rate_limited = False
+    rate_limit_msg = ""
+
+    def _fetch_batch(syms: list[str]) -> tuple[dict[str, dict], dict | None, list[str]]:
+        url = "https://qt.gtimg.cn/q=" + ",".join(syms)
+        txt = _http_get(url, timeout=timeout, encoding="gbk", route_group=route_group)
+        b_quotes: dict[str, dict] = {}
+        b_idx: dict | None = None
+        b_susp: list[str] = []
+        batch_fetched = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+        for line in txt.strip().splitlines():
+            if '="' not in line:
+                continue
+            head, body_raw = line.split('="', 1)
+            body = body_raw.rstrip('";')
+            parts = body.split("~")
+            if len(parts) < 46:
+                continue
+            is_idx_line = "v_sh000001" in head
+            code = str(parts[2]).zfill(6)
+            price = _parse_optional_float(parts[3]) or 0.0
+            prev_close = _parse_optional_float(parts[4]) or 0.0
+            open_p = _parse_optional_float(parts[5]) or 0.0
+            vol_hand = _parse_optional_float(parts[6]) or 0.0
+            out_vol = _parse_optional_float(parts[7]) or 0.0
+            in_vol = _parse_optional_float(parts[8]) or 0.0
+            bid1 = _parse_optional_float(parts[9]) or 0.0
+            ask1 = _parse_optional_float(parts[19]) or 0.0
+            high_p = _parse_optional_float(parts[33]) or 0.0
+            low_p = _parse_optional_float(parts[34]) or 0.0
+            amt_wan = _parse_optional_float(parts[37]) or 0.0
+            turn_val = _parse_optional_float(parts[38])
+            turnover = round(turn_val, 2) if (turn_val is not None and turn_val > 0) else None
+            vr_val = _parse_optional_float(parts[49]) if len(parts) > 49 else None
+            v_ratio = round(vr_val, 2) if (vr_val is not None and vr_val > 0) else None
+            chg_pct = _parse_optional_float(parts[32]) or 0.0
+            q_time = parts[30] if len(parts) > 30 else ""
+
+            if is_idx_line:
+                b_idx = {
+                    "code": "000001",
+                    "name": parts[1] or "上证指数",
+                    "price": round(price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "open": round(open_p or price, 2),
+                    "high": round(high_p or price, 2),
+                    "low": round(low_p or price, 2),
+                    "chg_pct": round(chg_pct, 2),
+                    "volume": int(vol_hand * 100),
+                    "amount": round(amt_wan * 10000.0, 2) if amt_wan > 0 else None,
+                    "v_ratio": v_ratio,
+                    "is_live": True,
+                    "is_demo": False,
+                    "time": q_time,
+                    "fetched_at": batch_fetched,
+                }
+                continue
+
+            is_susp = (vol_hand <= 0.0) and (open_p <= 0.0)
+            if is_susp:
+                b_susp.append(code)
+            vwap = (
+                round((amt_wan * 10000.0) / (vol_hand * 100.0), 4)
+                if (vol_hand > 0.0 and amt_wan > 0.0)
+                else None
+            )
+            b_quotes[code] = {
+                "code": code,
+                "name": parts[1],
+                "price": round(price, 2),
+                "prev_close": round(prev_close, 2),
+                "open": round(open_p, 2),
+                "high": round(high_p or price, 2),
+                "low": round(low_p or price, 2),
+                "bid1": round(bid1, 2) if bid1 > 0 else None,
+                "ask1": round(ask1, 2) if ask1 > 0 else None,
+                "chg_pct": round(chg_pct, 2),
+                "volume": int(vol_hand * 100),
+                "amount": round(amt_wan * 10000.0, 2) if amt_wan > 0 else None,
+                "turnover": turnover,
+                "v_ratio": v_ratio,
+                "outer_vol": int(out_vol),
+                "inner_vol": int(in_vol),
+                "vwap": vwap,
+                "is_suspended": is_susp,
+                "is_live": True,
+                "is_demo": False,
+                "time": q_time,
+                "fetched_at": batch_fetched,
+            }
+        return b_quotes, b_idx, b_susp
+
+    workers = max(1, min(int(max_workers or 1), len(chunks)))
+    if workers == 1:
+        for ch in chunks:
+            try:
+                bq, bi, bs = _fetch_batch(ch)
+                quotes.update(bq)
+                if bi is not None:
+                    index_quote = bi
+                suspended.extend(bs)
+            except RateLimitError as e:
+                rate_limited = True
+                rate_limit_msg = str(e)
+                batches_failed += 1
+                break
+            except Exception:
+                batches_failed += 1
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_fetch_batch, ch) for ch in chunks]
+            for fut in as_completed(futs):
+                try:
+                    bq, bi, bs = fut.result()
+                    quotes.update(bq)
+                    if bi is not None:
+                        index_quote = bi
+                    suspended.extend(bs)
+                except RateLimitError as e:
+                    rate_limited = True
+                    rate_limit_msg = str(e)
+                    batches_failed += 1
+                except Exception:
+                    batches_failed += 1
+
+    # Single targeted retry for missing codes ONLY if not rate-limited and small gap
+    missing = [c for c in clean_codes if c not in quotes]
+    if missing and (not rate_limited) and len(missing) <= 120:
+        for i in range(0, len(missing), 60):
+            retry_syms = [f"{get_code_exchange(c)}{c}" for c in missing[i : i + 60]]
+            try:
+                bq, _, bs = _fetch_batch(retry_syms)
+                quotes.update(bq)
+                suspended.extend(bs)
+            except RateLimitError as e:
+                rate_limited = True
+                rate_limit_msg = str(e)
+                break
+            except Exception:
+                pass
+        missing = [c for c in clean_codes if c not in quotes]
+
+    return {
+        "quotes": quotes,
+        "index_quote": index_quote,
+        "suspended": sorted(set(suspended)),
+        "missing": missing,
+        "batches_total": len(chunks),
+        "batches_failed": batches_failed,
+        "rate_limited": rate_limited,
+        "rate_limit_msg": rate_limit_msg,
+        "fetched_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def fetch_intraday_m1_ohlc(
+    code: str,
+    *,
+    count: int = 260,
+    target_date: str | None = None,
+    route_group: str = "scanner",
+    cache_ttl: float = 15.0,
+) -> dict:
+    """获取腾讯真实 1 分钟 K 线 OHLCV（ifzq.gtimg.cn mkline m1）。
+    - 每根含真实 open / close / high / low / volume(股)，时间戳为分钟结束时刻（09:31..11:30, 13:01..15:00）。
+    - 绝不回退演示或伪造低点；若遇 429 或失败明确返回 is_live=False。
+    """
+    c = str(code).zfill(6)
+    sym = f"{get_code_exchange(c)}{c}"
+    cache_key = f"m1_{c}_{count}_{target_date or 'all'}"
+    if cache_ttl > 0:
+        cached = _cache_get(cache_key, ttl=cache_ttl)
+        if cached is not None:
+            return cached
+
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={sym},m1,,{int(count)}"
+    fetched_at = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        txt = _http_get(url, timeout=4.5, encoding="utf-8", route_group=route_group)
+        obj = json.loads(txt)
+        raw_bars = obj.get("data", {}).get(sym, {}).get("m1", [])
+        if not isinstance(raw_bars, list):
+            raise ValueError("m1 分钟接口返回结构异常")
+        bars: list[dict] = []
+        for row in raw_bars:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            ts = str(row[0] or "").strip()
+            if len(ts) < 12 or not ts[:12].isdigit():
+                continue
+            d_str = f"{ts[0:4]}-{ts[4:6]}-{ts[6:8]}"
+            t_str = f"{ts[8:10]}:{ts[10:12]}"
+            if target_date and d_str != target_date:
+                continue
+            o = _parse_optional_float(row[1])
+            cl = _parse_optional_float(row[2])
+            hi = _parse_optional_float(row[3])
+            lo = _parse_optional_float(row[4])
+            vol_h = _parse_optional_float(row[5]) or 0.0
+            if None in (o, cl, hi, lo) or lo <= 0 or hi < lo:
+                continue
+            bars.append(
+                {
+                    "date": d_str,
+                    "time": t_str,
+                    "ts": ts[:12],
+                    "open": round(float(o), 2),
+                    "close": round(float(cl), 2),
+                    "high": round(float(hi), 2),
+                    "low": round(float(lo), 2),
+                    "volume": int(round(vol_h * 100.0)),
+                }
+            )
+        res = {
+            "code": c,
+            "bars": bars,
+            "is_live": True,
+            "rate_limited": False,
+            "fetched_at": fetched_at,
+            "error": "",
+        }
+        return _cache_set(cache_key, res) if cache_ttl > 0 else res
+    except RateLimitError as e:
+        return {
+            "code": c,
+            "bars": [],
+            "is_live": False,
+            "rate_limited": True,
+            "fetched_at": fetched_at,
+            "error": str(e),
+        }
+    except Exception as e:
+        return {
+            "code": c,
+            "bars": [],
+            "is_live": False,
+            "rate_limited": False,
+            "fetched_at": fetched_at,
+            "error": str(e),
+        }
+
+
+def fetch_intraday_series(code: str, route_group: str = "domestic", allow_demo_fallback: bool = True) -> dict:
+    """获取当日分时数据（时间、现价、交易所真实累计额均价黄线 VWAP、分钟量）。
+    优先使用第 4 列真实累计成交额(元) / (累计手数×100) 计算精确 VWAP；无真实额时 vwap=None（或绘图模式回退估算）。
+    """
     c = str(code).zfill(6)
     sym = f"{get_code_exchange(c)}{c}"
     url = f"https://web.ifzq.gtimg.cn/appstock/app/minute/query?code={sym}"
     try:
-        txt = _http_get(url, timeout=4.0)
+        txt = _http_get(url, timeout=4.0, route_group=route_group)
         obj = json.loads(txt)
         node = obj.get("data", {}).get(sym, {})
         raw_lines = node.get("data", {}).get("data", [])
+        data_date = str(node.get("data", {}).get("date", "") or "")
+        if len(data_date) == 8 and data_date.isdigit():
+            data_date = f"{data_date[:4]}-{data_date[4:6]}-{data_date[6:8]}"
         qt = node.get("qt", {}).get(sym, [])
         prev_close = float(qt[4]) if len(qt) > 4 and qt[4] else 0.0
         points = []
         cum_vol = 0.0
-        cum_amt = 0.0
+        cum_amt_approx = 0.0
         prev_cum_vol = 0.0
+        has_exact_amt = False
         for row in raw_lines:
             parts = row.split(" ")
             if len(parts) < 3:
@@ -1243,15 +1687,47 @@ def fetch_intraday_series(code: str) -> dict:
             bar_v = max(0.0, tot_v - prev_cum_vol)
             prev_cum_vol = tot_v
             cum_vol += bar_v
-            cum_amt += bar_v * p
-            vwap = round(cum_amt / cum_vol, 2) if cum_vol > 0 else round(p, 2)
-            points.append({"time": t_str, "price": round(p, 2), "vwap": vwap, "volume": int(bar_v * 100)})
+            cum_amt_approx += bar_v * p
+
+            exact_amt = _parse_optional_float(parts[3]) if len(parts) >= 4 else None
+            if exact_amt is not None and exact_amt > 0 and tot_v > 0:
+                has_exact_amt = True
+                exact_vwap = round(exact_amt / (tot_v * 100.0), 4)
+                vwap_disp = round(exact_vwap, 2)
+            else:
+                exact_vwap = None
+                vwap_disp = round(cum_amt_approx / cum_vol, 2) if (allow_demo_fallback and cum_vol > 0) else None
+            points.append(
+                {
+                    "time": t_str,
+                    "price": round(p, 2),
+                    "vwap": vwap_disp if vwap_disp is not None else round(p, 2),
+                    "exact_vwap": exact_vwap,
+                    "cum_volume": int(round(tot_v * 100.0)),
+                    "cum_amount": round(exact_amt, 2) if exact_amt is not None else None,
+                    "volume": int(round(bar_v * 100.0)),
+                }
+            )
         if points:
             if prev_close <= 0:
                 prev_close = points[0]["price"]
-            return {"code": c, "prev_close": round(prev_close, 2), "points": points, "is_live": True}
-    except Exception:
-        pass
+            return {
+                "code": c,
+                "date": data_date,
+                "prev_close": round(prev_close, 2),
+                "points": points,
+                "has_exact_vwap": has_exact_amt,
+                "is_live": True,
+            }
+    except RateLimitError as e:
+        if not allow_demo_fallback:
+            return {"code": c, "date": "", "prev_close": 0.0, "points": [], "has_exact_vwap": False, "is_live": False, "rate_limited": True, "error": str(e)}
+    except Exception as e:
+        if not allow_demo_fallback:
+            return {"code": c, "date": "", "prev_close": 0.0, "points": [], "has_exact_vwap": False, "is_live": False, "rate_limited": False, "error": str(e)}
+
+    if not allow_demo_fallback:
+        return {"code": c, "date": "", "prev_close": 0.0, "points": [], "has_exact_vwap": False, "is_live": False, "rate_limited": False, "error": "分时接口无有效数据"}
 
     # Demo intraday curve showing realistic morning dip -> 20min base -> volume lift above yellow VWAP line
     bars, _ = load_stock_bars(c, limit=5)

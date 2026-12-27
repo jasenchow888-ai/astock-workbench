@@ -10,6 +10,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+try:
+    import requests as _requests_mod  # type: ignore
+except Exception:
+    _requests_mod = None
+
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _PROXY_OPENER = urllib.request.build_opener()
 
@@ -18,6 +23,18 @@ _PREF_LOCK = threading.Lock()
 _ROUTE_PREF: dict[str, tuple[str, float]] = {}
 # route_group -> consecutive failure count on current preferred route
 _FAIL_STREAK: dict[str, int] = {}
+
+# Per-host HTTP 429 backoff state (isolated by route_group + host so scanner 429 never blocks holdings!)
+_BACKOFF_LOCK = threading.Lock()
+_HOST_BACKOFF_UNTIL: dict[tuple[str, str], float] = {}
+_HOST_429_STREAK: dict[tuple[str, str], int] = {}
+
+# Thread-local persistent Keep-Alive sessions (direct vs system proxy)
+_TLS = threading.local()
+
+# Both domestic (holdings/alerts) and scanner (discovery) default to direct connection,
+# while maintaining completely separate route preference & failure streak states.
+DOMESTIC_ROUTE_GROUPS = frozenset({"domestic", "scanner"})
 
 _DOMESTIC_AI_HOSTS = (
     "deepseek.com",
@@ -32,11 +49,91 @@ _DOMESTIC_AI_HOSTS = (
 )
 
 
-def detect_ai_route_group(url: str) -> str:
+class RateLimitError(RuntimeError):
+    """Raised when an upstream host returns HTTP 429 or is in active backoff window."""
+
+    def __init__(self, host: str, retry_after: float, message: str = ""):
+        self.host = host
+        self.retry_after = retry_after
+        super().__init__(message or f"上游主机 {host} 触发限流(429)，退避 {int(retry_after)} 秒")
+
+
+def _extract_host(url: str) -> str:
     try:
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        return (urllib.parse.urlparse(url).hostname or "").lower()
     except Exception:
-        host = ""
+        return ""
+
+
+def get_host_backoff_remaining(url_or_host: str, route_group: str = "scanner") -> float:
+    host = _extract_host(url_or_host) if "://" in url_or_host else url_or_host.lower()
+    with _BACKOFF_LOCK:
+        until = _HOST_BACKOFF_UNTIL.get((route_group, host), 0.0)
+    return max(0.0, until - time.time())
+
+
+def record_host_429(url_or_host: str, route_group: str = "scanner", retry_after_header: str | None = None) -> float:
+    host = _extract_host(url_or_host) if "://" in url_or_host else url_or_host.lower()
+    parsed_ra: float | None = None
+    if retry_after_header:
+        try:
+            parsed_ra = float(str(retry_after_header).strip())
+        except Exception:
+            parsed_ra = None
+    with _BACKOFF_LOCK:
+        key = (route_group, host)
+        streak = _HOST_429_STREAK.get(key, 0) + 1
+        _HOST_429_STREAK[key] = streak
+        if parsed_ra is not None and parsed_ra > 0:
+            delay = min(300.0, max(5.0, parsed_ra))
+        else:
+            delay = [30.0, 60.0, 180.0][min(streak - 1, 2)]
+        _HOST_BACKOFF_UNTIL[key] = time.time() + delay
+    return delay
+
+
+def reset_host_backoff(url_or_host: str | None = None, route_group: str | None = None) -> None:
+    with _BACKOFF_LOCK:
+        if url_or_host is None and route_group is None:
+            _HOST_BACKOFF_UNTIL.clear()
+            _HOST_429_STREAK.clear()
+            return
+        host = _extract_host(url_or_host) if (url_or_host and "://" in url_or_host) else (url_or_host or "").lower()
+        for k in list(_HOST_BACKOFF_UNTIL.keys()):
+            if (route_group is None or k[0] == route_group) and (not host or k[1] == host):
+                _HOST_BACKOFF_UNTIL.pop(k, None)
+                _HOST_429_STREAK.pop(k, None)
+
+
+def get_route_diagnostics() -> dict:
+    now = time.time()
+    with _PREF_LOCK:
+        prefs = {k: {"route": v[0], "age_sec": round(now - v[1], 1)} for k, v in _ROUTE_PREF.items()}
+    with _BACKOFF_LOCK:
+        backoffs = {
+            f"{rg}:{h}": round(until - now, 1)
+            for (rg, h), until in _HOST_BACKOFF_UNTIL.items()
+            if until > now
+        }
+    return {"route_prefs": prefs, "active_429_backoffs": backoffs}
+
+
+def _get_requests_session(use_proxy: bool):
+    if _requests_mod is None:
+        return None
+    attr = "proxy_sess" if use_proxy else "direct_sess"
+    sess = getattr(_TLS, attr, None)
+    if sess is None:
+        sess = _requests_mod.Session()
+        if not use_proxy:
+            sess.trust_env = False
+            sess.proxies = {"http": None, "https": None}
+        setattr(_TLS, attr, sess)
+    return sess
+
+
+def detect_ai_route_group(url: str) -> str:
+    host = _extract_host(url)
     for dom in _DOMESTIC_AI_HOSTS:
         if host == dom or host.endswith("." + dom):
             return "domestic"
@@ -44,7 +141,7 @@ def detect_ai_route_group(url: str) -> str:
 
 
 def _get_ordered_routes(route_group: str) -> list[tuple[str, urllib.request.OpenerDirector]]:
-    default_first = "直连" if route_group == "domestic" else "系统代理"
+    default_first = "直连" if route_group in DOMESTIC_ROUTE_GROUPS else "系统代理"
     with _PREF_LOCK:
         pref = _ROUTE_PREF.get(route_group)
         if pref and (time.time() - pref[1]) < 300.0:
@@ -57,7 +154,8 @@ def _get_ordered_routes(route_group: str) -> list[tuple[str, urllib.request.Open
 
 
 def _remember_route(route_group: str, route_name: str, is_fallback: bool = False) -> None:
-    """仅当主通路连续失败 3 次且备用通路成功时才切换记忆路由，防止批量并发偶发抖动误把国内批量请求拖进 VPN 代理"""
+    """仅当主通路连续失败 3 次且备用通路成功时才切换记忆路由，防止偶发抖动误切代理；
+    scanner 与 domestic 独立记账，扫描限流绝不污染持仓/推送路由。"""
     with _PREF_LOCK:
         if not is_fallback:
             _FAIL_STREAK[route_group] = 0
@@ -85,13 +183,18 @@ def smart_get(
     encoding: str = "utf-8",
     route_group: str = "domestic",
 ) -> str:
-    """智能双通路 GET：自动兼容开/关梯子"""
+    """智能双通路 GET：自动兼容开/关梯子；支持 Keep-Alive 复用、按源 429 退避与 scanner/domestic 路由隔离"""
+    host = _extract_host(url)
+    if route_group == "scanner":
+        rem = get_host_backoff_remaining(host, route_group="scanner")
+        if rem > 0:
+            raise RateLimitError(host, rem)
+
     hdrs = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         **(headers or {}),
     }
     routes = _get_ordered_routes(route_group)
-    # If no system proxy is configured in OS/env, no need to try duplicate proxy route after direct
     if not _has_system_proxy():
         routes = [("直连", _DIRECT_OPENER)]
 
@@ -99,14 +202,36 @@ def smart_get(
     for idx, (rname, opener) in enumerate(routes):
         t = timeout if idx == 0 else max(timeout, 7.0)
         try:
-            req = urllib.request.Request(url, headers=hdrs, method="GET")
-            with opener.open(req, timeout=t) as resp:
-                raw = resp.read()
+            sess = _get_requests_session(use_proxy=(rname != "直连"))
+            if sess is not None:
+                resp = sess.get(url, headers=hdrs, timeout=t)
+                if resp.status_code == 429:
+                    ra = resp.headers.get("Retry-After")
+                    delay = record_host_429(host, route_group=route_group, retry_after_header=ra)
+                    raise RateLimitError(host, delay)
+                if resp.status_code >= 400:
+                    if resp.status_code in (502, 503, 504) and idx + 1 < len(routes):
+                        last_err = RuntimeError(f"HTTP {resp.status_code}")
+                        continue
+                    resp.raise_for_status()
+                raw = resp.content
+            else:
+                req = urllib.request.Request(url, headers=hdrs, method="GET")
+                with opener.open(req, timeout=t) as resp:
+                    raw = resp.read()
             _remember_route(route_group, rname, is_fallback=(idx > 0))
+            if route_group == "scanner":
+                reset_host_backoff(host, route_group="scanner")
             return raw.decode(encoding, errors="ignore")
+        except RateLimitError:
+            # Never dodge HTTP 429 by hopping onto VPN proxy! Respect rate limit cleanly.
+            raise
         except urllib.error.HTTPError as e:
-            # 429/502/503/504 may be proxy/edge transient errors; allow fallback route
-            if e.code in (429, 502, 503, 504) and idx + 1 < len(routes):
+            if e.code == 429:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                delay = record_host_429(host, route_group=route_group, retry_after_header=ra)
+                raise RateLimitError(host, delay)
+            if e.code in (502, 503, 504) and idx + 1 < len(routes):
                 last_err = e
                 continue
             raise
