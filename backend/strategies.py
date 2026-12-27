@@ -212,20 +212,46 @@ def calculate_position_plan(
     market_light = mkt.get("light", "绿灯")
     market_blocked = market_level == "red"
 
-    risk_ok = soft_net_loss <= max_risk
-    rr_ok = net_rr >= min_rr
+    invalid_reason = ""
+    if buy_price <= 0:
+        invalid_reason = "请填入有效计划买价"
+    elif soft_stop >= buy_price:
+        invalid_reason = "软止损价须低于计划买价"
+    elif target_price <= buy_price:
+        invalid_reason = "目标止盈价须高于计划买价"
+
+    if invalid_reason:
+        risk_ok = False
+        rr_ok = False
+        net_rr = 0.0
+    else:
+        risk_ok = soft_net_loss <= max_risk
+        rr_ok = net_rr >= min_rr
     single_pos_ok = buy_amt <= total_asset * max_single_pct + 0.01 if total_asset > 0 else True
     total_pos_ok = (used_mv + buy_amt) <= total_asset * max_total_pct + 0.01 if total_asset > 0 else True
     pos_ok = single_pos_ok and total_pos_ok
 
+    # 反推达标埋伏买价：保持当前软止损与目标止盈不变，同时满足「净盈亏比 >= min_rr」与「软止损净亏 <= max_risk」的最高买入价
+    ideal_buy_price = None
+    if soft_stop > 0 and target_price > soft_stop and shares >= 100:
+        fee_stop_est = buy_fee + sell_fee_stop
+        fee_tp_est = buy_fee + sell_fee_target
+        p_for_risk = soft_stop + (max_risk - fee_stop_est) / shares
+        p_for_rr = (target_price * shares - fee_tp_est + min_rr * (soft_stop * shares - fee_stop_est)) / ((1.0 + min_rr) * shares)
+        cand = math.floor(min(p_for_risk, p_for_rr) * 100.0) / 100.0
+        if soft_stop + 0.02 < cand < target_price - 0.02:
+            ideal_buy_price = round(cand, 2)
+
     warnings: list[str] = []
     if soft_stop >= buy_price:
         warnings.append("软止损价必须低于计划买入价")
+    if target_price <= buy_price:
+        warnings.append("目标止盈价必须高于计划买入价")
     if min_lot_over_risk:
         warnings.append(f"该股单价偏高：即使只买最小 100 股，软止损净亏已达 {round(loss_100, 0):.0f} 元（超 {max_risk:.0f} 元上限）")
-    elif not risk_ok:
+    elif not risk_ok and not invalid_reason:
         warnings.append(f"软止损净亏 {soft_net_loss:.0f} 元超上限 {max_risk:.0f} 元，建议点「推荐」减至 {rec_shares} 股")
-    if not rr_ok:
+    if not rr_ok and not invalid_reason:
         warnings.append(f"扣费盈亏比 {net_rr:.2f}:1 低于 {min_rr:.1f}:1 门槛（目标空间偏小或单笔费用占比过高）")
     if not single_pos_ok:
         warnings.append(f"单只仓位 {pos_pct:.1f}% 超过 {max_single_pct * 100:.0f}% 上限")
@@ -234,7 +260,10 @@ def calculate_position_plan(
     if fee_pct > 0.8:
         warnings.append(f"往返费用磨损 {fee_pct:.2f}% 偏高（小金额受最低 5 元佣金影响大）")
 
-    if market_blocked:
+    if invalid_reason:
+        verdict_level = "bad"
+        verdict = invalid_reason
+    elif market_blocked:
         verdict_level = "red"
         verdict = "大盘红灯：纪律禁止实盘开新仓，仅可记入模拟盘观察"
     elif risk_ok and rr_ok and pos_ok and soft_stop < buy_price:
@@ -255,6 +284,7 @@ def calculate_position_plan(
         "hard_stop": round(hard_stop, 2),
         "target_price": round(target_price, 2),
         "trail_start": trail_start,
+        "ideal_buy_price": ideal_buy_price,
         "rec_shares": rec_shares,
         "shares": shares,
         "buy_amt": buy_amt,

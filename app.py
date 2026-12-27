@@ -78,14 +78,15 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.6.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.6.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.middleware("http")
 async def _no_store_api_cache(request: Request, call_next):
     resp = await call_next(request)
-    if request.url.path.startswith("/api/"):
+    path = request.url.path
+    if path == "/" or path.startswith("/api/") or path.startswith("/static/"):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         resp.headers["Pragma"] = "no-cache"
     return resp

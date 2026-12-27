@@ -865,9 +865,11 @@ async function switchChartPeriod(period) {
   if (period === "intraday") {
     await loadIntradayForCurrent();
     state.chart.setMode("intraday");
+    await recalculateAndDrawLines();
   } else if (period === "fiveday") {
     await loadFiveDayForCurrent();
     state.chart.setMode("intraday");
+    await recalculateAndDrawLines();
   } else {
     const detail = await api(`/api/stocks/${state.currentCode}/detail?period=${period}`);
     state.currentDetail = detail;
@@ -877,7 +879,7 @@ async function switchChartPeriod(period) {
   }
 }
 
-window.openStockChart = async function (code) {
+window.openStockChart = async function (code, forceResetPlan = false) {
   state.currentCode = String(code).padStart(6, "0");
   renderWatchlist();
   try {
@@ -907,11 +909,20 @@ window.openStockChart = async function (code) {
     renderHealthLights(detail.lights);
 
     const acct = state.settings?.account || state.overview?.account || { max_risk_yuan: 80 };
+    const useSavedPlan = !forceResetPlan
+      && existing
+      && ["focus", "holding"].includes(existing.status)
+      && Number(existing.buy_plan_price || 0) > 0;
+    const initBuy = useSavedPlan ? Number(existing.buy_plan_price) : detail.plan.buy_price;
+    const initSoft = (useSavedPlan && Number(existing.soft_stop_price || 0) > 0) ? Number(existing.soft_stop_price) : detail.plan.soft_stop;
+    const initHard = (useSavedPlan && Number(existing.hard_stop_price || 0) > 0) ? Number(existing.hard_stop_price) : detail.plan.hard_stop;
+    const initTarget = (useSavedPlan && Number(existing.target_price || 0) > 0) ? Number(existing.target_price) : detail.plan.target_price;
+
     $("calcMaxRisk").value = acct.max_risk_yuan ?? 80;
-    $("calcBuyPrice").value = detail.plan.buy_price.toFixed(2);
-    $("calcSoftStop").value = detail.plan.soft_stop.toFixed(2);
-    $("calcHardStop").value = detail.plan.hard_stop.toFixed(2);
-    $("calcTargetPrice").value = detail.plan.target_price.toFixed(2);
+    $("calcBuyPrice").value = initBuy.toFixed(2);
+    $("calcSoftStop").value = initSoft.toFixed(2);
+    $("calcHardStop").value = initHard.toFixed(2);
+    $("calcTargetPrice").value = initTarget.toFixed(2);
     $("calcShares").value = detail.plan.rec_shares;
 
     if (!state.chart) {
@@ -927,7 +938,7 @@ window.openStockChart = async function (code) {
     } else {
       state.chart.setMode("kline");
     }
-    await recalculateAndDrawLines();
+    await recalculateAndDrawLines({ autoApplyShares: useSavedPlan });
     startChartLiveLoop();
   } catch (e) {
     toast("加载股票详情失败：" + e.message);
@@ -962,86 +973,130 @@ async function loadFiveDayForCurrent() {
   }
 }
 
-async function recalculateAndDrawLines() {
+let _calcReqSeq = 0;
+
+async function recalculateAndDrawLines(opts = {}) {
+  const autoApplyShares = !!opts.autoApplyShares;
   const buyPrice = Number($("calcBuyPrice").value || 0);
   const softStop = Number($("calcSoftStop").value || 0);
   const hardStop = Number($("calcHardStop").value || 0);
   const targetPrice = Number($("calcTargetPrice").value || 0);
-  const shares = Number($("calcShares").value || 100);
+  const rawShares = Number($("calcShares").value || 100);
   const maxRisk = Number($("calcMaxRisk").value || 80);
   if (buyPrice <= 0) return;
 
-  const res = await api("/api/calculator/evaluate", {
-    method: "POST",
-    body: {
-      buy_price: buyPrice,
-      soft_stop: softStop,
-      hard_stop: hardStop,
-      target_price: targetPrice,
-      shares,
-      used_mv: state.overview?.used_mv || 0,
-      account_override: { max_risk_yuan: maxRisk },
-    },
-  });
-  state.lastCalcResult = res;
+  const seq = ++_calcReqSeq;
+  try {
+    const res = await api("/api/calculator/evaluate", {
+      method: "POST",
+      body: {
+        buy_price: buyPrice,
+        soft_stop: softStop,
+        hard_stop: hardStop,
+        target_price: targetPrice,
+        shares: autoApplyShares ? null : rawShares,
+        used_mv: state.overview?.used_mv || 0,
+        account_override: { max_risk_yuan: maxRisk },
+      },
+    });
+    if (seq !== _calcReqSeq) return; // 丢弃过期的旧请求结果，防止快打数字乱序覆盖
 
-  const blocked = !!res.market_blocked;
-  const ok = !blocked && res.risk_ok && res.rr_ok && (res.pos_ok !== false);
-  $("calcVerdictBox").className = `verdict-box ${ok ? "ok" : "bad"}`;
-  $("calcVerdictText").textContent = res.verdict;
-  $("calcVerdictText").style.color = blocked ? "#991b1b" : "";
-  $("calcRrText").textContent = `${res.net_rr}:1`;
-  $("calcRrText").className = `num ${ok ? "down" : "up"}`;
-
-  const warnBox = $("calcWarningsBox");
-  if (warnBox) {
-    const warns = res.warnings || [];
-    if (warns.length) {
-      warnBox.style.display = "block";
-      warnBox.innerHTML = warns.map((w) => `<div>⚠ ${esc(w)}</div>`).join("");
-    } else {
-      warnBox.style.display = "none";
-      warnBox.innerHTML = "";
+    if (autoApplyShares && res.rec_shares) {
+      $("calcShares").value = res.rec_shares;
     }
-  }
+    state.lastCalcResult = res;
 
-  const realBtn = $("btnBoughtRealFromCalc");
-  if (realBtn) {
-    realBtn.textContent = blocked ? "红灯禁实盘（慎点）" : "记入实盘日记";
-    realBtn.style.opacity = blocked ? "0.62" : "1";
-  }
+    const blocked = !!res.market_blocked;
+    const ok = !blocked && res.risk_ok && res.rr_ok && (res.pos_ok !== false);
+    $("calcVerdictBox").className = `verdict-box ${ok ? "ok" : "bad"}`;
+    $("calcVerdictText").textContent = res.verdict;
+    $("calcVerdictText").style.color = blocked ? "#991b1b" : "";
+    $("calcRrText").textContent = `${res.net_rr}:1`;
+    $("calcRrText").className = `num ${ok ? "down" : "up"}`;
 
-  const totPct = res.total_pos_pct != null ? res.total_pos_pct : res.pos_pct;
-  $("mBuyAmt").textContent = `${res.buy_amt.toFixed(0)}元 (${res.pos_pct}% / 总${totPct}%)`;
-  $("mTotalFee").textContent = `${res.total_fee.toFixed(1)}元 (${res.fee_pct}%)`;
-  $("mSoftLoss").textContent = `-${res.soft_net_loss.toFixed(0)} / -${res.hard_net_loss.toFixed(0)}元`;
-  $("mTargetProfit").textContent = `+${res.target_net_profit.toFixed(0)}元 (保本${res.breakeven})`;
-
-  const trailStart = Number(res.trail_start || (buyPrice * 1.06));
-  if ($("mTrailStart")) {
-    $("mTrailStart").textContent = `${trailStart.toFixed(2)} 元 (+6%)`;
-  }
-  const ind = state.currentDetail?.indicators || {};
-  if ($("mRealTurnover")) {
-    const vrText = ind.v_ratio != null ? Number(ind.v_ratio).toFixed(2) : "--";
-    $("mRealTurnover").textContent = `${fmtTurnover(ind.turnover)} / ${vrText}`;
-  }
-
-  // Sync horizontal reference lines directly onto K-line chart!
-  if (state.chart) {
-    if ($("chkShowLines").checked) {
-      state.chart.setPriceLines([
-        { label: "目标止盈", price: targetPrice, color: "#16a34a", bold: true },
-        { label: "+6%移盈", price: trailStart, color: "#7c3aed", dashed: true },
-        { label: "计划买价", price: buyPrice, color: "#2563eb", bold: true },
-        { label: "尾盘软止损", price: softStop, color: "#d97706", bold: true },
-        { label: "盘中硬止损", price: hardStop, color: "#dc2626", bold: true },
-        { label: "前高压力", price: ind.resistance || 0, color: "#94a3b8", dashed: true },
-      ]);
-    } else {
-      state.chart.setPriceLines([]);
+    const warnBox = $("calcWarningsBox");
+    if (warnBox) {
+      const warns = res.warnings || [];
+      if (warns.length) {
+        warnBox.style.display = "block";
+        warnBox.innerHTML = warns.map((w) => `<div>⚠ ${esc(w)}</div>`).join("");
+      } else {
+        warnBox.style.display = "none";
+        warnBox.innerHTML = "";
+      }
     }
-  }
+
+    // 显示或隐藏「反推达标埋伏买价」一键建议条
+    const idealBox = $("calcIdealBuyBox");
+    if (idealBox) {
+      if (!(res.risk_ok && res.rr_ok) && res.ideal_buy_price && res.ideal_buy_price < buyPrice) {
+        const diffPct = ((1 - res.ideal_buy_price / buyPrice) * 100).toFixed(1);
+        $("calcIdealBuyText").textContent = `💡 达标埋伏买价 ≤ ${Number(res.ideal_buy_price).toFixed(2)} 元（低 ${diffPct}%）`;
+        idealBox.style.display = "flex";
+      } else {
+        idealBox.style.display = "none";
+      }
+    }
+
+    const realBtn = $("btnBoughtRealFromCalc");
+    if (realBtn) {
+      realBtn.textContent = blocked ? "红灯禁实盘（慎点）" : "记入实盘日记";
+      realBtn.style.opacity = blocked ? "0.62" : "1";
+    }
+
+    const totPct = res.total_pos_pct != null ? res.total_pos_pct : res.pos_pct;
+    $("mBuyAmt").textContent = `${res.buy_amt.toFixed(0)}元 (${res.pos_pct}% / 总${totPct}%)`;
+    $("mTotalFee").textContent = `${res.total_fee.toFixed(1)}元 (${res.fee_pct}%)`;
+    $("mSoftLoss").textContent = `-${res.soft_net_loss.toFixed(0)} / -${res.hard_net_loss.toFixed(0)}元`;
+    $("mTargetProfit").textContent = `+${res.target_net_profit.toFixed(0)}元 (保本${res.breakeven})`;
+
+    const trailStart = Number(res.trail_start || (buyPrice * 1.06));
+    if ($("mTrailStart")) {
+      $("mTrailStart").textContent = `${trailStart.toFixed(2)} 元 (+6%)`;
+    }
+    const ind = state.currentDetail?.indicators || {};
+    if ($("mRealTurnover")) {
+      const vrText = ind.v_ratio != null ? Number(ind.v_ratio).toFixed(2) : "--";
+      $("mRealTurnover").textContent = `${fmtTurnover(ind.turnover)} / ${vrText}`;
+    }
+
+    // 同步更新图表上方第 4 盏「扣费盈亏比」体检灯，让全局视图实时一致
+    if (state.currentDetail?.lights) {
+      const rrLight = state.currentDetail.lights.find((l) => l.key === "rr");
+      if (rrLight) {
+        if (blocked) {
+          rrLight.color = "red";
+          rrLight.desc = `大盘红灯禁止实盘新仓（扣费盈亏比 ${res.net_rr}:1）`;
+        } else if (res.risk_ok && res.rr_ok && (res.pos_ok !== false)) {
+          rrLight.color = "green";
+          rrLight.desc = `扣费盈亏比 ${res.net_rr}:1，预估亏 ${res.soft_net_loss}元`;
+        } else if (!res.risk_ok) {
+          rrLight.color = "red";
+          rrLight.desc = res.verdict.includes("须低于") ? res.verdict : `软止损净亏 ${res.soft_net_loss}元，超预算上限`;
+        } else {
+          rrLight.color = "yellow";
+          rrLight.desc = `扣费盈亏比 ${res.net_rr}:1，低于目标门槛`;
+        }
+        renderHealthLights(state.currentDetail.lights);
+      }
+    }
+
+    // Sync horizontal reference lines directly onto K-line AND Intraday / 5-Day chart!
+    if (state.chart) {
+      if ($("chkShowLines").checked) {
+        state.chart.setPriceLines([
+          { label: "目标止盈", price: targetPrice, color: "#16a34a", bold: true },
+          { label: "+6%移盈", price: trailStart, color: "#7c3aed", dashed: true },
+          { label: "计划买价", price: buyPrice, color: "#2563eb", bold: true },
+          { label: "尾盘软止损", price: softStop, color: "#d97706", bold: true },
+          { label: "盘中硬止损", price: hardStop, color: "#dc2626", bold: true },
+          { label: "前高压力", price: ind.resistance || 0, color: "#94a3b8", dashed: true },
+        ]);
+      } else {
+        state.chart.setPriceLines([]);
+      }
+    }
+  } catch (_) {}
 }
 
 // ---------------- 4. 操盘日记（实盘 / 模拟盘双账本隔离） ----------------
@@ -1925,7 +1980,7 @@ function bindEvents() {
     $("btnSubVol").classList.remove("active");
     if (state.chart) state.chart.setSubMode("macd");
   });
-  $("chkShowLines").addEventListener("change", recalculateAndDrawLines);
+  $("chkShowLines").addEventListener("change", () => recalculateAndDrawLines());
 
   let _planSyncTimer = null;
   function scheduleWatchlistPlanSync() {
@@ -1935,6 +1990,14 @@ function bindEvents() {
       if (!d) return;
       const existing = state.watchlist.find((w) => w.code === d.code);
       if (!existing || !["focus", "holding"].includes(existing.status)) return;
+      const buyP = Number($("calcBuyPrice").value || 0);
+      const softP = Number($("calcSoftStop").value || 0);
+      const hardP = Number($("calcHardStop").value || 0);
+      const targetP = Number($("calcTargetPrice").value || 0);
+      existing.buy_plan_price = buyP;
+      existing.soft_stop_price = softP;
+      existing.hard_stop_price = hardP;
+      existing.target_price = targetP;
       try {
         await api("/api/watchlist", {
           method: "POST",
@@ -1945,32 +2008,84 @@ function bindEvents() {
             sector: d.sector,
             support_price: d.indicators?.support || existing.support_price || 0,
             resistance_price: d.indicators?.resistance || existing.resistance_price || 0,
-            buy_plan_price: Number($("calcBuyPrice").value || 0),
-            soft_stop_price: Number($("calcSoftStop").value || 0),
-            hard_stop_price: Number($("calcHardStop").value || 0),
-            target_price: Number($("calcTargetPrice").value || 0),
+            buy_plan_price: buyP,
+            soft_stop_price: softP,
+            hard_stop_price: hardP,
+            target_price: targetP,
           },
         });
       } catch (_) {}
-    }, 900);
+    }, 650);
   }
 
-  ["calcMaxRisk", "calcBuyPrice", "calcSoftStop", "calcHardStop", "calcTargetPrice", "calcShares"].forEach((id) => {
+  let _calcDebounceTimer = null;
+  function scheduleRecalc(opts = {}) {
+    clearTimeout(_calcDebounceTimer);
+    _calcDebounceTimer = setTimeout(() => {
+      recalculateAndDrawLines(opts);
+    }, 110);
+  }
+
+  function applyLinkedStopsFromBuyPrice() {
+    if (!$("chkCalcAutoLink")?.checked) return;
+    const buyP = Number($("calcBuyPrice").value || 0);
+    if (buyP <= 0) return;
+    const acct = state.settings?.account || state.overview?.account || {};
+    const softPct = Number(acct.soft_stop_pct ?? 4.5);
+    const hardPct = Number(acct.hard_stop_pct ?? 7.5);
+    const targetPct = Number(acct.target_pct ?? 10.0);
+    $("calcSoftStop").value = (buyP * (1 - softPct / 100)).toFixed(2);
+    $("calcHardStop").value = (buyP * (1 - hardPct / 100)).toFixed(2);
+    $("calcTargetPrice").value = (buyP * (1 + targetPct / 100)).toFixed(2);
+  }
+
+  $("calcBuyPrice").addEventListener("input", () => {
+    applyLinkedStopsFromBuyPrice();
+    scheduleRecalc({ autoApplyShares: true });
+    scheduleWatchlistPlanSync();
+  });
+
+  $("calcMaxRisk").addEventListener("input", () => {
+    scheduleRecalc({ autoApplyShares: true });
+  });
+
+  ["calcSoftStop", "calcHardStop", "calcTargetPrice"].forEach((id) => {
     $(id).addEventListener("input", () => {
-      recalculateAndDrawLines();
-      if (["calcBuyPrice", "calcSoftStop", "calcHardStop", "calcTargetPrice"].includes(id)) {
-        scheduleWatchlistPlanSync();
-      }
+      scheduleRecalc({ autoApplyShares: false });
+      scheduleWatchlistPlanSync();
     });
   });
 
-  $("btnCalcAutoFill").addEventListener("click", () => openStockChart(state.currentCode));
+  $("calcShares").addEventListener("input", () => {
+    scheduleRecalc({ autoApplyShares: false });
+  });
+
+  if ($("btnApplyIdealBuy")) {
+    $("btnApplyIdealBuy").addEventListener("click", () => {
+      const ideal = state.lastCalcResult?.ideal_buy_price;
+      if (!ideal || ideal <= 0) return;
+      $("calcBuyPrice").value = Number(ideal).toFixed(2);
+      const softNow = Number($("calcSoftStop").value || 0);
+      const hardNow = Number($("calcHardStop").value || 0);
+      if (hardNow >= softNow && softNow > 0) {
+        $("calcHardStop").value = (softNow * 0.97).toFixed(2);
+      }
+      recalculateAndDrawLines({ autoApplyShares: true });
+      scheduleWatchlistPlanSync();
+      toast(`已填入达标埋伏买价 ${Number(ideal).toFixed(2)} 元`);
+    });
+  }
+
+  $("btnCalcAutoFill").addEventListener("click", () => {
+    openStockChart(state.currentCode, true);
+    toast("已按最新现价重置计算器与默认止损/止盈线");
+  });
   if ($("btnApplyResistanceTarget")) {
     $("btnApplyResistanceTarget").addEventListener("click", () => {
       const res = Number(state.currentDetail?.indicators?.resistance || 0);
       if (res > 0) {
         $("calcTargetPrice").value = (res * 0.99).toFixed(2);
-        recalculateAndDrawLines();
+        recalculateAndDrawLines({ autoApplyShares: false });
         scheduleWatchlistPlanSync();
         toast(`已按前高压力位(${res.toFixed(2)}) × 0.99 填入目标止盈价`);
       } else {
@@ -1981,7 +2096,7 @@ function bindEvents() {
   $("btnApplyRecShares").addEventListener("click", () => {
     if (state.lastCalcResult) {
       $("calcShares").value = state.lastCalcResult.rec_shares;
-      recalculateAndDrawLines();
+      recalculateAndDrawLines({ autoApplyShares: false });
     }
   });
 
