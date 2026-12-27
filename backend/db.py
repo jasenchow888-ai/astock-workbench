@@ -183,6 +183,52 @@ BUILTIN_STRATEGIES = [
 ]
 
 
+CN_PUBLIC_HOLIDAYS = {
+    # 2025
+    "2025-01-01",
+    "2025-01-28", "2025-01-29", "2025-01-30", "2025-01-31", "2025-02-03", "2025-02-04",
+    "2025-04-04",
+    "2025-05-01", "2025-05-02", "2025-05-05",
+    "2025-06-02",
+    "2025-10-01", "2025-10-02", "2025-10-03", "2025-10-06", "2025-10-07", "2025-10-08",
+    # 2026
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027
+    "2027-01-01",
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11",
+    "2027-04-05",
+    "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+}
+
+BUILTIN_STRATEGY_IDS = {st["id"] for st in BUILTIN_STRATEGIES}
+CURRENT_PLAN_SCHEMA_VERSION = "1.6.2_hard_stop_rr"
+
+
+def is_valid_cn_trading_date(date_str: str) -> bool:
+    """校验 YYYY-MM-DD 是否为有效 A 股交易日（排除周末与已知法定节假日）"""
+    if not date_str or len(str(date_str).strip()) != 10:
+        return False
+    s = str(date_str).strip()
+    try:
+        d = dt.date.fromisoformat(s)
+    except Exception:
+        return False
+    if d.weekday() >= 5:
+        return False
+    if s in CN_PUBLIC_HOLIDAYS:
+        return False
+    return True
+
+
 def _deep_merge(base: dict, override: dict) -> dict:
     out = json.loads(json.dumps(base))
     for k, v in (override or {}).items():
@@ -201,8 +247,26 @@ def get_conn():
     try:
         yield conn
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
+
+
+def _reconcile_watchlist_holdings_conn(conn, now: str) -> None:
+    """确保自选池中无孤立的 holding 状态（任何无实盘开仓交易的 holding 自动降级为 watch）"""
+    conn.execute(
+        """
+        UPDATE watchlist
+        SET status = 'watch', updated_at = ?
+        WHERE status = 'holding'
+          AND code NOT IN (
+              SELECT DISTINCT code FROM trades WHERE status = 'open' AND COALESCE(account_type, 'real') = 'real'
+          )
+        """,
+        (now,),
+    )
 
 
 def init_db():
@@ -222,6 +286,7 @@ def init_db():
                 author TEXT NOT NULL DEFAULT '自定义',
                 summary TEXT NOT NULL DEFAULT '',
                 is_builtin INTEGER NOT NULL DEFAULT 0,
+                engine_type TEXT NOT NULL DEFAULT 'generic',
                 params_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -238,6 +303,7 @@ def init_db():
                 soft_stop_price REAL DEFAULT 0,
                 hard_stop_price REAL DEFAULT 0,
                 target_price REAL DEFAULT 0,
+                plan_schema_version TEXT DEFAULT '',
                 note TEXT DEFAULT '',
                 added_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -268,6 +334,9 @@ def init_db():
                 net_pnl REAL DEFAULT 0,
                 net_pnl_pct REAL DEFAULT 0,
                 review_note TEXT DEFAULT '',
+                peak_price REAL DEFAULT 0,
+                market_level TEXT DEFAULT '',
+                validation_batch TEXT DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -296,10 +365,26 @@ def init_db():
             );
             """
         )
-        # Safe backwards-compatible migration for existing SQLite databases
+        # Safe backwards-compatible migrations for existing SQLite databases
         trade_cols = [r["name"] for r in conn.execute("PRAGMA table_info(trades)").fetchall()]
         if "account_type" not in trade_cols:
             conn.execute("ALTER TABLE trades ADD COLUMN account_type TEXT NOT NULL DEFAULT 'real'")
+        if "peak_price" not in trade_cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN peak_price REAL DEFAULT 0")
+        if "market_level" not in trade_cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN market_level TEXT DEFAULT ''")
+        if "validation_batch" not in trade_cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN validation_batch TEXT DEFAULT ''")
+
+        strat_cols = [r["name"] for r in conn.execute("PRAGMA table_info(strategies)").fetchall()]
+        if "engine_type" not in strat_cols:
+            conn.execute("ALTER TABLE strategies ADD COLUMN engine_type TEXT NOT NULL DEFAULT 'generic'")
+            for b_id in BUILTIN_STRATEGY_IDS:
+                conn.execute("UPDATE strategies SET engine_type = ? WHERE id = ?", (b_id, b_id))
+
+        wl_cols = [r["name"] for r in conn.execute("PRAGMA table_info(watchlist)").fetchall()]
+        if "plan_schema_version" not in wl_cols:
+            conn.execute("ALTER TABLE watchlist ADD COLUMN plan_schema_version TEXT DEFAULT ''")
 
         now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -312,14 +397,14 @@ def init_db():
                 ("app_settings", json.dumps(DEFAULT_SETTINGS, ensure_ascii=False), now),
             )
 
-        # Seed builtin strategies if missing; refresh tag/summary on upgrade without overwriting user params
+        # Seed builtin strategies if missing; refresh tag/summary/engine_type without overwriting user params
         for st in BUILTIN_STRATEGIES:
             exists = conn.execute("SELECT 1 FROM strategies WHERE id = ?", (st["id"],)).fetchone()
             if not exists:
                 conn.execute(
                     """
-                    INSERT INTO strategies (id, name, tag, author, summary, is_builtin, params_json, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO strategies (id, name, tag, author, summary, is_builtin, engine_type, params_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         st["id"],
@@ -328,6 +413,7 @@ def init_db():
                         st["author"],
                         st["summary"],
                         st["is_builtin"],
+                        st["id"],
                         json.dumps(st["params"], ensure_ascii=False),
                         now,
                     ),
@@ -335,72 +421,13 @@ def init_db():
             else:
                 conn.execute(
                     """
-                    UPDATE strategies SET tag = ?, summary = ? WHERE id = ? AND is_builtin = 1
+                    UPDATE strategies SET tag = ?, summary = ?, engine_type = ? WHERE id = ? AND is_builtin = 1
                     """,
-                    (st["tag"], st["summary"], st["id"]),
+                    (st["tag"], st["summary"], st["id"], st["id"]),
                 )
 
-        # Import initial holdings from sibling astock-monitor-v2/config.json if trades table is empty
-        t_cnt = conn.execute("SELECT COUNT(*) AS c FROM trades").fetchone()["c"]
-        if t_cnt == 0:
-            v2_cfg_path = os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "config.json")
-            if os.path.exists(v2_cfg_path):
-                try:
-                    with open(v2_cfg_path, "r", encoding="utf-8") as f:
-                        v2_cfg = json.load(f)
-                    for h in v2_cfg.get("holdings", []):
-                        code = str(h.get("code", "")).zfill(6)
-                        name = h.get("name", code)
-                        shares = int(h.get("shares", 100))
-                        cost = float(h.get("cost", 0))
-                        if code and cost > 0:
-                            buy_fee = max(5.0, cost * shares * 0.00025) + cost * shares * 0.00001
-                            conn.execute(
-                                """
-                                INSERT INTO trades (
-                                    code, name, status, strategy_id, strategy_name,
-                                    buy_date, buy_price, shares, buy_fee,
-                                    soft_stop, hard_stop, target_price, planned_hold_days,
-                                    buy_reason, emotion_score, created_at, updated_at
-                                ) VALUES (?, ?, 'open', 'v2_slowbull', 'V2.1 低波慢牛波段', ?, ?, ?, ?, ?, ?, ?, 20, '从 V2.1 配置自动同步的初始持仓', 3, ?, ?)
-                                """,
-                                (
-                                    code,
-                                    name,
-                                    dt.date.today().strftime("%Y-%m-%d"),
-                                    cost,
-                                    shares,
-                                    round(buy_fee, 2),
-                                    round(cost * 0.955, 2),
-                                    round(cost * 0.925, 2),
-                                    round(cost * 1.10, 2),
-                                    now,
-                                    now,
-                                ),
-                            )
-                            conn.execute(
-                                """
-                                INSERT OR IGNORE INTO watchlist (
-                                    code, name, status, strategy_id, support_price, resistance_price,
-                                    buy_plan_price, soft_stop_price, hard_stop_price, target_price,
-                                    note, added_at, updated_at
-                                ) VALUES (?, ?, 'holding', 'v2_slowbull', ?, ?, ?, ?, ?, ?, '持仓同步', ?, ?)
-                                """,
-                                (
-                                    code,
-                                    name,
-                                    round(cost * 0.96, 2),
-                                    round(cost * 1.10, 2),
-                                    cost,
-                                    round(cost * 0.955, 2),
-                                    round(cost * 0.925, 2),
-                                    round(cost * 1.10, 2),
-                                    now,
-                                    now,
-                                ),
-                            )
-                except Exception:
-                    pass
+        # v1.6.2: 禁用无确认自动从相邻旧项目迁入持仓，并清理孤立的 watchlist.holding 状态
+        _reconcile_watchlist_holdings_conn(conn, now)
 
 
 def get_settings() -> dict:
@@ -452,6 +479,14 @@ def set_meta(key: str, value) -> None:
         )
 
 
+def _infer_engine_type(row_dict: dict) -> str:
+    et = (row_dict.get("engine_type") or "").strip()
+    if et in BUILTIN_STRATEGY_IDS or et == "generic":
+        return et
+    sid = row_dict.get("id") or ""
+    return sid if sid in BUILTIN_STRATEGY_IDS else "generic"
+
+
 def list_strategies() -> list:
     with get_conn() as conn:
         rows = conn.execute(
@@ -470,16 +505,18 @@ def list_strategies() -> list:
         ).fetchall()
         out = []
         for r in rows:
+            rd = dict(r)
             out.append(
                 {
-                    "id": r["id"],
-                    "name": r["name"],
-                    "tag": r["tag"],
-                    "author": r["author"],
-                    "summary": r["summary"],
-                    "is_builtin": bool(r["is_builtin"]),
-                    "params": json.loads(r["params_json"]),
-                    "updated_at": r["updated_at"],
+                    "id": rd["id"],
+                    "name": rd["name"],
+                    "tag": rd["tag"],
+                    "author": rd["author"],
+                    "summary": rd["summary"],
+                    "is_builtin": bool(rd["is_builtin"]),
+                    "engine_type": _infer_engine_type(rd),
+                    "params": json.loads(rd["params_json"]),
+                    "updated_at": rd["updated_at"],
                 }
             )
         return out
@@ -490,15 +527,17 @@ def get_strategy(strategy_id: str) -> dict | None:
         r = conn.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
         if not r:
             return None
+        rd = dict(r)
         return {
-            "id": r["id"],
-            "name": r["name"],
-            "tag": r["tag"],
-            "author": r["author"],
-            "summary": r["summary"],
-            "is_builtin": bool(r["is_builtin"]),
-            "params": json.loads(r["params_json"]),
-            "updated_at": r["updated_at"],
+            "id": rd["id"],
+            "name": rd["name"],
+            "tag": rd["tag"],
+            "author": rd["author"],
+            "summary": rd["summary"],
+            "is_builtin": bool(rd["is_builtin"]),
+            "engine_type": _infer_engine_type(rd),
+            "params": json.loads(rd["params_json"]),
+            "updated_at": rd["updated_at"],
         }
 
 
@@ -507,11 +546,25 @@ def save_strategy(payload: dict) -> dict:
     sid = payload.get("id") or f"custom_{int(dt.datetime.now().timestamp())}"
     existing = get_strategy(sid)
     is_builtin = 1 if (existing and existing["is_builtin"]) else 0
+
+    req_engine = str(payload.get("engine_type") or "").strip()
+    if is_builtin:
+        engine_type = sid
+    elif req_engine in BUILTIN_STRATEGY_IDS or req_engine == "generic":
+        engine_type = req_engine
+    elif payload.get("source_strategy_id"):
+        src = get_strategy(str(payload["source_strategy_id"]))
+        engine_type = src["engine_type"] if src else "generic"
+    elif existing:
+        engine_type = existing.get("engine_type", "generic")
+    else:
+        engine_type = sid if sid in BUILTIN_STRATEGY_IDS else "generic"
+
     with get_conn() as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO strategies (id, name, tag, author, summary, is_builtin, params_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO strategies (id, name, tag, author, summary, is_builtin, engine_type, params_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sid,
@@ -520,6 +573,7 @@ def save_strategy(payload: dict) -> dict:
                 payload.get("author", "我的自定义"),
                 payload.get("summary", ""),
                 is_builtin,
+                engine_type,
                 json.dumps(payload.get("params", {}), ensure_ascii=False),
                 now,
             ),
@@ -543,7 +597,7 @@ def reset_builtin_strategy(strategy_id: str) -> dict | None:
             with get_conn() as conn:
                 conn.execute(
                     """
-                    UPDATE strategies SET name=?, tag=?, author=?, summary=?, params_json=?, updated_at=?
+                    UPDATE strategies SET name=?, tag=?, author=?, summary=?, engine_type=?, params_json=?, updated_at=?
                     WHERE id=?
                     """,
                     (
@@ -551,6 +605,7 @@ def reset_builtin_strategy(strategy_id: str) -> dict | None:
                         st["tag"],
                         st["author"],
                         st["summary"],
+                        st["id"],
                         json.dumps(st["params"], ensure_ascii=False),
                         now,
                         strategy_id,
@@ -581,12 +636,13 @@ def upsert_watchlist(item: dict) -> dict:
         if old:
             old_d = dict(old)
             merged = {**old_d, **{k: v for k, v in item.items() if v is not None}}
+            schema_v = merged.get("plan_schema_version", old_d.get("plan_schema_version", ""))
             conn.execute(
                 """
                 UPDATE watchlist SET name=?, status=?, strategy_id=?, sector=?,
                     support_price=?, resistance_price=?, buy_plan_price=?,
                     soft_stop_price=?, hard_stop_price=?, target_price=?,
-                    note=?, updated_at=?
+                    plan_schema_version=?, note=?, updated_at=?
                 WHERE code=?
                 """,
                 (
@@ -600,6 +656,7 @@ def upsert_watchlist(item: dict) -> dict:
                     float(merged.get("soft_stop_price") or 0),
                     float(merged.get("hard_stop_price") or 0),
                     float(merged.get("target_price") or 0),
+                    str(schema_v or ""),
                     merged.get("note", ""),
                     now,
                     code,
@@ -612,8 +669,8 @@ def upsert_watchlist(item: dict) -> dict:
                     code, name, status, strategy_id, sector,
                     support_price, resistance_price, buy_plan_price,
                     soft_stop_price, hard_stop_price, target_price,
-                    note, added_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    plan_schema_version, note, added_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     code,
@@ -627,6 +684,7 @@ def upsert_watchlist(item: dict) -> dict:
                     float(item.get("soft_stop_price") or 0),
                     float(item.get("hard_stop_price") or 0),
                     float(item.get("target_price") or 0),
+                    str(item.get("plan_schema_version") or CURRENT_PLAN_SCHEMA_VERSION),
                     item.get("note", ""),
                     now,
                     now,
@@ -670,15 +728,52 @@ def list_trades(status: str | None = None, account_type: str | None = None) -> l
 def create_trade(payload: dict) -> dict:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cfg = get_settings()["account"]
-    code = str(payload["code"]).zfill(6)
+    code = str(payload.get("code") or "").strip().zfill(6)
+    if not code or not code.isdigit():
+        raise ValueError("请输入有效的 6 位股票代码")
     name = payload.get("name", code)
     account_type = "paper" if str(payload.get("account_type") or "real").strip().lower() == "paper" else "real"
-    buy_price = float(payload["buy_price"])
-    shares = int(payload["shares"])
+    buy_price = float(payload.get("buy_price") or 0)
+    shares = int(payload.get("shares") or 0)
+    if buy_price <= 0:
+        raise ValueError("买入价格必须大于 0")
+    if shares <= 0:
+        raise ValueError("买入股数必须大于 0")
+
+    buy_date = str(payload.get("buy_date") or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
+    try:
+        dt.date.fromisoformat(buy_date)
+    except Exception:
+        raise ValueError(f"买入日期格式无效：{buy_date}")
+
+    if account_type == "paper":
+        if shares % 100 != 0:
+            raise ValueError("模拟盘普通 A 股买入股数必须为 100 股整数倍")
+        if not is_valid_cn_trading_date(buy_date):
+            raise ValueError(f"模拟盘买入日期 {buy_date} 不是有效 A 股交易日（周末或节假日）")
+
     buy_amt = buy_price * shares
     buy_fee = payload.get("buy_fee")
     if buy_fee is None:
         buy_fee = calc_a_share_fee(buy_amt, False, cfg["commission_wan"], cfg["min_commission_5"])
+
+    # Paper account independent cash verification (do not let paper trades exceed simulated cash)
+    if account_type == "paper" and not payload.get("skip_cash_check"):
+        paper_open = list_trades("open", account_type="paper")
+        paper_closed = list_trades("closed", account_type="paper")
+        paper_realized_pnl = sum(float(x.get("net_pnl") or 0.0) for x in paper_closed)
+        paper_used_cost = sum(float(x["buy_price"]) * int(x["shares"]) + float(x.get("buy_fee") or 0.0) for x in paper_open)
+        paper_avail = float(cfg.get("total_asset", 7700.0)) + paper_realized_pnl - paper_used_cost
+        need_cash = buy_amt + float(buy_fee)
+        if need_cash > paper_avail + 0.01:
+            raise ValueError(f"模拟盘可用资金不足（需 {need_cash:.2f} 元，模拟可用 {max(0.0, paper_avail):.2f} 元）")
+
+    strategy_id = str(payload.get("strategy_id") or "v1_ultrashort")
+    strategy_name = str(payload.get("strategy_name") or "V1 超短缩量回踩企稳")
+    market_level = str(payload.get("market_level") or "").strip().lower()
+    validation_batch = str(payload.get("validation_batch") or "").strip()
+    if account_type == "paper" and not validation_batch and strategy_id == "v1_ultrashort":
+        validation_batch = "v1_100_b1"
 
     with get_conn() as conn:
         cur = conn.execute(
@@ -687,16 +782,17 @@ def create_trade(payload: dict) -> dict:
                 code, name, status, account_type, strategy_id, strategy_name,
                 buy_date, buy_price, shares, buy_fee,
                 soft_stop, hard_stop, target_price, planned_hold_days,
-                buy_reason, emotion_score, created_at, updated_at
-            ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                buy_reason, emotion_score, peak_price, market_level, validation_batch,
+                created_at, updated_at
+            ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 code,
                 name,
                 account_type,
-                payload.get("strategy_id", "v1_ultrashort"),
-                payload.get("strategy_name", "V1 超短缩量回踩企稳"),
-                payload.get("buy_date") or dt.date.today().strftime("%Y-%m-%d"),
+                strategy_id,
+                strategy_name,
+                buy_date,
                 buy_price,
                 shares,
                 float(buy_fee),
@@ -706,6 +802,9 @@ def create_trade(payload: dict) -> dict:
                 int(payload.get("planned_hold_days") or cfg["default_hold_days"]),
                 payload.get("buy_reason", ""),
                 int(payload.get("emotion_score") or 3),
+                0.0,
+                market_level,
+                validation_batch,
                 now,
                 now,
             ),
@@ -719,14 +818,32 @@ def create_trade(payload: dict) -> dict:
                 "code": code,
                 "name": name,
                 "status": "holding",
-                "strategy_id": payload.get("strategy_id", "v1_ultrashort"),
+                "strategy_id": strategy_id,
                 "buy_plan_price": buy_price,
                 "soft_stop_price": row["soft_stop"],
                 "hard_stop_price": row["hard_stop"],
                 "target_price": row["target_price"],
+                "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
             }
         )
     return dict(row)
+
+
+def update_trade_peak_price(trade_id: int, observed_price: float) -> float:
+    """仅记录建仓后经核验的盘中/后续最高价（单调递增），防止买入日买前冲高污染 +6% 移动止盈"""
+    p = float(observed_price or 0.0)
+    if p <= 0:
+        return 0.0
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        row = conn.execute("SELECT peak_price FROM trades WHERE id = ? AND status = 'open'", (trade_id,)).fetchone()
+        if not row:
+            return 0.0
+        cur_peak = float(row["peak_price"] or 0.0)
+        if p > cur_peak:
+            conn.execute("UPDATE trades SET peak_price = ?, updated_at = ? WHERE id = ?", (round(p, 2), now, trade_id))
+            return round(p, 2)
+        return cur_peak
 
 
 def close_trade(trade_id: int, payload: dict) -> dict | None:
@@ -736,7 +853,29 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
         row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
         if not row:
             return None
-        sell_price = float(payload["sell_price"])
+        if row["status"] != "open":
+            raise ValueError("该笔交易已平仓，不可重复平仓")
+
+        sell_price = float(payload.get("sell_price") or 0)
+        if sell_price <= 0:
+            raise ValueError("卖出价格必须大于 0")
+
+        sell_date = str(payload.get("sell_date") or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
+        try:
+            d_sell = dt.date.fromisoformat(sell_date)
+            d_buy = dt.date.fromisoformat(str(row["buy_date"])[:10])
+        except Exception:
+            raise ValueError(f"日期格式无效：buy={row['buy_date']}, sell={sell_date}")
+
+        if d_sell < d_buy:
+            raise ValueError(f"卖出日期（{sell_date}）不能早于买入日期（{row['buy_date']}）")
+        if d_sell == d_buy:
+            raise ValueError(f"普通 A 股实行 T+1 制度，不可与买入日（{row['buy_date']}）同日平仓")
+
+        acct_type = row["account_type"] or "real"
+        if acct_type == "paper" and not is_valid_cn_trading_date(sell_date):
+            raise ValueError(f"模拟盘卖出日期 {sell_date} 不是有效 A 股交易日（周末或节假日）")
+
         shares = int(row["shares"])
         sell_amt = sell_price * shares
         sell_fee = payload.get("sell_fee")
@@ -745,14 +884,15 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
         buy_cost = float(row["buy_price"]) * shares + float(row["buy_fee"])
         net_pnl = round(sell_amt - float(sell_fee) - buy_cost, 2)
         net_pnl_pct = round((net_pnl / buy_cost) * 100.0, 2) if buy_cost > 0 else 0.0
-        conn.execute(
+
+        cur = conn.execute(
             """
             UPDATE trades SET status='closed', sell_date=?, sell_price=?, sell_fee=?,
                 sell_reason=?, net_pnl=?, net_pnl_pct=?, review_note=?, updated_at=?
-            WHERE id=?
+            WHERE id=? AND status='open'
             """,
             (
-                payload.get("sell_date") or dt.date.today().strftime("%Y-%m-%d"),
+                sell_date,
                 sell_price,
                 float(sell_fee),
                 payload.get("sell_reason", ""),
@@ -763,18 +903,12 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
                 trade_id,
             ),
         )
+        if cur.rowcount != 1:
+            raise ValueError("该笔交易已平仓，不可重复平仓")
+
         updated = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
-        # Check if user still holds other open real trades for the same code
-        if (row["account_type"] or "real") == "real":
-            others = conn.execute(
-                "SELECT COUNT(*) AS c FROM trades WHERE code = ? AND status = 'open' AND account_type = 'real'",
-                (row["code"],),
-            ).fetchone()["c"]
-            if others == 0:
-                conn.execute(
-                    "UPDATE watchlist SET status='watch', updated_at=? WHERE code=? AND status='holding'",
-                    (now, row["code"]),
-                )
+        if acct_type == "real":
+            _reconcile_watchlist_holdings_conn(conn, now)
         return dict(updated)
 
 
@@ -805,8 +939,14 @@ def update_trade_note(trade_id: int, payload: dict) -> dict | None:
 
 
 def delete_trade(trade_id: int) -> bool:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
+        row = conn.execute("SELECT id, code, account_type FROM trades WHERE id = ?", (trade_id,)).fetchone()
+        if not row:
+            return False
         cur = conn.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
+        if cur.rowcount > 0 and (row["account_type"] or "real") == "real":
+            _reconcile_watchlist_holdings_conn(conn, now)
         return cur.rowcount > 0
 
 
@@ -891,11 +1031,66 @@ def update_latest_scan_risks(risk_map: dict, strategy_id: str | None = None) -> 
         return changed
 
 
-def export_backup() -> dict:
+REDACTED_PLACEHOLDER = "[REDACTED]"
+
+
+def _redact_settings_secrets(settings_obj: dict) -> dict:
+    """导出备份时默认剥离所有密钥、Webhook、邮箱授权码和收发邮箱地址"""
+    s = json.loads(json.dumps(settings_obj))
+    notify = s.get("notify")
+    if isinstance(notify, dict):
+        for k in ("feishu_webhook", "feishu_secret", "dingtalk_webhook", "dingtalk_secret"):
+            if k in notify:
+                notify[k] = ""
+        email = notify.get("email")
+        if isinstance(email, dict):
+            for k in ("sender", "auth_code", "receiver"):
+                if k in email:
+                    email[k] = ""
+    ai_cfg = s.get("ai")
+    if isinstance(ai_cfg, dict):
+        for k in ("api_key", "gemini_api_key"):
+            if k in ai_cfg:
+                ai_cfg[k] = ""
+    return s
+
+
+def _preserve_local_secrets(current_settings: dict, incoming_settings: dict) -> dict:
+    """从脱敏备份恢复设置时，若导入字段为空或占位符，严禁清空现有本机凭据"""
+    merged = _deep_merge(current_settings, incoming_settings)
+    cur_n = current_settings.get("notify") or {}
+    inc_n = incoming_settings.get("notify") or {}
+    out_n = merged.get("notify") or {}
+    for k in ("feishu_webhook", "feishu_secret", "dingtalk_webhook", "dingtalk_secret"):
+        v = str(inc_n.get(k) or "").strip()
+        if (not v or v == REDACTED_PLACEHOLDER) and cur_n.get(k):
+            out_n[k] = cur_n[k]
+    cur_e = cur_n.get("email") or {}
+    inc_e = inc_n.get("email") or {}
+    out_e = out_n.get("email") or {}
+    for k in ("sender", "auth_code", "receiver"):
+        v = str(inc_e.get(k) or "").strip()
+        if (not v or v == REDACTED_PLACEHOLDER) and cur_e.get(k):
+            out_e[k] = cur_e[k]
+
+    cur_ai = current_settings.get("ai") or {}
+    inc_ai = incoming_settings.get("ai") or {}
+    out_ai = merged.get("ai") or {}
+    for k in ("api_key", "gemini_api_key"):
+        v = str(inc_ai.get(k) or "").strip()
+        if (not v or v == REDACTED_PLACEHOLDER) and cur_ai.get(k):
+            out_ai[k] = cur_ai[k]
+    return merged
+
+
+def export_backup(include_secrets: bool = False) -> dict:
+    raw_settings = get_settings()
+    settings_out = raw_settings if include_secrets else _redact_settings_secrets(raw_settings)
     return {
         "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.3",
-        "settings": get_settings(),
+        "version": "1.6.2",
+        "secrets_redacted": not include_secrets,
+        "settings": settings_out,
         "strategies": list_strategies(),
         "watchlist": list_watchlist(),
         "trades": list_trades(),
@@ -903,19 +1098,141 @@ def export_backup() -> dict:
     }
 
 
-def import_backup(data: dict) -> dict:
-    if "settings" in data:
-        save_settings(data["settings"])
-    for st in data.get("strategies", []):
-        save_strategy(st)
-    for w in data.get("watchlist", []):
-        upsert_watchlist(w)
+def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
+    """全量单事务原子恢复：先做完整结构与字段校验，再在单一事务内写入，任一失败全量回滚。
+    - 脱敏备份恢复绝不清空本机现有密钥/授权码/Webhook。
+    - 严格区分省略 'trades' 键（保留现有交易）与显式 'trades': []（清空两本账本并清理自选 holding）。
+    - 缺少 account_type 的旧交易不可静默归为实盘，必须显式传入 legacy_account_type ('real' 或 'paper')。
+    """
+    if not isinstance(data, dict):
+        raise ValueError("备份数据必须为 JSON 对象")
+
+    if "settings" in data and not isinstance(data["settings"], dict):
+        raise ValueError("settings 字段格式无效")
+    if "strategies" in data and not isinstance(data["strategies"], list):
+        raise ValueError("strategies 字段必须为列表")
+    if "watchlist" in data and not isinstance(data["watchlist"], list):
+        raise ValueError("watchlist 字段必须为列表")
+    if "trades" in data and not isinstance(data["trades"], list):
+        raise ValueError("trades 字段必须为列表")
+
+    # Pre-validate strategies, watchlist, and trades completely BEFORE touching the database
+    validated_strategies = []
+    if "strategies" in data:
+        for idx, st in enumerate(data["strategies"]):
+            if not isinstance(st, dict) or not st.get("name"):
+                raise ValueError(f"strategies[{idx}] 缺少有效策略名称")
+            validated_strategies.append(st)
+
+    validated_watchlist = []
+    if "watchlist" in data:
+        for idx, w in enumerate(data["watchlist"]):
+            if not isinstance(w, dict) or not str(w.get("code") or "").strip():
+                raise ValueError(f"watchlist[{idx}] 缺少有效股票代码")
+            validated_watchlist.append(w)
+
+    validated_trades = None
+    if "trades" in data:
+        validated_trades = []
+        for idx, t in enumerate(data["trades"]):
+            if not isinstance(t, dict):
+                raise ValueError(f"trades[{idx}] 格式无效")
+            raw_code = str(t.get("code") or "").strip()
+            if not raw_code or not raw_code.isdigit():
+                raise ValueError(f"trades[{idx}] 缺少有效股票代码")
+            bp = float(t.get("buy_price", 0))
+            sh = int(t.get("shares", 0))
+            if bp <= 0 or sh <= 0:
+                raise ValueError(f"trades[{idx}] 买入价或股数必须大于 0")
+            raw_acct = str(t.get("account_type") or "").strip().lower()
+            if raw_acct in ("real", "paper"):
+                acct_type = raw_acct
+            elif legacy_account_type in ("real", "paper"):
+                acct_type = legacy_account_type
+            else:
+                raise ValueError(
+                    f"trades[{idx}]({raw_code}) 缺少账本标记(account_type)，旧版记录不会静默归入实盘，请先明确选择目标账本（real 或 paper）"
+                )
+            validated_trades.append((t, raw_code.zfill(6), acct_type, bp, sh))
+
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if data.get("trades"):
-        with get_conn() as conn:
+    current_settings = get_settings()
+
+    with get_conn() as conn:
+        if "settings" in data:
+            merged_settings = _preserve_local_secrets(current_settings, data["settings"])
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+                ("app_settings", json.dumps(merged_settings, ensure_ascii=False), now),
+            )
+
+        if "strategies" in data:
+            for st in validated_strategies:
+                sid = str(st.get("id") or f"custom_{int(dt.datetime.now().timestamp())}")
+                existing = conn.execute("SELECT is_builtin, engine_type FROM strategies WHERE id = ?", (sid,)).fetchone()
+                is_builtin = 1 if (existing and existing["is_builtin"]) else (1 if sid in BUILTIN_STRATEGY_IDS else 0)
+                et = str(st.get("engine_type") or "").strip()
+                if is_builtin:
+                    engine_type = sid
+                elif et in BUILTIN_STRATEGY_IDS or et == "generic":
+                    engine_type = et
+                elif existing:
+                    engine_type = existing["engine_type"] or "generic"
+                else:
+                    engine_type = "generic"
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO strategies (id, name, tag, author, summary, is_builtin, engine_type, params_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        st.get("name", "自定义策略"),
+                        st.get("tag", "自定义"),
+                        st.get("author", "我的自定义"),
+                        st.get("summary", ""),
+                        is_builtin,
+                        engine_type,
+                        json.dumps(st.get("params", {}), ensure_ascii=False),
+                        now,
+                    ),
+                )
+
+        if "watchlist" in data:
+            conn.execute("DELETE FROM watchlist")
+            for w in validated_watchlist:
+                c = str(w["code"]).zfill(6)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO watchlist (
+                        code, name, status, strategy_id, sector,
+                        support_price, resistance_price, buy_plan_price,
+                        soft_stop_price, hard_stop_price, target_price,
+                        plan_schema_version, note, added_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        c,
+                        w.get("name", c),
+                        w.get("status", "watch"),
+                        w.get("strategy_id", ""),
+                        w.get("sector", ""),
+                        float(w.get("support_price") or 0),
+                        float(w.get("resistance_price") or 0),
+                        float(w.get("buy_plan_price") or 0),
+                        float(w.get("soft_stop_price") or 0),
+                        float(w.get("hard_stop_price") or 0),
+                        float(w.get("target_price") or 0),
+                        str(w.get("plan_schema_version") or ""),
+                        w.get("note", ""),
+                        w.get("added_at", now),
+                        now,
+                    ),
+                )
+
+        if validated_trades is not None:
             conn.execute("DELETE FROM trades")
-            for t in data["trades"]:
-                acct_type = "paper" if str(t.get("account_type") or "real").strip().lower() == "paper" else "real"
+            for t, c, acct_type, bp, sh in validated_trades:
                 conn.execute(
                     """
                     INSERT INTO trades (
@@ -923,19 +1240,21 @@ def import_backup(data: dict) -> dict:
                         buy_date, buy_price, shares, buy_fee,
                         soft_stop, hard_stop, target_price, planned_hold_days,
                         buy_reason, emotion_score, sell_date, sell_price, sell_fee,
-                        sell_reason, net_pnl, net_pnl_pct, review_note, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        sell_reason, net_pnl, net_pnl_pct, review_note,
+                        peak_price, market_level, validation_batch,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        str(t["code"]).zfill(6),
+                        c,
                         t.get("name", ""),
                         t.get("status", "open"),
                         acct_type,
                         t.get("strategy_id", ""),
                         t.get("strategy_name", ""),
                         t.get("buy_date", dt.date.today().strftime("%Y-%m-%d")),
-                        float(t.get("buy_price", 0)),
-                        int(t.get("shares", 100)),
+                        bp,
+                        sh,
                         float(t.get("buy_fee", 0)),
                         float(t.get("soft_stop", 0)),
                         float(t.get("hard_stop", 0)),
@@ -950,8 +1269,20 @@ def import_backup(data: dict) -> dict:
                         float(t.get("net_pnl", 0)),
                         float(t.get("net_pnl_pct", 0)),
                         t.get("review_note", ""),
+                        float(t.get("peak_price", 0)),
+                        str(t.get("market_level") or ""),
+                        str(t.get("validation_batch") or ""),
                         t.get("created_at", now),
                         now,
                     ),
                 )
-    return {"ok": True, "imported_at": now}
+
+        # Ensure watchlist holding states stay strictly consistent with restored real open trades
+        _reconcile_watchlist_holdings_conn(conn, now)
+
+    return {
+        "ok": True,
+        "imported_at": now,
+        "trades_replaced": validated_trades is not None,
+        "trades_count": len(validated_trades) if validated_trades is not None else None,
+    }

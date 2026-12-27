@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from backend.ai_service import ai_journal_review, ai_plan_critique, ai_risk_check, test_ai_connection
 from backend.db import (
     BASE_DIR,
+    CURRENT_PLAN_SCHEMA_VERSION,
     close_trade,
     create_trade,
     delete_strategy,
@@ -31,6 +32,7 @@ from backend.db import (
     get_settings,
     import_backup,
     init_db,
+    is_valid_cn_trading_date,
     list_alerts,
     list_strategies,
     list_trades,
@@ -55,8 +57,10 @@ from backend.market_data import (
     get_fundamentals_status,
     get_update_status,
     is_demo_mode,
+    is_quote_fresh_for_live,
     list_available_sectors,
     load_universe_map,
+    now_beijing,
     resolve_data_dir,
     start_full_data_update,
     start_fundamentals_update,
@@ -72,13 +76,14 @@ from backend.monitor import (
 from backend.strategies import (
     calculate_position_plan,
     get_market_thermometer,
+    get_real_portfolio_exposure,
     get_stock_detail,
     run_strategy_scan,
 )
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.6.1")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.6.2")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -114,7 +119,8 @@ def serve_index():
 # ---------------- 1. 首页总览与市场温度计 ----------------
 @app.get("/api/overview")
 def api_overview():
-    market = get_market_thermometer()
+    now_bj = now_beijing()
+    market = get_market_thermometer(now_bj=now_bj)
     settings = get_settings()
     watchlist = list_watchlist()
     open_trades = list_trades("open", account_type="real")
@@ -125,38 +131,43 @@ def api_overview():
     latest_scan = get_latest_scan()
     data_dir, has_real = resolve_data_dir()
 
-    # Enrich open real trades with latest quotes
+    # Enrich open real trades with verified live quotes ONLY (never let demo quotes trigger Sell-4-Questions!)
     codes = list(dict.fromkeys([t["code"] for t in open_trades] + [w["code"] for w in watchlist[:20]]))
     quotes = fetch_realtime_quotes(codes) if codes else {}
 
     holdings_enriched = []
-    today = dt.date.today()
+    today = now_bj.date()
     used_mv = 0.0
     for t in open_trades:
         q = quotes.get(t["code"], {})
-        price = float(q.get("price") or t["buy_price"])
+        q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_bj, allow_post_close=True)
+        # Only use live non-demo price; if unavailable, fall back to cost price for local MV estimate and disable live q4 triggers
+        price = float(q["price"]) if (q_ok and q) else float(t["buy_price"])
         mv = round(price * t["shares"], 2)
         used_mv += mv
         cost_total = t["buy_price"] * t["shares"] + t["buy_fee"]
-        unrealized = round(mv - cost_total, 2)
-        unrealized_pct = round((unrealized / cost_total) * 100.0, 2) if cost_total > 0 else 0.0
+        unrealized = round(mv - cost_total, 2) if q_ok else 0.0
+        unrealized_pct = round((unrealized / cost_total) * 100.0, 2) if (q_ok and cost_total > 0) else 0.0
         try:
             hold_days = max(0, (today - dt.date.fromisoformat(t["buy_date"])).days)
         except Exception:
             hold_days = 0
-        # Sell 4 questions status
+        # Sell 4 questions status (strictly gated on non-demo valid quote!)
         q4 = {
-            "hit_target": t["target_price"] > 0 and price >= t["target_price"],
-            "hit_hard_stop": t["hard_stop"] > 0 and price <= t["hard_stop"],
-            "hit_soft_stop": t["soft_stop"] > 0 and price <= t["soft_stop"],
+            "quote_valid": q_ok,
+            "quote_warning": "" if q_ok else q_reason,
+            "hit_target": bool(q_ok and t["target_price"] > 0 and price >= t["target_price"]),
+            "hit_hard_stop": bool(q_ok and t["hard_stop"] > 0 and price <= t["hard_stop"]),
+            "hit_soft_stop": bool(q_ok and t["soft_stop"] > 0 and price <= t["soft_stop"]),
             "over_days": t["planned_hold_days"] > 0 and hold_days >= t["planned_hold_days"],
             "hold_days": hold_days,
         }
         holdings_enriched.append(
             {
                 **t,
-                "current_price": price,
-                "chg_pct": q.get("chg_pct", 0.0),
+                "current_price": price if q_ok else None,
+                "quote_valid": q_ok,
+                "quote_warning": "" if q_ok else q_reason,
                 "market_value": mv,
                 "unrealized_pnl": unrealized,
                 "unrealized_pct": unrealized_pct,
@@ -176,6 +187,8 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
+        "version": "1.6.2",
+        "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market,
         "account": settings["account"],
         "used_mv": round(used_mv, 2),
@@ -265,7 +278,6 @@ def api_search_stocks(q: str = Query("", min_length=1)):
             matches.append(info)
             if len(matches) >= 15:
                 break
-    # Allow direct 6-digit code lookup even if not in universe yet
     if q_low.isdigit() and len(q_low) == 6 and not any(m["code"] == q_low for m in matches):
         matches.insert(0, {"code": q_low, "name": f"股票 {q_low}", "sector": "沪深A股"})
     return {"items": matches}
@@ -296,18 +308,45 @@ def api_stock_orderbook(code: str):
     return fetch_orderbook_and_ticks(code)
 
 
+def _strict_float(val, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except Exception:
+        return default
+
+
 @app.post("/api/calculator/evaluate")
 def api_calc_eval(payload: dict):
+    """严格参数解析：绝不把显式 0 或非法价格静默替换成 10/9.55 等默认值；
+    实时从本地实盘账本核查已有持仓市值与同股持仓，防止前端未加载仓位时按空仓放行。
+    """
     acct = {**get_settings()["account"], **(payload.get("account_override") or {})}
+    code = str(payload.get("code") or "").strip()
+    db_used_mv, db_same_mv = get_real_portfolio_exposure(code_for_same=code if code else None)
+
+    if payload.get("used_mv") is not None and payload.get("respect_used_mv"):
+        used_mv = max(0.0, _strict_float(payload.get("used_mv"), 0.0))
+        same_mv = max(0.0, _strict_float(payload.get("same_code_mv"), db_same_mv))
+        used_mv_loaded = True
+    else:
+        used_mv = db_used_mv
+        same_mv = db_same_mv
+        used_mv_loaded = bool(payload.get("used_mv_loaded", True))
+
     return calculate_position_plan(
-        buy_price=float(payload.get("buy_price") or 10.0),
-        soft_stop=float(payload.get("soft_stop") or 9.55),
-        hard_stop=float(payload.get("hard_stop") or 9.25),
-        target_price=float(payload.get("target_price") or 10.8),
+        buy_price=_strict_float(payload.get("buy_price"), 0.0),
+        soft_stop=_strict_float(payload.get("soft_stop"), 0.0),
+        hard_stop=_strict_float(payload.get("hard_stop"), 0.0),
+        target_price=_strict_float(payload.get("target_price"), 0.0),
         acct_cfg=acct,
-        used_mv=float(payload.get("used_mv") or 0.0),
+        used_mv=used_mv,
+        same_code_mv=same_mv,
         custom_shares=payload.get("shares"),
         market=get_market_thermometer(),
+        used_mv_loaded=used_mv_loaded,
+        is_demo_data=bool(payload.get("is_demo_data", False)),
     )
 
 
@@ -347,30 +386,65 @@ def api_delete_watchlist(code: str):
 
 
 # ---------------- 5. 实盘 / 模拟盘双账本操盘日记与复盘统计 ----------------
+def _classify_paper_closed_trade(t: dict) -> str:
+    """将模拟盘已平仓样本严格归类，避免异常单/红灯单/非V1单污染 V1 100 笔验证进度：
+    返回 'v1_valid' | 'v1_red_light' | 'other_strategy' | 'anomalous'
+    """
+    b_date = str(t.get("buy_date") or "")[:10]
+    s_date = str(t.get("sell_date") or "")[:10]
+    shares = int(t.get("shares") or 0)
+    if (
+        not is_valid_cn_trading_date(b_date)
+        or not is_valid_cn_trading_date(s_date)
+        or s_date <= b_date
+        or shares <= 0
+        or (shares % 100 != 0)
+    ):
+        return "anomalous"
+    if str(t.get("strategy_id") or "") != "v1_ultrashort":
+        return "other_strategy"
+    if str(t.get("market_level") or "").strip().lower() in ("red", "unconfirmed"):
+        return "v1_red_light"
+    return "v1_valid"
+
+
 @app.get("/api/trades")
 def api_list_trades(account_type: str = Query("real")):
     acct_type = "paper" if account_type == "paper" else "real"
+    now_bj = now_beijing()
     trades = list_trades(account_type=acct_type)
     open_t = [t for t in trades if t["status"] == "open"]
     closed_t = [t for t in trades if t["status"] == "closed"]
     quotes = fetch_realtime_quotes([t["code"] for t in open_t]) if open_t else {}
-    today = dt.date.today()
+    today = now_bj.date()
 
     enriched = []
     for t in trades:
         if t["status"] == "open":
             q = quotes.get(t["code"], {})
-            cp = float(q.get("price") or t["buy_price"])
+            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_bj, allow_post_close=True)
+            cp = float(q["price"]) if (q_ok and q) else float(t["buy_price"])
             cost = t["buy_price"] * t["shares"] + t["buy_fee"]
-            upnl = round(cp * t["shares"] - cost, 2)
-            upct = round((upnl / cost) * 100.0, 2) if cost > 0 else 0.0
+            upnl = round(cp * t["shares"] - cost, 2) if q_ok else 0.0
+            upct = round((upnl / cost) * 100.0, 2) if (q_ok and cost > 0) else 0.0
             try:
                 hdays = max(0, (today - dt.date.fromisoformat(t["buy_date"])).days)
             except Exception:
                 hdays = 0
-            enriched.append({**t, "current_price": cp, "unrealized_pnl": upnl, "unrealized_pct": upct, "hold_days": hdays})
+            enriched.append(
+                {
+                    **t,
+                    "current_price": cp if q_ok else None,
+                    "quote_valid": q_ok,
+                    "quote_warning": "" if q_ok else q_reason,
+                    "unrealized_pnl": upnl,
+                    "unrealized_pct": upct,
+                    "hold_days": hdays,
+                }
+            )
         else:
-            enriched.append(t)
+            sample_class = _classify_paper_closed_trade(t) if acct_type == "paper" else "real"
+            enriched.append({**t, "sample_class": sample_class})
 
     # Strategy attribution summary (strictly isolated to current ledger)
     by_strategy = {}
@@ -396,8 +470,23 @@ def api_list_trades(account_type: str = Query("real")):
     all_trades = list_trades()
     real_open_cnt = sum(1 for x in all_trades if (x.get("account_type") or "real") == "real" and x["status"] == "open")
     real_closed_cnt = sum(1 for x in all_trades if (x.get("account_type") or "real") == "real" and x["status"] == "closed")
-    paper_open_cnt = sum(1 for x in all_trades if x.get("account_type") == "paper" and x["status"] == "open")
-    paper_closed_cnt = sum(1 for x in all_trades if x.get("account_type") == "paper" and x["status"] == "closed")
+    paper_all_open = [x for x in all_trades if x.get("account_type") == "paper" and x["status"] == "open"]
+    paper_all_closed = [x for x in all_trades if x.get("account_type") == "paper" and x["status"] == "closed"]
+
+    # Strict V1 100-trade validation breakdown (exclude anomalous, red-light, and non-V1 samples from V1 valid progress)
+    v1_valid = [x for x in paper_all_closed if _classify_paper_closed_trade(x) == "v1_valid"]
+    v1_red = [x for x in paper_all_closed if _classify_paper_closed_trade(x) == "v1_red_light"]
+    paper_other = [x for x in paper_all_closed if _classify_paper_closed_trade(x) == "other_strategy"]
+    paper_anom = [x for x in paper_all_closed if _classify_paper_closed_trade(x) == "anomalous"]
+
+    v1_wins = sum(1 for x in v1_valid if x["net_pnl"] > 0)
+    v1_win_rate = round((v1_wins / len(v1_valid)) * 100.0, 1) if v1_valid else 0.0
+    v1_pnl = round(sum(x["net_pnl"] for x in v1_valid), 2)
+
+    cfg = get_settings()["account"]
+    paper_used_cost = round(sum(float(x["buy_price"]) * int(x["shares"]) + float(x.get("buy_fee") or 0) for x in paper_all_open), 2)
+    paper_realized_all = round(sum(float(x.get("net_pnl") or 0) for x in paper_all_closed), 2)
+    paper_avail_cash = round(float(cfg.get("total_asset", 7700.0)) + paper_realized_all - paper_used_cost, 2)
 
     return {
         "account_type": acct_type,
@@ -406,9 +495,25 @@ def api_list_trades(account_type: str = Query("real")):
             "real_total": real_open_cnt + real_closed_cnt,
             "real_open": real_open_cnt,
             "real_closed": real_closed_cnt,
-            "paper_total": paper_open_cnt + paper_closed_cnt,
-            "paper_open": paper_open_cnt,
-            "paper_closed": paper_closed_cnt,
+            "paper_total": len(paper_all_open) + len(paper_all_closed),
+            "paper_open": len(paper_all_open),
+            "paper_closed": len(paper_all_closed),
+            "v1_valid_closed": len(v1_valid),
+            "v1_red_light_closed": len(v1_red),
+            "paper_other_strategy_closed": len(paper_other),
+            "paper_anomalous_closed": len(paper_anom),
+        },
+        "v1_validation": {
+            "batch": "v1_100_b1",
+            "valid_closed": len(v1_valid),
+            "target_count": 100,
+            "valid_win_rate": v1_win_rate,
+            "valid_net_pnl": v1_pnl,
+            "red_light_closed": len(v1_red),
+            "other_strategy_closed": len(paper_other),
+            "anomalous_closed": len(paper_anom),
+            "paper_available_cash": paper_avail_cash,
+            "paper_used_cost": paper_used_cost,
         },
         "stats": {
             "open_count": len(open_t),
@@ -427,6 +532,11 @@ def api_list_trades(account_type: str = Query("real")):
 @app.post("/api/trades")
 def api_create_trade(payload: dict):
     try:
+        if not payload.get("market_level"):
+            try:
+                payload = {**payload, "market_level": get_market_thermometer().get("level", "")}
+            except Exception:
+                pass
         return {"trade": create_trade(payload)}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -434,7 +544,10 @@ def api_create_trade(payload: dict):
 
 @app.post("/api/trades/{trade_id}/close")
 def api_close_trade(trade_id: int, payload: dict):
-    tr = close_trade(trade_id, payload)
+    try:
+        tr = close_trade(trade_id, payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not tr:
         raise HTTPException(status_code=404, detail="未找到该笔交易")
     return {"trade": tr}
@@ -460,7 +573,7 @@ def api_export_trades_csv(account_type: str = Query("real")):
     buf = io.StringIO()
     buf.write("\ufeff")  # UTF-8 BOM for Windows Excel
     cols = [
-        "id", "account_type", "code", "name", "status", "strategy_name",
+        "id", "account_type", "code", "name", "status", "strategy_name", "market_level", "validation_batch",
         "buy_date", "buy_price", "shares", "buy_fee",
         "soft_stop", "hard_stop", "target_price",
         "sell_date", "sell_price", "sell_fee", "net_pnl", "net_pnl_pct",
@@ -602,9 +715,11 @@ def api_notify_test(payload: dict | None = Body(default=None)):
 
 
 @app.get("/api/backup/export")
-def api_export_backup():
-    data = export_backup()
-    filename = f"astock_workbench_backup_{dt.date.today().strftime('%Y%m%d')}.json"
+def api_export_backup(include_secrets: bool = Query(False)):
+    """默认导出脱敏备份（排除所有密钥/Webhook/授权码），绝不默认泄露敏感凭据"""
+    data = export_backup(include_secrets=bool(include_secrets))
+    tag = "with_secrets" if include_secrets else "redacted"
+    filename = f"astock_workbench_backup_{tag}_{dt.date.today().strftime('%Y%m%d')}.json"
     return JSONResponse(
         content=data,
         headers={"Content-Disposition": f"attachment; filename={filename}"},
@@ -612,8 +727,13 @@ def api_export_backup():
 
 
 @app.post("/api/backup/import")
-def api_import_backup(payload: dict):
-    return import_backup(payload)
+def api_import_backup(payload: dict, legacy_account_type: str | None = Query(None)):
+    try:
+        lat = legacy_account_type or payload.get("_legacy_account_type")
+        clean_payload = {k: v for k, v in payload.items() if k != "_legacy_account_type"}
+        return import_backup(clean_payload, legacy_account_type=lat)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.post("/api/schedule/windows")

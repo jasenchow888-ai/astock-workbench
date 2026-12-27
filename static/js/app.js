@@ -70,17 +70,23 @@ function getCandidateRisk(r) {
   return (state.batchRiskMap && state.batchRiskMap[r.code]) || r.risk || null;
 }
 
+const CURRENT_PLAN_SCHEMA = "1.6.2_hard_stop_rr";
+
 function isRiskClean(rk) {
   if (!rk) return false;
+  if (rk.complete === false) return false;
   if (rk.status) return rk.status === "clean";
   return !!rk.live && !rk.has_risk;
 }
 
+function isLegacyCandidate(r) {
+  return !r || r.schema_version !== CURRENT_PLAN_SCHEMA;
+}
+
 function isAllGreenCandidate(r) {
-  const minRr = getMinRrThreshold();
-  const rr = Number(r.net_rr || 0);
+  if (isLegacyCandidate(r)) return false;
   const rk = getCandidateRisk(r);
-  return rr >= minRr && isRiskClean(rk);
+  return r.rr_ok === true && isRiskClean(rk);
 }
 
 function renderRiskBadge(code, name, rk) {
@@ -93,12 +99,21 @@ function renderRiskBadge(code, name, rk) {
     const errTip = rk.error_msg ? `拉取失败：${rk.error_msg}（点击重试）` : "公告拉取失败，点击重试或人工核查";
     return `<button type="button" class="badge badge-yellow badge-btn" title="${esc(errTip)}" onclick="openAnnouncementsModal('${code}','${safeName}')">🟠 拉取失败/待核查</button>`;
   }
+  if (status === "risk_incomplete") {
+    const hits = [...new Set((rk.risk_items || rk.items || []).flatMap((it) => it.risk_hits || []))].slice(0, 3).join("/");
+    const tipTxt = `${rk.incomplete_reason || "分页未拉全，不可视为安全"}（已命中 ${rk.risk_count || 1} 条高危）`;
+    return `<button type="button" class="badge badge-red badge-btn" title="${esc(tipTxt)}" onclick="openAnnouncementsModal('${code}','${safeName}')">🔴 ${esc(hits || "高危")}(${rk.risk_count || 1}·未拉全)</button>`;
+  }
+  if (status === "incomplete" || rk.complete === false) {
+    const tipTxt = rk.incomplete_reason || rk.error_msg || "近 30 天公告分页未拉全，严禁判为安全，请重试或去 F10 核查";
+    return `<button type="button" class="badge badge-yellow badge-btn" title="${esc(tipTxt)}" onclick="openAnnouncementsModal('${code}','${safeName}')">🟠 未拉全/待核查(${rk.total ?? 0})</button>`;
+  }
   if (status === "risk" || rk.has_risk) {
-    const hits = [...new Set((rk.items || []).flatMap((it) => it.risk_hits || []))].slice(0, 3).join("/");
-    const tipTxt = (rk.items || []).filter((it) => it.risk_hits?.length).map((it) => `[${it.date}] ${it.title}`).slice(0, 3).join(" | ");
+    const hits = [...new Set((rk.risk_items || rk.items || []).flatMap((it) => it.risk_hits || []))].slice(0, 3).join("/");
+    const tipTxt = (rk.risk_items || rk.items || []).filter((it) => it.risk_hits?.length).map((it) => `[${it.date}] ${it.title}`).slice(0, 3).join(" | ");
     return `<button type="button" class="badge badge-red badge-btn" title="${esc(tipTxt || "点击查看风险公告明细")}" onclick="openAnnouncementsModal('${code}','${safeName}')">🔴 ${esc(hits || "有风险")}(${rk.risk_count || 1})</button>`;
   }
-  return `<button type="button" class="badge badge-green badge-btn" title="点击查看近 30 天全部公告标题与日期" onclick="openAnnouncementsModal('${code}','${safeName}')">🟢 无高危(${rk.total ?? 0})</button>`;
+  return `<button type="button" class="badge badge-green badge-btn" title="点击查看近 30 天全部公告标题与日期（标题关键词初筛，不保证零风险）" onclick="openAnnouncementsModal('${code}','${safeName}')">🟢 无高危(${rk.total ?? 0})</button>`;
 }
 
 window.openAnnouncementsModal = async function (code, name, force = false) {
@@ -108,11 +123,10 @@ window.openAnnouncementsModal = async function (code, name, force = false) {
   $("annModalTitle").textContent = `近 30 天公告明细 · ${state.annModalName}(${c})`;
   $("annModalStatusBadge").className = "badge badge-gray";
   $("annModalStatusBadge").textContent = force ? "正在重新拉取..." : "加载中...";
-  $("annModalBody").innerHTML = `<div class="muted" style="text-align:center;padding:24px">正在从东方财富公告接口读取近 30 天公告列表...</div>`;
+  $("annModalBody").innerHTML = `<div class="muted" style="text-align:center;padding:24px">正在从东方财富公告接口读取近 30 天全部分页公告列表...</div>`;
   openModal("annModalBackdrop");
   try {
     const ann = await api(`/api/stocks/${c}/announcements?days=30&force=${force ? "true" : "false"}`);
-    // Sync into memory so table badges update immediately
     state.batchRiskMap[c] = ann;
     if (state.scanResult?.results) {
       const hit = state.scanResult.results.find((x) => x.code === c);
@@ -136,25 +150,37 @@ window.openAnnouncementsModal = async function (code, name, force = false) {
       return;
     }
 
-    if (status === "risk") {
+    if (status === "risk_incomplete") {
+      $("annModalStatusBadge").className = "badge badge-red";
+      $("annModalStatusBadge").textContent = `🔴 高危 ${ann.risk_count} 条（分页未拉全，已查 ${ann.total} 条）`;
+    } else if (status === "incomplete" || ann.complete === false) {
+      $("annModalStatusBadge").className = "badge badge-yellow";
+      $("annModalStatusBadge").textContent = `🟠 分页未拉全/待核查（已查 ${ann.total} 条）`;
+    } else if (status === "risk") {
       $("annModalStatusBadge").className = "badge badge-red";
       $("annModalStatusBadge").textContent = `🔴 命中高危 ${ann.risk_count} 条 / 共 ${ann.total} 条`;
     } else {
       $("annModalStatusBadge").className = "badge badge-green";
-      $("annModalStatusBadge").textContent = `🟢 无高危 · 近 30 天共 ${ann.total} 条`;
+      $("annModalStatusBadge").textContent = `🟢 标题初筛无高危 · 近 30 天共 ${ann.total} 条`;
     }
+
+    const incompleteBanner = (ann.complete === false || status === "incomplete" || status === "risk_incomplete")
+      ? `<div class="guard-banner" style="margin-bottom:10px"><span>⚠ ${esc(ann.incomplete_reason || ann.error_msg || "公告分页未拉取完整，缺失页不得视为安全，请重试或前往东财 F10 复核")}</span></div>`
+      : "";
 
     if (!ann.items || !ann.items.length) {
       $("annModalBody").innerHTML = `
+        ${incompleteBanner}
         <div style="text-align:center;padding:26px;color:var(--text-sub)">
-          <div style="font-size:15px;font-weight:600;color:#166534;margin-bottom:6px">🟢 已成功在线核查：近 30 天无新增公告</div>
-          <div class="muted" style="font-size:12px">数据拉取时间：${esc(ann.fetched_at || "--")} · 确认未命中减持、质押、立案、预亏等高危关键词</div>
+          <div style="font-size:15px;font-weight:600;color:${ann.complete === false ? "#b45309" : "#166534"};margin-bottom:6px">${ann.complete === false ? "🟠 未拉全，请人工核查" : "🟢 已完成在线核查：近 30 天无新增公告"}</div>
+          <div class="muted" style="font-size:12px">数据拉取时间：${esc(ann.fetched_at || "--")} · 仅基于公告标题关键词初筛，重大实盘前仍建议浏览 F10</div>
         </div>`;
       return;
     }
 
     $("annModalBody").innerHTML = `
-      <div class="muted" style="font-size:12px;margin-bottom:10px">拉取时间：${esc(ann.fetched_at || "--")} ｜ 高危关键词（减持/质押/立案/处罚/预亏/问询函等）已自动标红</div>
+      ${incompleteBanner}
+      <div class="muted" style="font-size:12px;margin-bottom:10px">拉取时间：${esc(ann.fetched_at || "--")} ｜ 已拉 ${ann.pages_fetched || 1} 页共 ${ann.total} 条（窗口内全部显示，高危命中置顶；标题关键词初筛不能代替正文核查）</div>
       <div class="ann-list">
         ${ann.items
           .map((it) => {
@@ -249,16 +275,18 @@ function renderDashCandidates() {
   }
   const greenOnly = $("chkDashGreenOnly")?.checked ?? true;
   const allRows = ls.results;
+  const hasLegacy = allRows.some((r) => isLegacyCandidate(r));
   const shown = greenOnly ? allRows.filter((r) => isAllGreenCandidate(r)) : allRows;
   const minRr = getMinRrThreshold();
   const hiddenCnt = allRows.length - shown.length;
 
   $("dashScanMeta").textContent = greenOnly
-    ? `${ls.strategy_name} · ${ls.scan_date} · 全绿达标 ${shown.length}/${allRows.length} 只`
-    : `${ls.strategy_name} · ${ls.scan_date} · 共 ${allRows.length} 只`;
+    ? `${ls.strategy_name} · ${ls.scan_date} · 盈亏比与公告初筛通过 ${shown.length}/${allRows.length} 只${hasLegacy ? "（含旧口径待重算）" : ""}`
+    : `${ls.strategy_name} · ${ls.scan_date} · 共 ${allRows.length} 只${hasLegacy ? "（旧口径·请重新执行选股）" : ""}`;
 
   if (!shown.length) {
-    cBody.innerHTML = `<tr><td colspan="8" class="muted" style="text-align:center;padding:22px">当前 ${allRows.length} 只候选中暂无「全绿达标（盈亏比 ≥ ${minRr}:1 且 30天公告无高危）」的标的；取消勾选上方开关可查看全部 ${allRows.length} 只。</td></tr>`;
+    const legacyHint = hasLegacy ? "检测到上次扫描为旧口径（非 v1.6.2 硬止损盈亏比口径），请重新去「策略选股」执行一次扫描。" : "";
+    cBody.innerHTML = `<tr><td colspan="8" class="muted" style="text-align:center;padding:22px">${legacyHint || `当前 ${allRows.length} 只候选中暂无「盈亏比与公告初筛通过（硬止损净比 ≥ ${minRr}:1 且 30天公告完整无高危）」的标的；取消勾选上方开关可查看全部 ${allRows.length} 只。`}</td></tr>`;
     return;
   }
 
@@ -266,18 +294,23 @@ function renderDashCandidates() {
     .slice(0, 10)
     .map((r) => {
       const rk = getCandidateRisk(r);
-      const rrOk = Number(r.net_rr || 0) >= minRr;
+      const legacy = isLegacyCandidate(r);
+      const rrOk = !legacy && r.rr_ok === true;
+      const vrTxt = r.v_ratio != null ? r.v_ratio : "--";
+      const rrCell = legacy
+        ? `<span class="badge badge-yellow">旧口径·待重算</span>`
+        : `<b title="精确值 ${r.exact_rr ?? r.net_rr}:1（软止损参考 ${r.soft_net_rr ?? "--"}:1）">${r.net_rr}:1</b>`;
       return `
         <tr>
           <td><span class="stock-link" onclick="jumpToChart('${r.code}')">${esc(r.name)}</span> <span class="num muted">${r.code}</span></td>
           <td><span class="badge badge-gray">${esc(r.sector)}</span></td>
           <td class="num"><b>${Number(r.close).toFixed(2)}</b> <span class="${chgCls(r.chg_pct)}">${fmtSigned(r.chg_pct, "%")}</span></td>
           <td><span class="badge badge-blue">${esc(r.pattern_tag)}</span></td>
-          <td class="num">${fmtTurnover(r.turnover)} / ${r.v_ratio}</td>
-          <td class="num ${rrOk ? "down" : "warn-text"}"><b>${r.net_rr}:1</b></td>
+          <td class="num">${fmtTurnover(r.turnover)} / ${vrTxt}</td>
+          <td class="num ${rrOk ? "down" : "warn-text"}">${rrCell}</td>
           <td>${renderRiskBadge(r.code, r.name, rk)}</td>
           <td>
-            <button class="btn btn-sm" onclick="starCandidate('${r.code}','${esc(r.name)}','${esc(r.sector)}',${r.support},${r.resistance},${r.close},${r.soft_stop},${r.hard_stop},${r.target_price})">★ 盯盘</button>
+            <button class="btn btn-sm" onclick="starCandidate('${r.code}','${esc(r.name)}','${esc(r.sector)}',${r.support},${r.resistance ?? 0},${r.close},${r.soft_stop},${r.hard_stop},${r.target_price})">★ 盯盘</button>
             <button class="btn btn-sm btn-primary" onclick="jumpToChart('${r.code}')">看图测算</button>
           </td>
         </tr>`;
@@ -286,7 +319,7 @@ function renderDashCandidates() {
 
   const footNote =
     greenOnly && hiddenCnt > 0
-      ? `<tr><td colspan="8" class="muted" style="text-align:center;font-size:12px;background:#f8fafc">已自动隐藏 ${hiddenCnt} 只盈亏比低于 ${minRr}:1、存在高危公告或待核查标的（取消上方勾选可查看全部）</td></tr>`
+      ? `<tr><td colspan="8" class="muted" style="text-align:center;font-size:12px;background:#f8fafc">已隐藏 ${hiddenCnt} 只未通过初筛（盈亏比不足/旧口径/公告高危或未拉全）；通过初筛仍须进「看图与盯盘」核对大盘灯号、一手预算与仓位终审</td></tr>`
       : "";
   cBody.innerHTML = rowsHtml + footNote;
 }
@@ -304,14 +337,14 @@ async function loadOverview() {
     $("demoTipBanner").style.display = data.data_info.is_demo ? "flex" : "none";
 
     $("dashMarketLight").className = `badge ${lightCls}`;
-    $("dashMarketLight").textContent = `大盘${m.light}`;
+    $("dashMarketLight").textContent = m.level === "unconfirmed" ? `大盘${m.light}` : `大盘${m.light}`;
     $("dashMarketSuggest").textContent = m.mode_suggest;
-    $("dashShClose").textContent = m.close.toFixed(2);
+    $("dashShClose").textContent = Number(m.close || 0).toFixed(2);
     $("dashShChg").textContent = fmtSigned(m.chg_pct, "%");
     $("dashShChg").className = `num ${chgCls(m.chg_pct)}`;
-    $("dashShMa20").textContent = m.ma20.toFixed(2);
-    $("dashShMa60").textContent = m.ma60.toFixed(2);
-    $("dashShDate").textContent = m.date;
+    $("dashShMa20").textContent = Number(m.ma20 || 0).toFixed(2);
+    $("dashShMa60").textContent = Number(m.ma60 || 0).toFixed(2);
+    $("dashShDate").textContent = m.freshness_label ? `${m.date} · ${m.freshness_label}` : m.date;
     $("dashMarketAdvice").textContent = m.advice;
 
     // Sidebar session & monitor state
@@ -330,11 +363,12 @@ async function loadOverview() {
     const totalAsset = Number(data.account.total_asset || 7700);
     const posPct = totalAsset > 0 ? ((data.used_mv / totalAsset) * 100).toFixed(1) : "0.0";
     $("kpiAsset").textContent = `${totalAsset.toLocaleString()} 元`;
-    $("kpiPosSub").textContent = `实盘已用市值 ${data.used_mv.toFixed(0)} 元（仓位 ${posPct}%）`;
+    $("kpiPosSub").textContent = `实盘已用市值 ${data.used_mv.toFixed(0)} 元（仓位 ${posPct}% · 本地估计）`;
 
+    const hasUnr = data.holdings.some((h) => h.unrealized_pnl != null);
     const totalUnr = data.holdings.reduce((acc, h) => acc + Number(h.unrealized_pnl || 0), 0);
-    $("kpiUnrealized").textContent = `${fmtSigned(totalUnr)} 元`;
-    $("kpiUnrealized").className = `stat-val num ${chgCls(totalUnr)}`;
+    $("kpiUnrealized").textContent = (data.holdings.length && !hasUnr) ? "--（待有效行情）" : `${fmtSigned(totalUnr)} 元`;
+    $("kpiUnrealized").className = `stat-val num ${hasUnr ? chgCls(totalUnr) : ""}`;
     const ps = data.paper_summary || {};
     $("kpiHoldCount").textContent = `实盘持有 ${data.holdings.length} 只 · 模拟盘测试 ${ps.open_count || 0} 持/${ps.closed_count || 0} 平`;
 
@@ -353,33 +387,41 @@ async function loadOverview() {
     } else {
       hBody.innerHTML = data.holdings
         .map((h) => {
-          const q = h.q4;
+          const q = h.q4 || {};
+          const qValid = h.quote_valid !== false && h.current_price != null;
           let statusBadge = `<span class="badge badge-green">持有观察</span>`;
-          if (q.hit_hard_stop) statusBadge = `<span class="badge badge-red">⚠ 触及硬止损</span>`;
+          if (!qValid) statusBadge = `<span class="badge badge-yellow" title="${esc(h.quote_reason || "行情失效或演示数据")}">⚠ 行情异常/待更新</span>`;
+          else if (q.hit_hard_stop) statusBadge = `<span class="badge badge-red">⚠ 触及硬止损</span>`;
           else if (q.hit_soft_stop) statusBadge = `<span class="badge badge-yellow">进入软止损区</span>`;
           else if (q.hit_target) statusBadge = `<span class="badge badge-blue">🎯 达止盈目标</span>`;
           else if (q.over_days) statusBadge = `<span class="badge badge-yellow">超计划周期</span>`;
 
+          const curPriceTxt = qValid ? Number(h.current_price).toFixed(2) : "--";
+          const unrTxt = qValid && h.unrealized_pnl != null
+            ? `<b>${fmtSigned(h.unrealized_pnl)}元</b><div>${fmtSigned(h.unrealized_pct, "%")}</div>`
+            : `<span class="muted">--</span>`;
+          const sellRef = qValid ? h.current_price : h.buy_price;
+
           return `
             <tr>
               <td><span class="stock-link" onclick="jumpToChart('${h.code}')">${esc(h.name)}</span><div class="num muted" style="font-size:11px">${h.code} · ${h.shares}股</div></td>
-              <td class="num">${h.buy_price.toFixed(2)} / <b>${h.current_price.toFixed(2)}</b></td>
-              <td class="num ${chgCls(h.unrealized_pnl)}"><b>${fmtSigned(h.unrealized_pnl)}元</b><div>${fmtSigned(h.unrealized_pct, "%")}</div></td>
-              <td class="num">${q.hold_days} / ${h.planned_hold_days}天</td>
+              <td class="num">${h.buy_price.toFixed(2)} / <b>${curPriceTxt}</b></td>
+              <td class="num ${qValid ? chgCls(h.unrealized_pnl) : ""}">${unrTxt}</td>
+              <td class="num">${q.hold_days ?? 0} / ${h.planned_hold_days}天</td>
               <td class="num"><span class="warn-text">${h.soft_stop.toFixed(2)}</span> / <span class="up">${h.hard_stop.toFixed(2)}</span></td>
               <td class="num down">${h.target_price.toFixed(2)}</td>
               <td>${statusBadge}</td>
               <td>
                 <button class="btn btn-sm" onclick="jumpToChart('${h.code}')">看图</button>
                 <button class="btn btn-sm" onclick="openEditTradeModal(${h.id})">调止损</button>
-                <button class="btn btn-sm btn-danger" onclick="openSellModal(${h.id}, '${esc(h.name)}', ${h.current_price})">卖出</button>
+                <button class="btn btn-sm btn-danger" onclick="openSellModal(${h.id}, '${esc(h.name)}', ${sellRef})">卖出</button>
               </td>
             </tr>`;
         })
         .join("");
     }
 
-    // Latest Scan Preview with 30-day risk badge & All-Green default filter
+    // Latest Scan Preview with 30-day risk badge & preliminary filter
     renderDashCandidates();
   } catch (e) {
     toast("加载首页失败：" + e.message);
@@ -539,19 +581,27 @@ function renderScanResults(res) {
   const allRows = res.results || [];
   const greenOnly = $("chkScanGreenOnly")?.checked ?? true;
   const minRr = getMinRrThreshold();
+  const hasLegacy = allRows.some((r) => isLegacyCandidate(r));
   const list = greenOnly ? allRows.filter((r) => isAllGreenCandidate(r)) : allRows;
   const hiddenCnt = allRows.length - list.length;
 
   $("scanResultBadge").textContent = greenOnly
-    ? `${res.strategy_name} · 全绿达标 ${list.length}/${allRows.length} 只${res.is_demo ? "（样例池）" : ""}`
+    ? `${res.strategy_name} · 盈亏比与公告初筛通过 ${list.length}/${allRows.length} 只${res.is_demo ? "（样例池）" : ""}`
     : `${res.strategy_name} · 命中 ${allRows.length} 只${res.is_demo ? "（样例池）" : ""}`;
   const body = $("scanResultsBody");
+  const warnRow = res.data_warning
+    ? `<tr><td colspan="10" style="background:#fffbeb;color:#92400e;font-size:12px;padding:10px 12px">⚠ ${esc(res.data_warning)}</td></tr>`
+    : "";
   if (!allRows.length) {
-    body.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">当前严格条件下没有命中标的，可适当放宽「换手率」「距前高」或「波动率」后再试。</td></tr>`;
+    const emptyMsg = res.data_warning
+      ? `数据条件未就绪或严格筛选后零命中（共扫描 ${res.scanned_count || 0} 只；不自动放宽风控条件）。`
+      : `当前严格条件下零命中（共扫描 ${res.scanned_count || 0} 只）；允许连续几天空仓等待，绝不自动放宽风控门槛。`;
+    body.innerHTML = warnRow + `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">${emptyMsg}</td></tr>`;
     return;
   }
   if (!list.length) {
-    body.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">本次共命中 ${allRows.length} 只，但其中暂无「全绿达标（盈亏比 ≥ ${minRr}:1 且 30天公告无高危）」的标的；取消勾选上方开关可查看全部 ${allRows.length} 只。</td></tr>`;
+    const legacyHint = hasLegacy ? "检测到上次扫描为旧口径，请重新点击「立即执行筛股」按 v1.6.2 硬止损盈亏比口径重算。" : "";
+    body.innerHTML = warnRow + `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">${legacyHint || `本次共命中 ${allRows.length} 只，但暂无「盈亏比与公告初筛通过（硬止损净比 ≥ ${minRr}:1 且 30天公告完整无高危）」的标的；取消勾选上方开关可查看全部 ${allRows.length} 只。`}</td></tr>`;
     return;
   }
 
@@ -560,20 +610,25 @@ function renderScanResults(res) {
       const ocfTxt = r.ocf != null ? (r.ocf > 0 ? `<span class="down">正</span>` : `<span class="up">负</span>`) : `<span class="muted">--</span>`;
       const yoyTxt = r.deduct_yoy != null ? `${r.deduct_yoy >= 0 ? "+" : ""}${Number(r.deduct_yoy).toFixed(0)}%` : "--";
       const rk = getCandidateRisk(r);
-      const rrOk = Number(r.net_rr || 0) >= minRr;
+      const legacy = isLegacyCandidate(r);
+      const rrOk = !legacy && r.rr_ok === true;
+      const vrTxt = r.v_ratio != null ? r.v_ratio : "--";
+      const rrCell = legacy
+        ? `<span class="badge badge-yellow">旧口径·待重算</span>`
+        : `<b title="硬止损精确净比 ${r.exact_rr ?? r.net_rr}:1（软止损参考 ${r.soft_net_rr ?? "--"}:1）">${r.net_rr}:1</b>`;
       return `
       <tr>
         <td><span class="stock-link" onclick="jumpToChart('${r.code}')">${esc(r.name)}</span><div class="num muted" style="font-size:11px">${r.code}</div></td>
         <td><span class="badge badge-gray">${esc(r.sector)}</span></td>
         <td class="num"><b>${Number(r.close).toFixed(2)}</b> <div class="${chgCls(r.chg_pct)}">${fmtSigned(r.chg_pct, "%")}</div></td>
         <td><span class="badge badge-blue">${esc(r.pattern_tag)}</span></td>
-        <td class="num">${fmtTurnover(r.turnover)} / ${r.v_ratio}</td>
+        <td class="num">${fmtTurnover(r.turnover)} / ${vrTxt}</td>
         <td class="num">${ocfTxt} / ${yoyTxt}</td>
         <td class="num"><b>${r.rps}</b></td>
-        <td class="num ${rrOk ? "down" : "warn-text"}"><b>${r.net_rr}:1</b></td>
+        <td class="num ${rrOk ? "down" : "warn-text"}">${rrCell}</td>
         <td>${renderRiskBadge(r.code, r.name, rk)}</td>
         <td>
-          <button class="btn btn-sm" onclick="starCandidate('${r.code}','${esc(r.name)}','${esc(r.sector)}',${r.support},${r.resistance},${r.close},${r.soft_stop},${r.hard_stop},${r.target_price})">★ 盯盘</button>
+          <button class="btn btn-sm" onclick="starCandidate('${r.code}','${esc(r.name)}','${esc(r.sector)}',${r.support},${r.resistance ?? 0},${r.close},${r.soft_stop},${r.hard_stop},${r.target_price})">★ 盯盘</button>
           <button class="btn btn-sm btn-primary" onclick="jumpToChart('${r.code}')">看图</button>
         </td>
       </tr>`;
@@ -582,9 +637,9 @@ function renderScanResults(res) {
 
   const footNote =
     greenOnly && hiddenCnt > 0
-      ? `<tr><td colspan="10" class="muted" style="text-align:center;font-size:12px;background:#f8fafc">已自动隐藏 ${hiddenCnt} 只盈亏比低于 ${minRr}:1、存在高危公告或待核查标的（取消上方「仅显示全绿达标」勾选可看全部）</td></tr>`
+      ? `<tr><td colspan="10" class="muted" style="text-align:center;font-size:12px;background:#f8fafc">已隐藏 ${hiddenCnt} 只未通过初筛（盈亏比不足/旧口径/高危或未拉全）；通过初筛仍须进「看图与盯盘」核对大盘灯号、单笔预算与仓位终审</td></tr>`
       : "";
-  body.innerHTML = rowsHtml + footNote;
+  body.innerHTML = warnRow + rowsHtml + footNote;
 }
 
 window.starCandidate = async function (code, name, sector, sup, res, buyP, softS, hardS, targetP) {
@@ -977,41 +1032,54 @@ let _calcReqSeq = 0;
 
 async function recalculateAndDrawLines(opts = {}) {
   const autoApplyShares = !!opts.autoApplyShares;
-  const buyPrice = Number($("calcBuyPrice").value || 0);
-  const softStop = Number($("calcSoftStop").value || 0);
-  const hardStop = Number($("calcHardStop").value || 0);
-  const targetPrice = Number($("calcTargetPrice").value || 0);
-  const rawShares = Number($("calcShares").value || 100);
-  const maxRisk = Number($("calcMaxRisk").value || 80);
-  if (buyPrice <= 0) return;
+  const buyRaw = $("calcBuyPrice").value.trim();
+  const softRaw = $("calcSoftStop").value.trim();
+  const hardRaw = $("calcHardStop").value.trim();
+  const targetRaw = $("calcTargetPrice").value.trim();
+  const sharesRaw = $("calcShares").value.trim();
+  const riskRaw = $("calcMaxRisk").value.trim();
+
+  const buyPrice = buyRaw === "" ? 0 : Number(buyRaw);
+  const softStop = softRaw === "" ? 0 : Number(softRaw);
+  const hardStop = hardRaw === "" ? 0 : Number(hardRaw);
+  const targetPrice = targetRaw === "" ? 0 : Number(targetRaw);
+  const rawShares = sharesRaw === "" ? null : Number(sharesRaw);
+  const maxRisk = riskRaw === "" ? 80 : Number(riskRaw);
 
   const seq = ++_calcReqSeq;
   try {
     const res = await api("/api/calculator/evaluate", {
       method: "POST",
       body: {
+        code: state.currentCode,
         buy_price: buyPrice,
         soft_stop: softStop,
         hard_stop: hardStop,
         target_price: targetPrice,
         shares: autoApplyShares ? null : rawShares,
-        used_mv: state.overview?.used_mv || 0,
+        used_mv: state.overview ? (state.overview.used_mv || 0) : null,
+        used_mv_loaded: !!state.overview,
+        is_demo_data: !!state.currentDetail?.is_demo,
         account_override: { max_risk_yuan: maxRisk },
       },
     });
     if (seq !== _calcReqSeq) return; // 丢弃过期的旧请求结果，防止快打数字乱序覆盖
 
-    if (autoApplyShares && res.rec_shares) {
+    if (autoApplyShares && res.rec_shares != null) {
       $("calcShares").value = res.rec_shares;
     }
     state.lastCalcResult = res;
 
     const blocked = !!res.market_blocked;
-    const ok = !blocked && res.risk_ok && res.rr_ok && (res.pos_ok !== false);
+    const ok = !!res.executable;
     $("calcVerdictBox").className = `verdict-box ${ok ? "ok" : "bad"}`;
     $("calcVerdictText").textContent = res.verdict;
     $("calcVerdictText").style.color = blocked ? "#991b1b" : "";
-    $("calcRrText").textContent = `${res.net_rr}:1`;
+    const exactSuffix = (res.exact_rr != null && !res.rr_ok && Number(res.net_rr).toFixed(2) === Number(res.min_rr || 1.5).toFixed(2))
+      ? ` (精确 ${res.exact_rr})`
+      : "";
+    $("calcRrText").textContent = `${Number(res.net_rr || 0).toFixed(2)}:1${exactSuffix}`;
+    $("calcRrText").title = `硬止损精确净比 ${res.exact_rr ?? res.net_rr}:1 ｜ 软止损净比参考 ${res.soft_net_rr ?? "--"}:1`;
     $("calcRrText").className = `num ${ok ? "down" : "up"}`;
 
     const warnBox = $("calcWarningsBox");
@@ -1026,12 +1094,13 @@ async function recalculateAndDrawLines(opts = {}) {
       }
     }
 
-    // 显示或隐藏「反推达标埋伏买价」一键建议条
+    // 显示或隐藏「固定止损/目标反推达标埋伏买价」一键建议条
     const idealBox = $("calcIdealBuyBox");
     if (idealBox) {
-      if (!(res.risk_ok && res.rr_ok) && res.ideal_buy_price && res.ideal_buy_price < buyPrice) {
+      if (res.prices_valid && !(res.risk_ok && res.rr_ok) && res.ideal_buy_price && res.ideal_buy_price < buyPrice) {
         const diffPct = ((1 - res.ideal_buy_price / buyPrice) * 100).toFixed(1);
-        $("calcIdealBuyText").textContent = `💡 达标埋伏买价 ≤ ${Number(res.ideal_buy_price).toFixed(2)} 元（低 ${diffPct}%）`;
+        const shTxt = res.ideal_buy_shares ? ` · ${res.ideal_buy_shares}股` : "";
+        $("calcIdealBuyText").textContent = `💡 固定止损/目标反推埋伏买价 ≤ ${Number(res.ideal_buy_price).toFixed(2)} 元（低 ${diffPct}%${shTxt}）`;
         idealBox.style.display = "flex";
       } else {
         idealBox.style.display = "none";
@@ -1040,15 +1109,22 @@ async function recalculateAndDrawLines(opts = {}) {
 
     const realBtn = $("btnBoughtRealFromCalc");
     if (realBtn) {
-      realBtn.textContent = blocked ? "红灯禁实盘（慎点）" : "记入实盘日记";
+      realBtn.textContent = blocked ? "大盘受限（慎点）" : "记入实盘日记";
       realBtn.style.opacity = blocked ? "0.62" : "1";
     }
 
     const totPct = res.total_pos_pct != null ? res.total_pos_pct : res.pos_pct;
-    $("mBuyAmt").textContent = `${res.buy_amt.toFixed(0)}元 (${res.pos_pct}% / 总${totPct}%)`;
-    $("mTotalFee").textContent = `${res.total_fee.toFixed(1)}元 (${res.fee_pct}%)`;
-    $("mSoftLoss").textContent = `-${res.soft_net_loss.toFixed(0)} / -${res.hard_net_loss.toFixed(0)}元`;
-    $("mTargetProfit").textContent = `+${res.target_net_profit.toFixed(0)}元 (保本${res.breakeven})`;
+    const trialTag = res.is_trial_one_lot ? " (1手试算)" : "";
+    $("mBuyAmt").textContent = `${Number(res.buy_amt || 0).toFixed(0)}元 (${res.pos_pct}% / 总${totPct}%)${trialTag}`;
+    $("mTotalFee").textContent = `${Number(res.total_fee || 0).toFixed(1)}元 (${res.fee_pct}%)`;
+    $("mSoftLoss").textContent = `硬 -${Number(res.hard_net_loss || 0).toFixed(2)} / 软 -${Number(res.soft_net_loss || 0).toFixed(2)}元`;
+    $("mTargetProfit").textContent = `+${Number(res.target_net_profit || 0).toFixed(2)}元 (保本${res.breakeven})`;
+
+    const discBox = $("calcDisclaimerBox");
+    if (discBox) {
+      const notes = [res.budget_disclaimer, res.cash_note].filter(Boolean);
+      discBox.textContent = notes.join(" ");
+    }
 
     const trailStart = Number(res.trail_start || (buyPrice * 1.06));
     if ($("mTrailStart")) {
@@ -1060,22 +1136,28 @@ async function recalculateAndDrawLines(opts = {}) {
       $("mRealTurnover").textContent = `${fmtTurnover(ind.turnover)} / ${vrText}`;
     }
 
-    // 同步更新图表上方第 4 盏「扣费盈亏比」体检灯，让全局视图实时一致
+    // 同步更新图表上方第 4 盏「扣费盈亏比与预算」体检灯，让全局视图实时一致
     if (state.currentDetail?.lights) {
       const rrLight = state.currentDetail.lights.find((l) => l.key === "rr");
       if (rrLight) {
-        if (blocked) {
+        if (!res.prices_valid) {
           rrLight.color = "red";
-          rrLight.desc = `大盘红灯禁止实盘新仓（扣费盈亏比 ${res.net_rr}:1）`;
-        } else if (res.risk_ok && res.rr_ok && (res.pos_ok !== false)) {
+          rrLight.desc = res.verdict;
+        } else if (blocked) {
+          rrLight.color = "red";
+          rrLight.desc = `大盘限制实盘新仓（硬止损净比 ${res.net_rr}:1）`;
+        } else if (ok) {
           rrLight.color = "green";
-          rrLight.desc = `扣费盈亏比 ${res.net_rr}:1，预估亏 ${res.soft_net_loss}元`;
+          rrLight.desc = `硬止损净比 ${res.net_rr}:1，硬止损净亏 ${res.hard_net_loss}元，推荐 ${res.rec_shares} 股`;
         } else if (!res.risk_ok) {
           rrLight.color = "red";
-          rrLight.desc = res.verdict.includes("须低于") ? res.verdict : `软止损净亏 ${res.soft_net_loss}元，超预算上限`;
+          rrLight.desc = `硬止损净亏 ${res.hard_net_loss}元超预算（推荐 ${res.rec_shares} 股）`;
+        } else if (!res.pos_ok || !res.cash_ok) {
+          rrLight.color = "red";
+          rrLight.desc = res.verdict;
         } else {
           rrLight.color = "yellow";
-          rrLight.desc = `扣费盈亏比 ${res.net_rr}:1，低于目标门槛`;
+          rrLight.desc = `硬止损精确净比 ${res.exact_rr ?? res.net_rr}:1，低于目标门槛 ${res.min_rr}:1`;
         }
         renderHealthLights(state.currentDetail.lights);
       }
@@ -1083,15 +1165,18 @@ async function recalculateAndDrawLines(opts = {}) {
 
     // Sync horizontal reference lines directly onto K-line AND Intraday / 5-Day chart!
     if (state.chart) {
-      if ($("chkShowLines").checked) {
-        state.chart.setPriceLines([
+      if ($("chkShowLines").checked && buyPrice > 0) {
+        const lines = [
           { label: "目标止盈", price: targetPrice, color: "#16a34a", bold: true },
           { label: "+6%移盈", price: trailStart, color: "#7c3aed", dashed: true },
           { label: "计划买价", price: buyPrice, color: "#2563eb", bold: true },
           { label: "尾盘软止损", price: softStop, color: "#d97706", bold: true },
           { label: "盘中硬止损", price: hardStop, color: "#dc2626", bold: true },
-          { label: "前高压力", price: ind.resistance || 0, color: "#94a3b8", dashed: true },
-        ]);
+        ];
+        if (ind.resistance && ind.resistance > 0) {
+          lines.push({ label: "前60日高点", price: ind.resistance, color: "#94a3b8", dashed: true });
+        }
+        state.chart.setPriceLines(lines);
       } else {
         state.chart.setPriceLines([]);
       }
@@ -1131,9 +1216,18 @@ async function loadJournalPage() {
   if ($("badgeRealCount")) $("badgeRealCount").textContent = cnts.real_total ?? 0;
   if ($("badgePaperCount")) $("badgePaperCount").textContent = cnts.paper_total ?? 0;
   if ($("paperProgressBadge")) {
-    const doneN = cnts.paper_closed ?? st.closed_count ?? 0;
+    const v1v = res.v1_validation || {};
+    const validN = v1v.valid_closed ?? 0;
+    const redN = v1v.red_light_closed ?? 0;
+    const otherN = v1v.other_strategy_closed ?? 0;
+    const anomN = v1v.anomalous_closed ?? 0;
     const openN = cnts.paper_open ?? st.open_count ?? 0;
-    $("paperProgressBadge").textContent = `模拟盘验证进度：已平 ${doneN} / 100 笔（持仓中 ${openN} 笔 · 不混实盘资金）`;
+    const extras = [];
+    if (redN) extras.push(`红灯样本${redN}`);
+    if (otherN) extras.push(`非V1=${otherN}`);
+    if (anomN) extras.push(`异常${anomN}`);
+    const extraTxt = extras.length ? ` · 另计 ${extras.join("/")}` : "";
+    $("paperProgressBadge").textContent = `V1 有效验证进度：${validN} / 100 笔（模拟持仓 ${openN} 笔${extraTxt} · 不混实盘）`;
   }
 
   $("jTotalPnl").textContent = `${fmtSigned(st.total_net_pnl)} 元`;
@@ -1240,7 +1334,7 @@ window.openBuyModal = async function (prefill = null) {
     $("b_code").value = prefill.code || "";
     $("b_name").value = prefill.name || "";
     $("b_price").value = prefill.buy_price || "";
-    $("b_shares").value = prefill.shares || 100;
+    $("b_shares").value = prefill.shares != null ? prefill.shares : 100;
     $("b_soft_stop").value = prefill.soft_stop || "";
     $("b_hard_stop").value = prefill.hard_stop || "";
     $("b_target").value = prefill.target_price || "";
@@ -1557,11 +1651,17 @@ async function loadDataInventory() {
       return `${label} <b class="num">${cnt}</b>/${target} <span style="color:#d97706;font-weight:600">缺 ${missing} 只</span>`;
     };
     const tipLine = target >= 100
-      ? `纯沪深主板 A 股共 ${target} 只（已自动剔除 ST/退市与 B 股）`
+      ? `纯沪深主板 A 股共 ${target} 只（已按有效股票池校验，剔除 ST/退市与 B 股）`
       : "尚未同步全沪深主板名单，点右侧「更新全市场季报与行业缓存」即可拉取";
+    const extraParts = [];
+    if (inv.stale_kline_count > 0) extraParts.push(`日线过期 ${inv.stale_kline_count} 只`);
+    if (inv.invalid_kline_count > 0) extraParts.push(`空/异常文件 ${inv.invalid_kline_count} 只`);
+    if (inv.residual_kline_count > 0) extraParts.push(`池外残留 ${inv.residual_kline_count} 只`);
+    if (inv.deduct_verified_count != null) extraParts.push(`已验扣非同比 ${inv.deduct_verified_count} 只`);
+    const extraLine = extraParts.length ? ` ｜ ${extraParts.join(" · ")}` : "";
     box.innerHTML = `
-      <div>${fmtTag(inv.kline_count || 0, "本地日线")} ｜ ${fmtTag(inv.fund_count || 0, "季报与行业")} ｜ ${fmtTag(inv.float_count || 0, "真实流通股本")}</div>
-      <div class="muted" style="font-size:11.5px;margin-top:3px">${tipLine} ｜ 日线最近更新：${inv.last_update_date || "尚未记录"} ｜ 季报最近更新：${inv.last_fundamentals_date || "尚未同步"}</div>
+      <div>${fmtTag(inv.kline_count || 0, "有效日线")} ｜ ${fmtTag(inv.fund_count || 0, "季报与行业")} ｜ ${fmtTag(inv.float_count || 0, "真实流通股本")}</div>
+      <div class="muted" style="font-size:11.5px;margin-top:3px">${tipLine}${extraLine} ｜ 日线最近更新：${inv.last_update_date || "尚未记录"} ｜ 季报最近更新：${inv.last_fundamentals_date || "尚未同步"}</div>
     `;
   } catch (_) {}
 }
@@ -1830,15 +1930,25 @@ function bindEvents() {
   $("btnSaveAsStrategy").addEventListener("click", async () => {
     const name = prompt("给你的新策略模板起个名字（例如：2026震荡短线v1.3）：");
     if (!name || !name.trim()) return;
+    const activeSt = state.strategies.find((s) => s.id === state.activeStrategyId);
+    const engineType = activeSt?.engine_type || state.activeStrategyId || "custom";
     const res = await api("/api/strategies", {
       method: "POST",
-      body: { name: name.trim(), tag: "我的自定义", author: "我", summary: "基于当前参数保存的个人策略模板", params: collectStrategyParamsFromForm() },
+      body: {
+        name: name.trim(),
+        tag: "我的自定义",
+        author: "我",
+        summary: `基于「${activeSt?.name || engineType}」另存的个人策略模板（继承原打法引擎）`,
+        engine_type: engineType,
+        source_strategy_id: state.activeStrategyId,
+        params: collectStrategyParamsFromForm(),
+      },
     });
     state.activeStrategyId = res.strategy.id;
     try {
       localStorage.setItem("astock_active_strategy_id", state.activeStrategyId);
     } catch (_) {}
-    toast(`已另存为新模板「${name.trim()}」`);
+    toast(`已另存为新模板「${name.trim()}」（继承原策略逻辑）`);
     await loadScreenerPage();
   });
   $("btnResetStrategy").addEventListener("click", async () => {
@@ -2062,17 +2172,17 @@ function bindEvents() {
 
   if ($("btnApplyIdealBuy")) {
     $("btnApplyIdealBuy").addEventListener("click", () => {
-      const ideal = state.lastCalcResult?.ideal_buy_price;
+      const last = state.lastCalcResult;
+      const ideal = last?.ideal_buy_price;
       if (!ideal || ideal <= 0) return;
+      // 固定止损/目标价格反推模式：只填入反推买价与对应推荐股数，不按比例联动覆盖止损与目标价
       $("calcBuyPrice").value = Number(ideal).toFixed(2);
-      const softNow = Number($("calcSoftStop").value || 0);
-      const hardNow = Number($("calcHardStop").value || 0);
-      if (hardNow >= softNow && softNow > 0) {
-        $("calcHardStop").value = (softNow * 0.97).toFixed(2);
+      if (last.ideal_buy_shares != null) {
+        $("calcShares").value = last.ideal_buy_shares;
       }
       recalculateAndDrawLines({ autoApplyShares: true });
       scheduleWatchlistPlanSync();
-      toast(`已填入达标埋伏买价 ${Number(ideal).toFixed(2)} 元`);
+      toast(`已填入固定止损/目标反推买价 ${Number(ideal).toFixed(2)} 元，正在按最终价格重新校验`);
     });
   }
 
@@ -2082,21 +2192,29 @@ function bindEvents() {
   });
   if ($("btnApplyResistanceTarget")) {
     $("btnApplyResistanceTarget").addEventListener("click", () => {
-      const res = Number(state.currentDetail?.indicators?.resistance || 0);
-      if (res > 0) {
-        $("calcTargetPrice").value = (res * 0.99).toFixed(2);
+      const ind = state.currentDetail?.indicators || {};
+      const res = Number(ind.resistance || 0);
+      const buyP = Number($("calcBuyPrice").value || ind.close || 0);
+      if (ind.has_overhead_resistance && res > buyP && res > 0) {
+        const target = Math.max(buyP + 0.01, Number((res * 0.99).toFixed(2)));
+        $("calcTargetPrice").value = target.toFixed(2);
         recalculateAndDrawLines({ autoApplyShares: false });
         scheduleWatchlistPlanSync();
-        toast(`已按前高压力位(${res.toFixed(2)}) × 0.99 填入目标止盈价`);
+        toast(`已按前60日真实前高(${res.toFixed(2)}) × 0.99 填入目标止盈价`);
+      } else if (res > 0) {
+        toast(`当前已接近或突破前60日高点(${res.toFixed(2)})，上方无明确历史前高，请手动设定目标价`);
       } else {
-        toast("当前标的暂无前高压力位数据");
+        toast("当前标的暂无足够前60日历史前高数据");
       }
     });
   }
   $("btnApplyRecShares").addEventListener("click", () => {
-    if (state.lastCalcResult) {
+    if (state.lastCalcResult && state.lastCalcResult.rec_shares != null) {
       $("calcShares").value = state.lastCalcResult.rec_shares;
       recalculateAndDrawLines({ autoApplyShares: false });
+      if (state.lastCalcResult.rec_shares === 0) {
+        toast("当前计划无可行手数（推荐 0 股）：请核对硬止损预算、仓位上限或可用资金");
+      }
     }
   });
 
@@ -2113,7 +2231,7 @@ function bindEvents() {
         status: nextStatus,
         sector: d.sector,
         support_price: d.indicators.support,
-        resistance_price: d.indicators.resistance,
+        resistance_price: d.indicators.resistance || 0,
         buy_plan_price: Number($("calcBuyPrice").value || d.indicators.close),
         soft_stop_price: Number($("calcSoftStop").value || 0),
         hard_stop_price: Number($("calcHardStop").value || 0),
@@ -2128,22 +2246,29 @@ function bindEvents() {
   function _openCalcBuyModal(acctType) {
     const d = state.currentDetail;
     if (!d) return;
+    const last = state.lastCalcResult || {};
     if (acctType === "real") {
-      const isRed = state.lastCalcResult?.market_blocked || state.overview?.market?.level === "red";
-      if (isRed) {
+      const isBlocked = last.market_blocked || ["red", "unconfirmed"].includes(state.overview?.market?.level);
+      if (isBlocked) {
         const ok = confirm(
-          "⚠️ 大盘红灯风控拦截提醒！\n\n当前上证指数处于【红灯防守期】，纪律禁止实盘开新仓（建议点击右侧「记入模拟盘测试」来验证打法，不冒真金白银风险）。\n\n确认仍要强行记入【实盘账本】吗？"
+          "⚠️ 大盘风控拦截提醒！\n\n当前上证指数处于【红灯防守期】或【未确认状态】，纪律禁止实盘开新仓（建议点击右侧「记入模拟盘测试」来验证打法，不冒真金白银风险）。\n\n若你是如实补录历史实盘交割，请点确定继续："
+        );
+        if (!ok) return;
+      } else if (last.rec_shares === 0 || last.executable === false) {
+        const ok = confirm(
+          `⚠️ 当前计划未通过风控校验：${last.verdict || "无可行仓位"}。\n\n软件不执行下单；若你是如实补录已成交的历史交割单，请点确定继续：`
         );
         if (!ok) return;
       }
     }
+    const sharesVal = $("calcShares").value.trim() === "" ? 0 : Number($("calcShares").value);
     openBuyModal({
       account_type: acctType,
       strategy_id: state.activeStrategyId,
       code: d.code,
       name: d.name,
       buy_price: Number($("calcBuyPrice").value || d.indicators.close),
-      shares: Number($("calcShares").value || 100),
+      shares: sharesVal,
       soft_stop: Number($("calcSoftStop").value || 0),
       hard_stop: Number($("calcHardStop").value || 0),
       target_price: Number($("calcTargetPrice").value || 0),
@@ -2163,10 +2288,16 @@ function bindEvents() {
     const d = state.currentDetail;
     const c = state.lastCalcResult;
     if (!d || !c) return;
+    const maxRiskVal = $("calcMaxRisk").value.trim() === "" ? c.max_risk_yuan : Number($("calcMaxRisk").value);
     showAiModal(`AI 交易计划挑刺 · ${d.name}(${d.code})`, () =>
       api("/api/ai/critique-plan", {
         method: "POST",
-        body: { code: d.code, ...c, buy_reason: "图表联动测算入场计划" },
+        body: {
+          code: d.code,
+          ...c,
+          max_risk_yuan: maxRiskVal,
+          buy_reason: "图表联动测算入场计划",
+        },
       })
     );
   });
@@ -2341,7 +2472,7 @@ function bindEvents() {
           },
         },
         schedule: {
-          near_alert_pct: Number($("s_near_alert_pct").value || 0.5),
+          near_alert_pct: $("s_near_alert_pct").value.trim() === "" ? 0.5 : Math.max(0, Number($("s_near_alert_pct").value)),
           intraday_poll_seconds: Math.max(15, Number($("s_poll_seconds").value || 30)),
           auto_start_monitor: $("s_auto_start_monitor").checked,
         },
@@ -2439,7 +2570,34 @@ function bindEvents() {
     if (!file) return;
     try {
       const json = JSON.parse(await file.text());
-      await api("/api/backup/import", { method: "POST", body: json });
+      const hasTrades = Object.prototype.hasOwnProperty.call(json, "trades");
+      const tradeCount = Array.isArray(json.trades) ? json.trades.length : 0;
+      const warnMsg = hasTrades
+        ? `即将导入备份，其中包含 trades 字段（共 ${tradeCount} 笔），这会用备份内容覆盖当前【实盘账本】与【模拟盘账本】的全部交易记录（脱敏备份不会清空你本机已保存的密钥/授权码）。\n\n确认继续恢复吗？`
+        : "即将导入备份（未包含 trades 字段，将保留当前实盘与模拟盘交易记录；脱敏备份不会清空本机密钥/授权码）。\n\n确认继续恢复吗？";
+      if (!confirm(warnMsg)) {
+        e.target.value = "";
+        return;
+      }
+      try {
+        await api("/api/backup/import", { method: "POST", body: json });
+      } catch (firstErr) {
+        if (String(firstErr.message || "").includes("account_type")) {
+          const choice = prompt(
+            "检测到旧版备份中的交易记录缺少账户类型（account_type），系统拒绝静默归入实盘。\n请输入要归入的账本类型：paper（模拟盘）或 real（实盘）：",
+            "paper"
+          );
+          if (!choice || !["paper", "real"].includes(choice.trim().toLowerCase())) {
+            throw new Error("已取消导入（未指定旧记录账户类型）");
+          }
+          await api("/api/backup/import", {
+            method: "POST",
+            body: { ...json, legacy_account_type: choice.trim().toLowerCase() },
+          });
+        } else {
+          throw firstErr;
+        }
+      }
       toast("备份恢复成功！");
       loadOverview();
       loadSettingsPage();

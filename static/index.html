@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.6.1</title>
+  <title>A股一体化选股与盯盘工作台 v1.6.2</title>
   <meta name="description" content="浅色清爽的个人A股选股、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.6.1" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.6.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.6.1 最新版</div>
+        <div class="brand-sub">浅色个人版 · v1.6.2 严控版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -159,9 +159,9 @@
             <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">最近一次选股精选 <span id="dashScanMeta" class="badge badge-gray">--</span></h2>
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-                <label class="filter-toggle" title="仅保留扣费盈亏比≥设定门槛 且 30天公告已确认无高危的标的">
+                <label class="filter-toggle" title="仅初筛硬止损扣费盈亏比≥门槛 且 30天公告完整核查无高危的标的；不含大盘红灯、单笔预算与仓位终审">
                   <input id="chkDashGreenOnly" type="checkbox" checked />
-                  <span>仅显示全绿达标（盈亏比≥门槛 且 无高危排雷）</span>
+                  <span>仅看盈亏比与公告初筛通过（不含大盘/预算终审）</span>
                 </label>
                 <button class="btn btn-primary btn-sm" onclick="switchPage('screener')">去策略选股调参</button>
               </div>
@@ -306,9 +306,9 @@
             <div class="card-head" style="flex-wrap:wrap">
               <h2 class="card-title">选股结果 <span id="scanResultBadge" class="badge badge-blue">--</span></h2>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                <label class="filter-toggle" title="仅保留扣费盈亏比≥设定门槛 且 30天公告已确认无高危的标的">
+                <label class="filter-toggle" title="仅初筛硬止损扣费盈亏比≥门槛 且 30天公告完整核查无高危的标的；不含大盘红灯、单笔预算与仓位终审">
                   <input id="chkScanGreenOnly" type="checkbox" checked />
-                  <span>仅显示全绿达标（盈亏比≥门槛 且 无高危排雷）</span>
+                  <span>仅看盈亏比与公告初筛通过（不含大盘/预算终审）</span>
                 </label>
                 <button id="btnBatchRiskScan" class="btn btn-sm">刷新 30 天公告排雷</button>
               </div>
@@ -509,7 +509,7 @@
                   <div id="calcVerdictText" style="font-size:14px;font-weight:700">--</div>
                 </div>
                 <div style="text-align:right">
-                  <div style="font-size:11px;color:var(--text-muted)">扣费净盈亏比 <span class="tip" data-tip="扣除双向佣金、过户费与印花税后的真实赚亏比。">?</span></div>
+                  <div style="font-size:11px;color:var(--text-muted)">硬止损扣费净比 <span class="tip" data-tip="按盘中硬止损净亏（含双向费用）精确比较，不按四舍五入展示值放行；软止损净盈亏比仅供参考。">?</span></div>
                   <div id="calcRrText" class="num" style="font-size:20px;font-weight:700">--</div>
                 </div>
               </div>
@@ -524,8 +524,8 @@
 
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
                 <div class="field">
-                  <label>最多能亏 (元)</label>
-                  <input id="calcMaxRisk" type="number" step="10" />
+                  <label>计划预算上限 (元) <span class="tip" data-tip="按盘中硬止损（含买卖双方费用）校验的计划风险预算；遇到极端跳空、跌停或无法成交时，实际亏损仍可能超出此预算。">?</span></label>
+                  <input id="calcMaxRisk" type="number" step="10" min="0" />
                 </div>
                 <div class="field">
                   <label>计划买入价</label>
@@ -540,12 +540,12 @@
                   <input id="calcHardStop" type="number" step="0.01" />
                 </div>
                 <div class="field">
-                  <label>目标止盈价 <button id="btnApplyResistanceTarget" type="button" class="btn btn-sm" style="height:20px;padding:0 6px;margin-left:auto" title="一键填入前高压力位×0.99，避免目标价画穿压力位">前高</button></label>
+                  <label>目标止盈价 <button id="btnApplyResistanceTarget" type="button" class="btn btn-sm" style="height:20px;padding:0 6px;margin-left:auto" title="一键填入前60日真实前高×0.99（若已突破则不自动伪造）">前高</button></label>
                   <input id="calcTargetPrice" type="number" step="0.01" />
                 </div>
                 <div class="field">
-                  <label>计划股数 <button id="btnApplyRecShares" class="btn btn-sm" style="height:20px;padding:0 6px;margin-left:auto">推荐</button></label>
-                  <input id="calcShares" type="number" step="100" min="100" />
+                  <label>计划股数 <button id="btnApplyRecShares" type="button" class="btn btn-sm" style="height:20px;padding:0 6px;margin-left:auto">推荐</button></label>
+                  <input id="calcShares" type="number" step="100" min="0" />
                 </div>
               </div>
 
@@ -559,7 +559,7 @@
                   <div id="mTotalFee" class="v num">--</div>
                 </div>
                 <div class="mini-metric">
-                  <div class="k">软止损净亏 / 硬止损</div>
+                  <div class="k">硬止损净亏(主控) / 软止损参考</div>
                   <div id="mSoftLoss" class="v num up">--</div>
                 </div>
                 <div class="mini-metric">
@@ -575,6 +575,8 @@
                   <div id="mRealTurnover" class="v num">--</div>
                 </div>
               </div>
+
+              <div id="calcDisclaimerBox" class="muted" style="font-size:11px;line-height:1.45;margin:-2px 0 8px"></div>
 
               <div style="display:flex;flex-direction:column;gap:8px">
                 <div style="display:flex;gap:8px">
@@ -881,7 +883,7 @@
                 </div>
               </div>
               <div style="padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-                <a class="btn" href="/api/backup/export" target="_blank">导出全部数据备份 (.json)</a>
+                <a class="btn" href="/api/backup/export" target="_blank" title="默认已脱敏，不含 API Key、邮箱授权码和 Webhook 密钥">导出脱敏备份 (.json · 不含密钥)</a>
                 <label class="btn" style="margin:0;cursor:pointer">
                   导入备份恢复
                   <input id="inputRestoreBackup" type="file" accept=".json" style="display:none" />
@@ -1055,7 +1057,7 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.6.1"></script>
-  <script src="/static/js/app.js?v=1.6.1"></script>
+  <script src="/static/js/chart.js?v=1.6.2"></script>
+  <script src="/static/js/app.js?v=1.6.2"></script>
 </body>
 </html>

@@ -16,14 +16,141 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from backend.db import BASE_DIR, STORAGE_DIR, get_settings, save_settings
+from backend.db import (
+    BASE_DIR,
+    STORAGE_DIR,
+    get_meta,
+    get_settings,
+    is_valid_cn_trading_date,
+    save_settings,
+    set_meta,
+)
 from backend.net import smart_get
+
+BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
 LOCAL_DATA_DIR = os.path.join(STORAGE_DIR, "data")
 UNIVERSE_CSV = os.path.join(STORAGE_DIR, "universe.csv")
 FUNDAMENTALS_CSV = os.path.join(STORAGE_DIR, "fundamentals_cache.csv")
 FLOAT_SHARES_CSV = os.path.join(STORAGE_DIR, "float_shares_cache.csv")
 INDEX_CSV = os.path.join(STORAGE_DIR, "sh000001.csv")
+
+
+def now_beijing() -> dt.datetime:
+    """统一返回北京时间（UTC+8，不依赖宿主机时区）"""
+    return dt.datetime.now(BJ_TZ)
+
+
+def latest_cn_trading_date(ref_date: dt.date | None = None, include_today: bool = True) -> dt.date:
+    """返回不晚于 ref_date 的最近一个有效 A 股交易日"""
+    d = ref_date or now_beijing().date()
+    if not include_today:
+        d -= dt.timedelta(days=1)
+    for _ in range(20):
+        if is_valid_cn_trading_date(d.isoformat()):
+            return d
+        d -= dt.timedelta(days=1)
+    return d
+
+
+def parse_quote_timestamp_bj(raw_time: str) -> dt.datetime | None:
+    """解析腾讯行情时间戳（YYYYMMDDHHMMSS 或 YYYY-MM-DD HH:MM:SS）为北京时间 datetime"""
+    s = "".join(ch for ch in str(raw_time or "").strip() if ch.isdigit())
+    if len(s) >= 14:
+        try:
+            return dt.datetime(
+                int(s[0:4]),
+                int(s[4:6]),
+                int(s[6:8]),
+                int(s[8:10]),
+                int(s[10:12]),
+                int(s[12:14]),
+                tzinfo=BJ_TZ,
+            )
+        except Exception:
+            return None
+    return None
+
+
+def is_quote_fresh_for_live(
+    q: dict | None,
+    now_bj: dt.datetime | None = None,
+    max_stale_seconds: int = 300,
+    allow_post_close: bool = False,
+) -> tuple[bool, str]:
+    """严格核验实时报价是否可用于实盘/盘中风控判断。
+    核查：is_live=True、is_demo!=True、价格>0、完整北京时间时间戳、交易日一致、非未来时间、盘中非冻结过期。
+    """
+    if not isinstance(q, dict):
+        return False, "缺少报价数据"
+    if q.get("is_demo"):
+        return False, "演示报价不可用于实盘判断"
+    if q.get("is_live") is not True:
+        return False, "非实时降级报价（可能为断网旧收盘价）"
+    price = float(q.get("price") or 0.0)
+    if price <= 0:
+        return False, "报价价格无效"
+
+    now_dt = now_bj or now_beijing()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=BJ_TZ)
+    q_dt = parse_quote_timestamp_bj(q.get("time", ""))
+    if q_dt is None:
+        return False, "报价缺少完整时间戳"
+
+    # Reject timestamps in the future (> 2 minutes clock skew)
+    if (q_dt - now_dt).total_seconds() > 120:
+        return False, f"报价时间戳晚于当前北京时间（{q_dt.strftime('%H:%M:%S')}）"
+
+    today_d = now_dt.date()
+    if not is_valid_cn_trading_date(today_d.isoformat()):
+        return False, "非交易日，不视作盘中实时报价"
+
+    if q_dt.date() != today_d:
+        return False, f"报价日期({q_dt.date().isoformat()})非当日({today_d.isoformat()})"
+
+    # Active continuous trading session staleness check (09:30-11:30, 13:00-15:00)
+    hm_now = now_dt.hour * 60 + now_dt.minute
+    hm_q = q_dt.hour * 60 + q_dt.minute
+
+    # Before 09:15 no valid auction/live quote
+    if hm_now < 9 * 60 + 15:
+        return False, "早于 09:15 竞价时段"
+
+    # During morning session (09:30 - 11:30)
+    if 9 * 60 + 30 <= hm_now <= 11 * 60 + 30:
+        age = (now_dt - q_dt).total_seconds()
+        if age > max_stale_seconds:
+            return False, f"盘中报价冻结超 {int(age)} 秒（停留于 {q_dt.strftime('%H:%M:%S')}）"
+        return True, "ok"
+
+    # Lunch break (11:30 - 13:00): quote must be from late morning (>= 11:25)
+    if 11 * 60 + 30 < hm_now < 13 * 60:
+        if hm_q >= 11 * 60 + 25:
+            return True, "ok"
+        return False, f"午休期间报价停留在 {q_dt.strftime('%H:%M:%S')}（过旧）"
+
+    # Afternoon session (13:00 - 15:00)
+    if 13 * 60 <= hm_now <= 15 * 60:
+        # First 5 minutes after 13:00 open allow 11:29-11:30 quote while feed warms up
+        if hm_now <= 13 * 60 + 5 and hm_q >= 11 * 60 + 25:
+            return True, "ok"
+        age = (now_dt - q_dt).total_seconds()
+        if age > max_stale_seconds:
+            return False, f"盘中报价冻结超 {int(age)} 秒（停留于 {q_dt.strftime('%H:%M:%S')}）"
+        return True, "ok"
+
+    # Post-close (>= 15:00): only valid if allow_post_close and quote >= 14:57
+    if hm_now > 15 * 60:
+        if allow_post_close and hm_q >= 14 * 60 + 57:
+            return True, "ok"
+        return False, "已收盘（非盘中连续交易报价）"
+
+    # Call auction 09:15 - 09:30
+    age = (now_dt - q_dt).total_seconds()
+    if age > max_stale_seconds:
+        return False, f"竞价报价已过期（{q_dt.strftime('%H:%M:%S')}）"
+    return True, "ok"
 
 UPDATE_STATE = {
     "running": False,
@@ -269,11 +396,12 @@ def _read_csv_bars(path: str) -> list[dict]:
                 l = float(r.get("low") or r.get("最低") or 0)
                 c = float(r.get("close") or r.get("收盘") or 0)
                 v = float(r.get("volume") or r.get("成交量") or 0)
-                a = float(r.get("amount") or r.get("成交额") or 0)
-                if a <= 0 and v > 0 and c > 0:
-                    a = v * c * 100.0 if v < 1e7 else v * c
-                t = float(r.get("turnover") or r.get("换手率") or 0)
-                if d_str and c > 0 and v > 0:
+                raw_a = _parse_optional_float(r.get("amount") if "amount" in r else r.get("成交额"))
+                est_flag = str(r.get("amount_estimated") or "").strip().lower() in ("1", "true", "yes")
+                a = round(raw_a, 2) if (raw_a is not None and raw_a > 0 and not est_flag) else None
+                raw_t = _parse_optional_float(r.get("turnover") if "turnover" in r else r.get("换手率"))
+                t = round(raw_t, 2) if (raw_t is not None and raw_t > 0) else None
+                if d_str and c > 0 and v >= 0:
                     bars.append(
                         {
                             "date": d_str,
@@ -282,8 +410,9 @@ def _read_csv_bars(path: str) -> list[dict]:
                             "low": round(l, 2),
                             "close": round(c, 2),
                             "volume": int(v),
-                            "amount": round(a, 2),
-                            "turnover": round(t, 2),
+                            "amount": a,
+                            "amount_estimated": a is None,
+                            "turnover": t,
                         }
                     )
             except Exception:
@@ -310,10 +439,50 @@ def _cache_set(key: str, val: object):
     return val
 
 
-def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
-    cached = _cache_get("idx_sh000001", ttl=300.0)
-    if cached is not None:
-        return cached
+def fetch_tencent_index_quote() -> dict | None:
+    """获取上证指数实时盘中快照（sh000001），含完整北京时间时间戳"""
+    url = "https://qt.gtimg.cn/q=sh000001"
+    try:
+        txt = _http_get(url, timeout=4.5, encoding="gbk")
+        for line in txt.strip().splitlines():
+            if '="' not in line:
+                continue
+            body = line.split('="', 1)[1].rstrip('";')
+            parts = body.split("~")
+            if len(parts) < 38:
+                continue
+            price = _parse_optional_float(parts[3]) or 0.0
+            prev_close = _parse_optional_float(parts[4]) or 0.0
+            open_p = _parse_optional_float(parts[5]) or price
+            high_p = _parse_optional_float(parts[33]) or price
+            low_p = _parse_optional_float(parts[34]) or price
+            vol_hand = _parse_optional_float(parts[6]) or 0.0
+            amt_wan = _parse_optional_float(parts[37]) or 0.0
+            if price > 500:
+                return {
+                    "code": "000001",
+                    "name": parts[1] or "上证指数",
+                    "price": round(price, 2),
+                    "prev_close": round(prev_close, 2),
+                    "open": round(open_p, 2),
+                    "high": round(high_p, 2),
+                    "low": round(low_p, 2),
+                    "volume": int(vol_hand * 100),
+                    "amount": round(amt_wan * 10000.0, 2) if amt_wan > 0 else None,
+                    "is_live": True,
+                    "is_demo": False,
+                    "time": parts[30] if len(parts) > 30 else "",
+                }
+    except Exception:
+        pass
+    return None
+
+
+def fetch_tencent_index_bars(count: int = 140, bypass_cache: bool = False) -> list[dict]:
+    if not bypass_cache:
+        cached = _cache_get("idx_sh000001", ttl=300.0)
+        if cached is not None:
+            return cached
     url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param=sh000001,day,,,{count},qfq"
     for attempt in range(2):
         try:
@@ -334,8 +503,9 @@ def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
                             "high": round(float(x[3]), 2),
                             "low": round(float(x[4]), 2),
                             "volume": int(float(x[5]) * 100),
-                            "amount": round(amt_wan * 10000.0, 2) if amt_wan else 0.0,
-                            "turnover": round(turn, 2) if turn else 0.0,
+                            "amount": round(amt_wan * 10000.0, 2) if (amt_wan and amt_wan > 0) else None,
+                            "amount_estimated": not (amt_wan and amt_wan > 0),
+                            "turnover": round(turn, 2) if (turn and turn > 0) else None,
                         }
                     )
             if len(bars) >= 60:
@@ -357,8 +527,9 @@ def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
                     "high": round(float(x["high"]), 2),
                     "low": round(float(x["low"]), 2),
                     "volume": int(float(x.get("volume") or 0)),
-                    "amount": 0.0,
-                    "turnover": 0.0,
+                    "amount": None,
+                    "amount_estimated": True,
+                    "turnover": None,
                 }
                 for x in arr
                 if x.get("day")
@@ -370,24 +541,253 @@ def fetch_tencent_index_bars(count: int = 140) -> list[dict]:
     return []
 
 
-def load_index_bars() -> tuple[list[dict], bool]:
-    """加载上证指数日线；优先本地CSV -> 在线腾讯 -> 离线演示（自动校验点位 > 500 防止误存个股）"""
+def load_index_bars_with_status(
+    now_bj: dt.datetime | None = None,
+    allow_live_fetch: bool = True,
+) -> tuple[list[dict], bool, dict]:
+    """加载上证指数日线并严格区分新鲜度状态：
+    freshness:
+      - 'confirmed_close': 已确认最近完整交易日收盘数据（非交易日/开盘前含上交易日收盘，收盘后含当日确认收盘）
+      - 'intraday_live': 交易日盘中实时快照合并（当日只计入一次，用于盘中观察，15:00前不算收盘确认）
+      - 'prev_close': 仅含前一交易日收盘（盘中实时未拉通时不可当作当日站稳均线证明）
+      - 'stale': 本地缓存日期落后于最近应有收盘交易日，且在线刷新失败
+      - 'demo': 本地与在线均失败，仅离线演示数据（严禁参与实盘判定）
+    """
+    now_dt = now_bj or now_beijing()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=BJ_TZ)
+    today_d = now_dt.date()
+    today_str = today_d.isoformat()
+    today_is_trading = is_valid_cn_trading_date(today_str)
+    hm = now_dt.hour * 60 + now_dt.minute
+    is_intraday_window = today_is_trading and (9 * 60 + 15 <= hm < 15 * 60 + 5)
+    is_post_close_today = today_is_trading and (hm >= 15 * 60 + 5)
+
+    # Expected latest finalized trading close date
+    if is_post_close_today:
+        expected_close_date = today_d
+    elif today_is_trading:
+        expected_close_date = latest_cn_trading_date(today_d, include_today=False)
+    else:
+        expected_close_date = latest_cn_trading_date(today_d, include_today=True)
+    expected_close_str = expected_close_date.isoformat()
+
+    bars: list[dict] = []
+    source = "none"
     for p in (
         INDEX_CSV,
         os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "sh000001.csv"),
     ):
         if os.path.exists(p):
-            bars = _read_csv_bars(p)
-            if len(bars) >= 60 and bars[-1]["close"] > 500:
-                return bars, False
-    live = fetch_tencent_index_bars(140)
-    if live and live[-1]["close"] > 500:
-        try:
-            _save_bars_csv(INDEX_CSV, live)
-        except Exception:
-            pass
-        return live, False
-    return _generate_demo_index(120), True
+            cand = _read_csv_bars(p)
+            if len(cand) >= 60 and cand[-1]["close"] > 500:
+                bars = cand
+                source = "local_csv"
+                break
+
+    finalized_idx_date = str(get_meta("index_finalized_date", "") or "")
+
+    # Determine if local CSV needs online refresh
+    need_online = not bars
+    if bars:
+        last_d = bars[-1]["date"]
+        if last_d < expected_close_str:
+            need_online = True
+        elif is_post_close_today and last_d == today_str and finalized_idx_date != today_str:
+            # Today's bar might have been saved intraday before 15:05; re-confirm final close
+            need_online = True
+
+    if need_online and allow_live_fetch:
+        live_bars = fetch_tencent_index_bars(140, bypass_cache=is_post_close_today)
+        if live_bars and len(live_bars) >= 60 and live_bars[-1]["close"] > 500:
+            bars = live_bars
+            source = "online_daily"
+            try:
+                _save_bars_csv(INDEX_CSV, live_bars)
+                if is_post_close_today and live_bars[-1]["date"] == today_str:
+                    set_meta("index_finalized_date", today_str)
+                    finalized_idx_date = today_str
+            except Exception:
+                pass
+
+    if not bars:
+        return (
+            _generate_demo_index(120),
+            True,
+            {
+                "freshness": "demo",
+                "is_confirmed": False,
+                "is_intraday": False,
+                "expected_close_date": expected_close_str,
+                "actual_date": "",
+                "source": "demo",
+                "reason": "本地与在线上证指数均不可用，当前仅演示数据（禁止实盘开新仓）",
+            },
+        )
+
+    # Separate prior finalized bars vs any partial today bar
+    hist_bars = [b for b in bars if b["date"] < today_str]
+    today_bar_in_csv = next((b for b in bars if b["date"] == today_str), None)
+
+    # Case 1: Trading day intraday (09:15 - 15:05) -> merge live quote ONCE on top of prior closes
+    if is_intraday_window:
+        if allow_live_fetch:
+            iq = fetch_tencent_index_quote()
+            q_ok, q_reason = is_quote_fresh_for_live(iq, now_bj=now_dt, max_stale_seconds=300)
+            if q_ok and iq and len(hist_bars) >= 59 and hist_bars[-1]["date"] >= expected_close_str:
+                merged_bars = hist_bars + [
+                    {
+                        "date": today_str,
+                        "open": iq["open"],
+                        "high": iq["high"],
+                        "low": iq["low"],
+                        "close": iq["price"],
+                        "volume": iq["volume"],
+                        "amount": iq["amount"],
+                        "amount_estimated": iq["amount"] is None,
+                        "turnover": None,
+                    }
+                ]
+                return (
+                    merged_bars,
+                    False,
+                    {
+                        "freshness": "intraday_live",
+                        "is_confirmed": False,
+                        "is_intraday": True,
+                        "expected_close_date": expected_close_str,
+                        "actual_date": today_str,
+                        "quote_time": iq.get("time", ""),
+                        "source": "live_quote",
+                        "reason": "当日盘中实时指数（仅作盘中观察，最终需以 15:00 后收盘确认为准）",
+                    },
+                )
+        # Live quote unavailable during trading hours: check if prior close is fresh
+        if hist_bars and hist_bars[-1]["date"] >= expected_close_str:
+            return (
+                hist_bars,
+                False,
+                {
+                    "freshness": "prev_close",
+                    "is_confirmed": False,
+                    "is_intraday": False,
+                    "expected_close_date": expected_close_str,
+                    "actual_date": hist_bars[-1]["date"],
+                    "source": source,
+                    "reason": f"盘中实时指数未获取，当前仅为上一交易日({hist_bars[-1]['date']})收盘，不可作为当日开仓依据",
+                },
+            )
+        return (
+            bars,
+            False,
+            {
+                "freshness": "stale",
+                "is_confirmed": False,
+                "is_intraday": False,
+                "expected_close_date": expected_close_str,
+                "actual_date": bars[-1]["date"],
+                "source": source,
+                "reason": f"上证指数缓存过期（停留在 {bars[-1]['date']}，应至少更新至 {expected_close_str}）",
+            },
+        )
+
+    # Case 2: Post-close on a trading day (>= 15:05)
+    if is_post_close_today:
+        if today_bar_in_csv and (source == "online_daily" or finalized_idx_date == today_str):
+            return (
+                bars,
+                False,
+                {
+                    "freshness": "confirmed_close",
+                    "is_confirmed": True,
+                    "is_intraday": False,
+                    "expected_close_date": expected_close_str,
+                    "actual_date": today_str,
+                    "source": source,
+                    "reason": f"已确认当日({today_str})收盘指数",
+                },
+            )
+        # Try live post-close snapshot if daily kline endpoint hasn't settled yet
+        if allow_live_fetch:
+            iq = fetch_tencent_index_quote()
+            q_ok, _ = is_quote_fresh_for_live(iq, now_bj=now_dt, allow_post_close=True)
+            if q_ok and iq and len(hist_bars) >= 59 and hist_bars[-1]["date"] >= latest_cn_trading_date(today_d, include_today=False).isoformat():
+                merged_bars = hist_bars + [
+                    {
+                        "date": today_str,
+                        "open": iq["open"],
+                        "high": iq["high"],
+                        "low": iq["low"],
+                        "close": iq["price"],
+                        "volume": iq["volume"],
+                        "amount": iq["amount"],
+                        "amount_estimated": iq["amount"] is None,
+                        "turnover": None,
+                    }
+                ]
+                return (
+                    merged_bars,
+                    False,
+                    {
+                        "freshness": "confirmed_close",
+                        "is_confirmed": True,
+                        "is_intraday": False,
+                        "expected_close_date": expected_close_str,
+                        "actual_date": today_str,
+                        "quote_time": iq.get("time", ""),
+                        "source": "live_post_close",
+                        "reason": f"已确认当日({today_str})收盘后指数快照",
+                    },
+                )
+        return (
+            bars,
+            False,
+            {
+                "freshness": "stale",
+                "is_confirmed": False,
+                "is_intraday": False,
+                "expected_close_date": expected_close_str,
+                "actual_date": bars[-1]["date"],
+                "source": source,
+                "reason": f"尚未获取到今日({today_str})收盘后确认指数（本地仅至 {bars[-1]['date']}）",
+            },
+        )
+
+    # Case 3: Non-trading day or pre-open (< 09:15 on trading day) -> check against latest complete trading day
+    final_bars = hist_bars if (today_is_trading and len(hist_bars) >= 60) else bars
+    if final_bars and final_bars[-1]["date"] >= expected_close_str:
+        return (
+            final_bars,
+            False,
+            {
+                "freshness": "confirmed_close",
+                "is_confirmed": True,
+                "is_intraday": False,
+                "expected_close_date": expected_close_str,
+                "actual_date": final_bars[-1]["date"],
+                "source": source,
+                "reason": f"最近完整交易日({final_bars[-1]['date']})确认收盘",
+            },
+        )
+    return (
+        final_bars,
+        False,
+        {
+            "freshness": "stale",
+            "is_confirmed": False,
+            "is_intraday": False,
+            "expected_close_date": expected_close_str,
+            "actual_date": final_bars[-1]["date"] if final_bars else "",
+            "source": source,
+            "reason": f"上证指数缓存过期（停留在 {final_bars[-1]['date'] if final_bars else '无'}，应更新至 {expected_close_str}）",
+        },
+    )
+
+
+def load_index_bars() -> tuple[list[dict], bool]:
+    """兼容旧调用签名，返回 (bars, is_demo)"""
+    bars, is_demo, _ = load_index_bars_with_status()
+    return bars, is_demo
 
 
 def load_universe_map() -> dict[str, dict]:
@@ -433,28 +833,47 @@ def _parse_optional_float(val) -> float | None:
 
 
 def load_fundamentals_map() -> dict[str, dict]:
-    """读取季度基本面缓存 {code: {ocf, deduct_yoy, pe, sector}}。
-    绝不向真实模式混入演示股假数据，缺失字段保留为 None（绝不伪造 0.0）。
+    """读取季度基本面缓存 {code: {ocf, deduct_yoy, deduct_verified, deduct_profit, net_profit_yoy, roe, report_date, sector}}。
+    严格遵守 3-B 规则：
+    - 仅当 CSV 具备 v2 已核验标记（deduct_verified == '1'）时才读取 deduct_yoy（真实扣非归母净利润同比）。
+    - 旧版 CSV（存的是归母净利同比 SJLTZ）绝不可仅改列名沿用，deduct_yoy 一律置 None 并标 deduct_verified=False。
+    - 绝不向真实模式混入演示股假数据。
     """
     out = {}
     if os.path.exists(FUNDAMENTALS_CSV):
         with open(FUNDAMENTALS_CSV, "r", encoding="utf-8", errors="ignore") as f:
-            for r in csv.DictReader(f):
+            reader = csv.DictReader(f)
+            fields = set(reader.fieldnames or [])
+            has_v2_schema = "deduct_verified" in fields
+            for r in reader:
                 code = str(r.get("code", "")).zfill(6)
-                if code:
-                    out[code] = {
-                        "ocf": _parse_optional_float(r.get("ocf")),
-                        "deduct_yoy": _parse_optional_float(r.get("deduct_yoy")),
-                        "pe": _parse_optional_float(r.get("pe")),
-                        "sector": (r.get("sector") or "").strip() or "沪深主板",
-                    }
+                if not code:
+                    continue
+                verified = has_v2_schema and str(r.get("deduct_verified") or "").strip() == "1"
+                deduct_yoy = _parse_optional_float(r.get("deduct_yoy")) if verified else None
+                net_profit_yoy = _parse_optional_float(r.get("net_profit_yoy")) if has_v2_schema else _parse_optional_float(r.get("deduct_yoy"))
+                roe_val = _parse_optional_float(r.get("roe")) if "roe" in fields else _parse_optional_float(r.get("pe"))
+                out[code] = {
+                    "ocf": _parse_optional_float(r.get("ocf")),
+                    "deduct_yoy": deduct_yoy,
+                    "deduct_verified": verified,
+                    "deduct_profit": _parse_optional_float(r.get("deduct_profit")) if has_v2_schema else None,
+                    "net_profit_yoy": net_profit_yoy,
+                    "roe": roe_val,
+                    "report_date": (r.get("report_date") or "").strip(),
+                    "sector": (r.get("sector") or "").strip() or "沪深主板",
+                }
         return out
     if is_demo_mode():
         for s in DEMO_STOCKS:
             out[s["code"]] = {
                 "ocf": s["ocf"],
                 "deduct_yoy": s["deduct_yoy"],
-                "pe": 18.5,
+                "deduct_verified": True,
+                "deduct_profit": None,
+                "net_profit_yoy": s["deduct_yoy"],
+                "roe": 15.0,
+                "report_date": "演示样例",
                 "sector": s["sector"],
             }
     return out
@@ -595,7 +1014,7 @@ def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
 
 
 def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
-    """二级日线兜底源：新浪财经免费日线接口（当腾讯接口偶发限流时自动顶上）"""
+    """二级日线兜底源：新浪财经免费日线接口（不含真实成交额与换手率，明确标记 amount=None, amount_estimated=True）"""
     c = str(code).zfill(6)
     sym = f"{get_code_exchange(c)}{c}"
     url = f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={sym}&scale=240&ma=no&datalen={count}"
@@ -622,8 +1041,9 @@ def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
                     "high": round(hi, 2),
                     "low": round(lo, 2),
                     "volume": vol,
-                    "amount": round(vol * cl, 2),
-                    "turnover": 0.0,
+                    "amount": None,
+                    "amount_estimated": True,
+                    "turnover": None,
                 }
             )
         return bars
@@ -631,13 +1051,19 @@ def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
         return []
 
 
-def fetch_tencent_daily_bars(code: str, count: int = 120, allow_sina_fallback: bool = True) -> list[dict]:
-    """直连腾讯新版 newfqkline 免费前复权日线接口（含真实换手率与成交额），自动重试并支持新浪兜底"""
+def fetch_tencent_daily_bars(
+    code: str,
+    count: int = 120,
+    allow_sina_fallback: bool = True,
+    bypass_cache: bool = False,
+) -> list[dict]:
+    """直连腾讯新版 newfqkline 免费前复权日线接口（含真实换手率与成交额），缺原始成交额时严禁按收盘价伪造"""
     c = str(code).zfill(6)
     cache_key = f"day_{c}_{count}"
-    cached = _cache_get(cache_key, ttl=300.0)
-    if cached is not None:
-        return cached
+    if not bypass_cache:
+        cached = _cache_get(cache_key, ttl=300.0)
+        if cached is not None:
+            return cached
     sym = f"{get_code_exchange(c)}{c}"
     url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={sym},day,,,{count},qfq"
     for attempt in range(2):
@@ -652,6 +1078,7 @@ def fetch_tencent_daily_bars(code: str, count: int = 120, allow_sina_fallback: b
                     o, cl, hi, lo, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
                     turn = _parse_optional_float(item[7]) if len(item) > 7 else None
                     amt_wan = _parse_optional_float(item[8]) if len(item) > 8 else None
+                    has_real_amt = amt_wan is not None and amt_wan > 0
                     bars.append(
                         {
                             "date": str(item[0])[:10],
@@ -660,8 +1087,9 @@ def fetch_tencent_daily_bars(code: str, count: int = 120, allow_sina_fallback: b
                             "high": round(hi, 2),
                             "low": round(lo, 2),
                             "volume": int(vol * 100),
-                            "amount": round(amt_wan * 10000.0, 2) if (amt_wan and amt_wan > 0) else round(vol * 100 * cl, 2),
-                            "turnover": round(turn, 2) if (turn and turn > 0) else 0.0,
+                            "amount": round(amt_wan * 10000.0, 2) if has_real_amt else None,
+                            "amount_estimated": not has_real_amt,
+                            "turnover": round(turn, 2) if (turn is not None and turn > 0) else None,
                         }
                     )
             if bars:
@@ -1180,6 +1608,7 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
         prev = bars[-2] if len(bars) >= 2 else last
         chg = round(last["close"] - prev["close"], 2)
         chg_pct = round((last["close"] / prev["close"] - 1) * 100, 2) if prev["close"] > 0 else 0.0
+        amt_val = last.get("amount")
         quote = {
             "code": c,
             "name": load_universe_map().get(c, {}).get("name", c),
@@ -1192,8 +1621,8 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
             "chg_pct": chg_pct,
             "volume": last["volume"],
             "vol_hand": int(last["volume"] / 100),
-            "amount": last["amount"],
-            "amount_yi": round(last["amount"] / 1e8, 2),
+            "amount": amt_val,
+            "amount_yi": round(amt_val / 1e8, 2) if (amt_val is not None and amt_val > 0) else None,
             "turnover": last.get("turnover") or None,
             "v_ratio": None,
             "pe_ttm": None,
@@ -1218,7 +1647,11 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
 
 
 def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = False) -> dict:
-    """抓取个股近30天公告标题并用风险关键词初筛（统一缓存接口：status 为 risk | clean | error，严禁将拉取失败误判为无高危）"""
+    """抓取个股近 N 天完整窗口公告标题并用风险关键词初筛。
+    - 完整翻页直至超出日期窗口或拉满 total_hits（含去重、重复页检测、页数安全上限）。
+    - 任一页失败、结构异常或未翻完时绝不判 clean：已命中风险标 risk_incomplete，未命中标 incomplete/error。
+    - 返回全部窗口内公告明细（风险命中项置顶可追溯，不截断丢弃第 26+ 条）。
+    """
     c = str(code).zfill(6)
     cache_key = f"ann_{c}_{days}"
     if not force_refresh:
@@ -1227,59 +1660,128 @@ def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = 
             return cached
 
     risk_keywords = ["减持", "立案", "处罚", "警示函", "预亏", "亏损", "诉讼", "仲裁", "停牌", "退市", "质押", "解禁", "问询函"]
-    items = []
-    live = False
-    error_msg = ""
-    url = (
-        "https://np-anotice-stock.eastmoney.com/api/security/ann"
-        f"?sr=-1&page_size=30&page_index=1&ann_type=A&stock_list={c}&f_node=0&s_node=0"
-    )
-    for attempt in range(2):
-        try:
-            txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/")
-            obj = json.loads(txt)
-            data_node = obj.get("data") if isinstance(obj, dict) else None
-            raw_list = data_node.get("list") if isinstance(data_node, dict) else None
-            if not isinstance(raw_list, list):
-                raise ValueError("公告接口返回结构异常")
-            cutoff = (dt.date.today() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
-            items = []
-            for row in raw_list:
-                title = str(row.get("title") or "").strip()
-                ndate = str(row.get("notice_date") or "")[:10]
-                if ndate and ndate < cutoff:
-                    continue
-                hits = [kw for kw in risk_keywords if kw in title]
-                items.append({"date": ndate, "title": title, "risk_hits": hits})
-            live = True
-            error_msg = ""
-            break
-        except Exception as e:
-            error_msg = str(e)
-            if attempt == 0:
-                time.sleep(0.4)
+    cutoff = (now_beijing().date() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
 
+    page_size = 30
+    max_pages = 12
+    seen_keys: set[tuple[str, str]] = set()
+    items: list[dict] = []
+    live = False
+    complete = False
+    incomplete_reason = ""
+    error_msg = ""
+    pages_fetched = 0
+    total_hits_reported: int | None = None
+
+    for page_idx in range(1, max_pages + 1):
+        url = (
+            "https://np-anotice-stock.eastmoney.com/api/security/ann"
+            f"?sr=-1&page_size={page_size}&page_index={page_idx}&ann_type=A&stock_list={c}&f_node=0&s_node=0"
+        )
+        page_ok = False
+        raw_list = None
+        for attempt in range(2):
+            try:
+                txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/")
+                obj = json.loads(txt)
+                data_node = obj.get("data") if isinstance(obj, dict) else None
+                rl = data_node.get("list") if isinstance(data_node, dict) else None
+                if not isinstance(rl, list):
+                    raise ValueError("公告接口返回结构异常")
+                th = data_node.get("total_hits")
+                if isinstance(th, (int, float)):
+                    total_hits_reported = int(th)
+                raw_list = rl
+                page_ok = True
+                error_msg = ""
+                break
+            except Exception as e:
+                error_msg = str(e)
+                if attempt == 0:
+                    time.sleep(0.35)
+
+        if not page_ok or raw_list is None:
+            incomplete_reason = f"第 {page_idx} 页公告拉取失败：{error_msg}"
+            break
+
+        live = True
+        pages_fetched += 1
+
+        if not raw_list:
+            complete = True
+            break
+
+        added_this_page = 0
+        reached_before_cutoff = False
+        for row in raw_list:
+            title = str(row.get("title") or "").strip()
+            ndate = str(row.get("notice_date") or "")[:10]
+            if ndate and ndate < cutoff:
+                reached_before_cutoff = True
+                continue
+            key = (ndate, title)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            hits = [kw for kw in risk_keywords if kw in title]
+            items.append({"date": ndate, "title": title, "risk_hits": hits})
+            added_this_page += 1
+
+        if reached_before_cutoff:
+            complete = True
+            break
+
+        # Duplicate page guard MUST run before total_hits/page_size completion check:
+        # if server repeats identical items while still inside cutoff, we cannot confirm completeness!
+        if added_this_page == 0:
+            incomplete_reason = f"第 {page_idx} 页返回重复公告，无法确认窗口是否完整"
+            break
+
+        if len(raw_list) < page_size:
+            complete = True
+            break
+
+        if total_hits_reported is not None and page_idx * page_size >= total_hits_reported:
+            complete = True
+            break
+
+        if page_idx == max_pages:
+            incomplete_reason = f"近 {days} 天公告超过 {max_pages * page_size} 条上限，未翻完"
+
+    # Sort risk hits to top for instant visibility while keeping full window items intact
     risk_items = [it for it in items if it["risk_hits"]]
+    normal_items = [it for it in items if not it["risk_hits"]]
+    ordered_items = risk_items + normal_items
+
     if not live:
         status = "error"
+    elif risk_items and not complete:
+        status = "risk_incomplete"
     elif risk_items:
         status = "risk"
+    elif not complete:
+        status = "incomplete"
     else:
         status = "clean"
 
     result = {
         "code": c,
         "days": days,
+        "cutoff_date": cutoff,
         "live": live,
+        "complete": complete,
+        "pages_fetched": pages_fetched,
         "status": status,
-        "error_msg": error_msg,
+        "error_msg": incomplete_reason or error_msg,
         "total": len(items),
         "risk_count": len(risk_items),
         "has_risk": len(risk_items) > 0,
-        "items": items[:25],
+        "risk_items": risk_items,
+        "items": ordered_items,
+        "note": "公告排雷基于标题关键词初筛，未解析 PDF 正文；高危或未完整拉取项请结合券商/巨潮原文人工复核。",
         "fetched_at": dt.datetime.now().strftime("%H:%M:%S"),
     }
-    if live:
+    if live and complete:
         _cache_set(cache_key, result)
     return result
 
@@ -1294,14 +1796,34 @@ def _save_bars_csv(path: str, bars: list[dict]):
         existing[b["date"]] = b
     merged = sorted(existing.values(), key=lambda x: x["date"])
     with open(path, "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=["date", "open", "high", "low", "close", "volume", "amount", "turnover"])
+        w = csv.DictWriter(
+            f,
+            fieldnames=["date", "open", "high", "low", "close", "volume", "amount", "turnover", "amount_estimated"],
+            extrasaction="ignore",
+        )
         w.writeheader()
         for b in merged:
-            w.writerow(b)
+            row = {
+                "date": b["date"],
+                "open": b["open"],
+                "high": b["high"],
+                "low": b["low"],
+                "close": b["close"],
+                "volume": b["volume"],
+                "amount": "" if b.get("amount") is None else b["amount"],
+                "turnover": "" if b.get("turnover") is None else b["turnover"],
+                "amount_estimated": "1" if (b.get("amount_estimated") or b.get("amount") is None) else "0",
+            }
+            w.writerow(row)
 
 
 def start_full_data_update(scope: str = "watchlist") -> dict:
-    """后台异步更新行情（scope='watchlist' 极速更新自选/演示池；scope='all' 更新全主板）"""
+    """后台异步更新行情（scope='watchlist' 极速更新自选/演示池；scope='all' 更新全主板）。
+    v1.6.2:
+    - 显式更新一律绕过 5 分钟内存缓存（bypass_cache=True）。
+    - 仅当某股当日日线是在北京时间 15:05 收盘后确认落盘并记录于 finalized_dates 时才在下次全量更新中跳过，
+      避免盘中拉取的未收盘日线被收盘后增量跳过。
+    """
     with _UPDATE_LOCK:
         if UPDATE_STATE["running"]:
             return dict(UPDATE_STATE)
@@ -1321,13 +1843,19 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
 
     def _worker():
         try:
-            # 1. Update SH index (strictly sh000001, never sz000001)
+            now_bj = now_beijing()
+            today_str = now_bj.date().isoformat()
+            is_post_close_today = is_valid_cn_trading_date(today_str) and (now_bj.hour * 60 + now_bj.minute >= 15 * 60 + 5)
+
+            # 1. Update SH index (strictly sh000001, bypassing 5-min cache)
             UPDATE_STATE["stage"] = "index"
             UPDATE_STATE["message"] = "正在更新上证指数日线..."
             _MEM_CACHE.pop("idx_sh000001", None)
-            idx_bars = fetch_tencent_index_bars(160)
+            idx_bars = fetch_tencent_index_bars(160, bypass_cache=True)
             if idx_bars and idx_bars[-1]["close"] > 500:
                 _save_bars_csv(INDEX_CSV, idx_bars)
+                if is_post_close_today and idx_bars[-1]["date"] == today_str:
+                    set_meta("index_finalized_date", today_str)
 
             latest_idx_date = idx_bars[-1]["date"] if (idx_bars and idx_bars[-1].get("date")) else ""
             if not latest_idx_date:
@@ -1339,52 +1867,13 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
             codes = []
             if scope == "all":
                 UPDATE_STATE["stage"] = "universe"
-                UPDATE_STATE["message"] = "正在获取全沪深主板股票名单与季报..."
+                UPDATE_STATE["message"] = "正在获取全沪深主板股票名单..."
                 u_map = load_universe_map()
                 if len(u_map) < 100:
-                    merged, _ = _sync_mainboard_from_datacenter()
-                    if merged:
-                        os.makedirs(STORAGE_DIR, exist_ok=True)
-                        with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
-                            w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
-                            w.writeheader()
-                            for item in merged.values():
-                                w.writerow({k: item[k] for k in ("code", "name", "ex", "sector")})
-                        with open(FUNDAMENTALS_CSV, "w", encoding="utf-8", newline="") as f:
-                            w = csv.DictWriter(f, fieldnames=["code", "ocf", "deduct_yoy", "pe", "sector"])
-                            w.writeheader()
-                            for item in merged.values():
-                                w.writerow({k: item[k] for k in ("code", "ocf", "deduct_yoy", "pe", "sector")})
-                        u_map = {c: {k: v[k] for k in ("code", "name", "ex", "sector")} for c, v in merged.items()}
-                    else:
-                        try:
-                            os.environ["NO_PROXY"] = "localhost,127.0.0.1,.sse.com.cn,.szse.cn,.eastmoney.com,.gtimg.cn,.sinajs.cn"
-                            os.environ["no_proxy"] = os.environ["NO_PROXY"]
-                            import akshare as ak
-
-                            sh = ak.stock_info_sh_name_code(symbol="主板A股")
-                            sz = ak.stock_info_sz_name_code(symbol="A股列表")
-                            sz = sz[sz["板块"] == "主板"]
-                            rows = []
-                            for _, r in sh.iterrows():
-                                nm = str(r["证券简称"])
-                                code_s = str(r["证券代码"]).zfill(6)
-                                if _is_mainboard_ashare(code_s) and "ST" not in nm and "退" not in nm:
-                                    rows.append({"code": code_s, "name": nm, "ex": "sh", "sector": "沪市主板"})
-                            for _, r in sz.iterrows():
-                                nm = str(r["A股简称"])
-                                code_s = str(r["A股代码"]).zfill(6)
-                                if _is_mainboard_ashare(code_s) and "ST" not in nm and "退" not in nm:
-                                    rows.append({"code": code_s, "name": nm, "ex": "sz", "sector": "深市主板"})
-                            if rows:
-                                os.makedirs(STORAGE_DIR, exist_ok=True)
-                                with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
-                                    w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
-                                    w.writeheader()
-                                    w.writerows(rows)
-                                u_map = {r["code"]: r for r in rows}
-                        except Exception:
-                            pass
+                    sync_res = _sync_mainboard_from_datacenter()
+                    if sync_res["ok"] and sync_res["universe_complete"]:
+                        _persist_fundamentals_and_universe(sync_res)
+                        u_map = load_universe_map()
                 codes = [c for c in u_map.keys() if _is_mainboard_ashare(c)]
             else:
                 from backend.db import list_watchlist
@@ -1394,19 +1883,24 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
             UPDATE_STATE["stage"] = "klines"
             UPDATE_STATE["total"] = len(codes)
 
+            finalized_map = get_meta("kline_finalized_dates", {})
+            if not isinstance(finalized_map, dict):
+                finalized_map = {}
+
             def _is_csv_fresh(c: str) -> bool:
                 if scope != "all" or not latest_idx_date:
                     return False
                 p = os.path.join(LOCAL_DATA_DIR, f"{c}.csv")
                 if not os.path.exists(p):
                     return False
+                # Must have been confirmed as finalized close for latest_idx_date
+                if str(finalized_map.get(c) or "") < latest_idx_date:
+                    return False
                 try:
-                    with open(p, "r", encoding="utf-8", errors="ignore") as f:
-                        lines = [ln.strip() for ln in f if ln.strip()]
-                    if len(lines) < 25:
+                    bars = _read_csv_bars(p)
+                    if len(bars) < 25:
                         return False
-                    last_d = lines[-1].split(",", 1)[0][:10]
-                    return last_d >= latest_idx_date
+                    return bars[-1]["date"] >= latest_idx_date
                 except Exception:
                     return False
 
@@ -1421,16 +1915,24 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                     need_codes.append(c)
 
             if skipped > 0:
-                UPDATE_STATE["message"] = f"已跳过最新日线 {skipped} 只，正在增量补齐其余 {len(need_codes)} 只..."
+                UPDATE_STATE["message"] = f"已跳过收盘已确认日线 {skipped} 只，正在拉取其余 {len(need_codes)} 只..."
             else:
-                UPDATE_STATE["message"] = f"正在使用新版高速接口拉取 {len(need_codes)} 只股票日线..."
+                UPDATE_STATE["message"] = f"正在使用新版高速接口拉取 {len(need_codes)} 只股票日线（已绕过缓存）..."
+
+            finalized_updates: dict[str, str] = {}
+            fin_lock = threading.Lock()
 
             def _dl(c: str, pause_sec: float = 0.025) -> tuple[str, bool]:
                 if pause_sec > 0:
                     time.sleep(pause_sec + random.uniform(0.0, pause_sec * 0.5))
-                bars = fetch_tencent_daily_bars(c, count=140, allow_sina_fallback=True)
+                bars = fetch_tencent_daily_bars(c, count=140, allow_sina_fallback=True, bypass_cache=True)
                 if bars:
                     _save_bars_csv(os.path.join(LOCAL_DATA_DIR, f"{c}.csv"), bars)
+                    last_d = bars[-1]["date"]
+                    # Mark finalized if last bar is strictly before today OR today after 15:05 close
+                    if last_d < today_str or (last_d == today_str and is_post_close_today):
+                        with fin_lock:
+                            finalized_updates[c] = last_d
                     return c, True
                 return c, False
 
@@ -1449,7 +1951,7 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                         if UPDATE_STATE["done"] % 20 == 0 or UPDATE_STATE["done"] == UPDATE_STATE["total"]:
                             UPDATE_STATE["message"] = f"已处理 {UPDATE_STATE['done']}/{UPDATE_STATE['total']}（成功 {UPDATE_STATE['ok']}，待补齐 {len(failed_pass1)}）"
 
-            # 自动二轮 & 三轮降速补齐（冷却后自动重试+新浪兜底，确保冲刺 3053/3053 完整）
+            # 自动二轮 & 三轮降速补齐
             pending_retry = failed_pass1
             for round_idx, (wait_s, workers, pace_s) in enumerate(((2.0, 3, 0.18), (4.0, 2, 0.35)), 2):
                 if not pending_retry:
@@ -1470,14 +1972,21 @@ def start_full_data_update(scope: str = "watchlist") -> dict:
                             UPDATE_STATE["message"] = f"第 {round_idx} 轮补齐 {idx_r}/{len(pending_retry)}（累计成功 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']}）"
                 pending_retry = next_pending
 
+            if finalized_updates:
+                finalized_map.update(finalized_updates)
+                try:
+                    set_meta("kline_finalized_dates", finalized_map)
+                except Exception:
+                    pass
+
             if UPDATE_STATE["ok"] > 0:
                 UPDATE_STATE["message"] = f"日线已就绪 {UPDATE_STATE['ok']}/{UPDATE_STATE['total']} 只，正在同步真实流通股本..."
                 try:
                     fetch_batch_real_turnovers(codes)
                 except Exception:
                     pass
-                save_settings({"data": {"last_update_date": dt.date.today().strftime("%Y-%m-%d")}})
-                skip_note = f"（其中跳过已是最新 {skipped} 只）" if skipped > 0 else ""
+                save_settings({"data": {"last_update_date": latest_idx_date or today_str}})
+                skip_note = f"（其中跳过收盘已确认 {skipped} 只）" if skipped > 0 else ""
                 UPDATE_STATE["message"] = f"行情更新完成：成功 {UPDATE_STATE['ok']} 只{skip_note}，失败 {UPDATE_STATE['fail']} 只（已同步真实流通股本）。"
             else:
                 UPDATE_STATE["message"] = "当前网络无法直连外部行情源，继续使用本地/演示数据。"
@@ -1522,11 +2031,13 @@ def batch_fetch_announcements(codes: list[str], days: int = 30, force_refresh: b
                     "code": c,
                     "days": days,
                     "live": False,
+                    "complete": False,
                     "status": "error",
                     "error_msg": str(e),
                     "total": 0,
                     "risk_count": 0,
                     "has_risk": False,
+                    "risk_items": [],
                     "items": [],
                     "fetched_at": dt.datetime.now().strftime("%H:%M:%S"),
                 }
@@ -1547,28 +2058,61 @@ def list_available_sectors() -> list[str]:
 
 
 def _latest_report_dates() -> list[str]:
-    today = dt.date.today()
+    today = now_beijing().date()
     y = today.year
-    cands = [f"{y}-09-30", f"{y}-06-30", f"{y}-03-31", f"{y-1}-12-31", f"{y-1}-09-30", f"{y-1}-06-30"]
+    cands = [
+        f"{y}-09-30", f"{y}-06-30", f"{y}-03-31",
+        f"{y-1}-12-31", f"{y-1}-09-30", f"{y-1}-06-30", f"{y-1}-03-31",
+    ]
     t_str = today.strftime("%Y-%m-%d")
-    return [d for d in cands if d <= t_str][:3]
+    return [d for d in cands if d <= t_str][:4]
+
+
+def _prev_year_report_date(rdate: str) -> str:
+    y = int(rdate[:4]) - 1
+    return f"{y}{rdate[4:]}"
 
 
 def get_data_inventory() -> dict:
-    """统计本地已缓存的纯主板 A 股日线、季报行业与真实流通股本数量"""
+    """精确统计本地有效纯主板 A 股日线（仅计入当前股票池内、非空且有效行数>=25的 CSV，区分最新/过期/无效文件）、
+    已核验扣非季报缓存与真实流通股本数量。
+    """
     data_dir, has_real = resolve_data_dir()
     u_map = load_universe_map()
-    universe_count = len(u_map) if len(u_map) >= 100 else 0
+    has_real_universe = os.path.exists(UNIVERSE_CSV) and len(u_map) > 0
+    universe_count = len(u_map) if has_real_universe else 0
+
+    expected_d = latest_cn_trading_date(now_beijing().date(), include_today=(now_beijing().hour * 60 + now_beijing().minute >= 15 * 60 + 5)).isoformat()
 
     kline_count = 0
+    fresh_kline_count = 0
+    stale_kline_count = 0
+    invalid_kline_count = 0
+    residual_kline_count = 0
     if has_real:
         for p in glob.glob(os.path.join(data_dir, "*.csv")):
             stem = os.path.splitext(os.path.basename(p))[0]
-            if stem.isdigit() and _is_mainboard_ashare(stem):
-                kline_count += 1
+            if not (stem.isdigit() and _is_mainboard_ashare(stem)):
+                continue
+            if has_real_universe and stem not in u_map:
+                residual_kline_count += 1
+                continue
+            bars = _read_csv_bars(p)
+            if len(bars) < 25:
+                invalid_kline_count += 1
+                continue
+            kline_count += 1
+            if bars[-1]["date"] >= expected_d:
+                fresh_kline_count += 1
+            else:
+                stale_kline_count += 1
 
     fund_map = load_fundamentals_map()
     fund_count = sum(1 for c in fund_map if _is_mainboard_ashare(c))
+    deduct_verified_count = sum(1 for c, v in fund_map.items() if _is_mainboard_ashare(c) and v.get("deduct_verified") and v.get("deduct_yoy") is not None)
+    report_dates = {v.get("report_date") for v in fund_map.values() if v.get("report_date")}
+    fund_report_date = sorted(report_dates)[-1] if report_dates else ""
+
     float_map = load_float_shares_map()
     float_count = sum(1 for c in float_map if _is_mainboard_ashare(c))
 
@@ -1577,7 +2121,14 @@ def get_data_inventory() -> dict:
         "has_real_klines": has_real,
         "universe_count": universe_count,
         "kline_count": kline_count,
+        "fresh_kline_count": fresh_kline_count,
+        "stale_kline_count": stale_kline_count,
+        "invalid_kline_count": invalid_kline_count,
+        "residual_kline_count": residual_kline_count,
+        "expected_latest_date": expected_d,
         "fund_count": fund_count,
+        "deduct_verified_count": deduct_verified_count,
+        "fundamentals_report_date": fund_report_date,
         "float_count": float_count,
         "data_dir": data_dir,
         "last_update_date": cfg_data.get("last_update_date", ""),
@@ -1585,31 +2136,101 @@ def get_data_inventory() -> dict:
     }
 
 
-def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], str]:
-    """直连东方财富数据中心 RPT_LICO_FN_CPD，并发拉取全沪深主板 A 股名单、所属行业、每股经营现金流与净利同比"""
-    merged: dict[str, dict] = {}
-    used_rdate = ""
+def _fetch_datacenter_all_pages(
+    report_name: str,
+    columns: str,
+    filter_expr: str,
+    page_size: int = 500,
+    max_pages: int = 20,
+    progress_cb=None,
+    prog_start: int = 0,
+    prog_end: int = 50,
+    label: str = "",
+) -> tuple[list[dict], bool, int]:
+    """完整拉取东方财富数据中心某一报告期全部页，返回 (rows, all_pages_ok, failed_pages)。
+    任意一页失败均返回 all_pages_ok=False，绝不把残缺数据伪装为全市场完整池。
+    """
+    q_filter = urllib.parse.quote(filter_expr)
 
-    def _fetch_page(rdate: str, page: int):
-        q_filter = urllib.parse.quote(f"(REPORTDATE='{rdate}')")
+    def _get_page(page: int) -> tuple[bool, int, list[dict]]:
         url = (
             "https://datacenter-web.eastmoney.com/api/data/v1/get?"
-            "reportName=RPT_LICO_FN_CPD"
-            "&columns=SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_MARKET,PUBLISHNAME,BOARD_NAME,MGJYXJJE,SJLTZ,WEIGHTAVG_ROE"
-            f"&pageNumber={page}&pageSize=500&filter={q_filter}"
+            f"reportName={report_name}&columns={columns}"
+            f"&pageNumber={page}&pageSize={page_size}&filter={q_filter}"
         )
         for attempt in range(2):
             try:
-                txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/")
+                txt = _http_get(url, timeout=9.0, referer="https://data.eastmoney.com/")
                 obj = json.loads(txt)
-                res_node = obj.get("result") or {}
-                return int(res_node.get("pages") or 1), (res_node.get("data") or [])
+                res_node = obj.get("result")
+                if not isinstance(res_node, dict):
+                    return True, 0, []
+                pages = int(res_node.get("pages") or 0)
+                data = res_node.get("data") or []
+                return True, pages, data
             except Exception:
-                time.sleep(0.6 * (attempt + 1))
-        return 0, []
+                time.sleep(0.5 * (attempt + 1))
+        return False, 0, []
 
-    def _ingest(rows):
-        for r in rows:
+    ok1, total_pages, rows1 = _get_page(1)
+    if not ok1:
+        return [], False, 1
+    if not rows1 or total_pages <= 0:
+        return [], True, 0
+
+    all_rows = list(rows1)
+    truncated_cap = total_pages > max_pages
+    eff_pages = min(total_pages, max_pages)
+    failed_pages = 0
+    done_pages = 1
+    if progress_cb:
+        progress_cb(prog_start, f"{label}（第 1/{eff_pages} 页）...")
+
+    if eff_pages > 1:
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = {ex.submit(_get_page, p): p for p in range(2, eff_pages + 1)}
+            for fut in as_completed(futs):
+                ok_p, _, rows_p = fut.result()
+                done_pages += 1
+                if ok_p:
+                    all_rows.extend(rows_p)
+                else:
+                    failed_pages += 1
+                if progress_cb:
+                    pct = prog_start + int((done_pages / max(1, eff_pages)) * (prog_end - prog_start))
+                    progress_cb(pct, f"{label}（第 {done_pages}/{eff_pages} 页，失败 {failed_pages}）...")
+
+    all_ok = (failed_pages == 0) and (not truncated_cap)
+    return all_rows, all_ok, failed_pages
+
+
+def _sync_mainboard_from_datacenter(progress_cb=None) -> dict:
+    """双源交叉拉取并核验沪深主板季报数据（遵循 3-B 规则）：
+    1) RPT_LICO_FN_CPD：获取主板股票名单、所属行业、每股经营现金流(MGJYXJJE)、归母净利同比(SJLTZ)、加权ROE(WEIGHTAVG_ROE)
+    2) RPT_DMSK_FN_INCOME（本期 + 去年同期）：获取扣非归母净利润(DEDUCT_PARENT_NETPROFIT)，按同报告期累计口径精确计算
+       扣非归母净利润同比 = (curr - prev) / abs(prev) * 100（已与 RPT_F10_FINANCE_MAINFINADATA.KCFJCXSYJLRTZ 交叉核验完全一致）。
+    严格保护：
+    - 若某报告期披露家数不足（如新季报刚出少数家）自动回退上一完整报告期，绝不用残缺季报覆盖现有完整股票池。
+    - 若任一分页拉取失败，标记不完整并保留旧缓存，绝不污染本地 universe.csv 或 fundamentals_cache.csv。
+    """
+    existing_u = load_universe_map() if os.path.exists(UNIVERSE_CSV) else {}
+    min_complete_mainboard = max(1800, int(len(existing_u) * 0.85)) if len(existing_u) >= 1000 else 1800
+
+    for rdate in _latest_report_dates():
+        cpd_rows, cpd_ok, cpd_fail = _fetch_datacenter_all_pages(
+            report_name="RPT_LICO_FN_CPD",
+            columns="SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_MARKET,PUBLISHNAME,BOARD_NAME,MGJYXJJE,SJLTZ,WEIGHTAVG_ROE",
+            filter_expr=f"(REPORTDATE='{rdate}')",
+            progress_cb=progress_cb,
+            prog_start=5,
+            prog_end=35,
+            label=f"正在拉取 {rdate} 主板季报与现金流",
+        )
+        if not cpd_rows:
+            continue
+
+        merged: dict[str, dict] = {}
+        for r in cpd_rows:
             mkt = str(r.get("TRADE_MARKET") or "")
             if "主板" not in mkt:
                 continue
@@ -1619,7 +2240,7 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
                 continue
             sec = str(r.get("PUBLISHNAME") or r.get("BOARD_NAME") or "沪深主板").strip()
             ocf_v = r.get("MGJYXJJE")
-            yoy_v = r.get("SJLTZ")
+            sjltz_v = r.get("SJLTZ")
             roe_v = r.get("WEIGHTAVG_ROE")
             merged[c] = {
                 "code": c,
@@ -1627,42 +2248,141 @@ def _sync_mainboard_from_datacenter(progress_cb=None) -> tuple[dict[str, dict], 
                 "ex": get_code_exchange(c),
                 "sector": sec,
                 "ocf": round(float(ocf_v), 3) if isinstance(ocf_v, (int, float)) else "",
-                "deduct_yoy": round(float(yoy_v), 2) if isinstance(yoy_v, (int, float)) else "",
-                "pe": round(float(roe_v), 2) if isinstance(roe_v, (int, float)) else "",
+                "deduct_yoy": "",
+                "deduct_profit": "",
+                "deduct_prev_profit": "",
+                "net_profit_yoy": round(float(sjltz_v), 2) if isinstance(sjltz_v, (int, float)) else "",
+                "roe": round(float(roe_v), 2) if isinstance(roe_v, (int, float)) else "",
+                "report_date": rdate,
+                "deduct_verified": "0",
             }
 
-    for rdate in _latest_report_dates():
-        total_pages, rows1 = _fetch_page(rdate, 1)
-        if not rows1:
+        # Skip report period if disclosure is still partial (e.g., early earnings season)
+        if len(merged) < min_complete_mainboard:
             continue
-        _ingest(rows1)
-        total_pages = min(total_pages, 18)
-        done_pages = 1
-        if progress_cb:
-            progress_cb(min(75, int((done_pages / max(1, total_pages)) * 75)), f"正在同步 {rdate} 季报与行业（第 1/{total_pages} 页，已获取主板 {len(merged)} 只）...")
 
-        if total_pages > 1:
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                futs = [ex.submit(_fetch_page, rdate, p) for p in range(2, total_pages + 1)]
-                for fut in as_completed(futs):
-                    _, rows = fut.result()
-                    _ingest(rows)
-                    done_pages += 1
-                    if progress_cb:
-                        pct = min(75, int((done_pages / max(1, total_pages)) * 75))
-                        progress_cb(pct, f"正在同步 {rdate} 季报与行业（第 {done_pages}/{total_pages} 页，已获取主板 {len(merged)} 只）...")
-        if len(merged) >= 500:
-            used_rdate = rdate
-            break
-    return merged, used_rdate
+        if not cpd_ok:
+            return {
+                "ok": False,
+                "universe_complete": False,
+                "report_date": rdate,
+                "merged": {},
+                "error": f"{rdate} 季报分页拉取不完整（失败 {cpd_fail} 页），已保留原有股票池与缓存避免污染",
+            }
+
+        # Fetch verified DEDUCT_PARENT_NETPROFIT for current & prior-year same report period
+        prev_rdate = _prev_year_report_date(rdate)
+        inc_curr_rows, inc_curr_ok, inc_curr_fail = _fetch_datacenter_all_pages(
+            report_name="RPT_DMSK_FN_INCOME",
+            columns="SECURITY_CODE,REPORT_DATE,DEDUCT_PARENT_NETPROFIT",
+            filter_expr=f"(REPORT_DATE='{rdate}')",
+            progress_cb=progress_cb,
+            prog_start=36,
+            prog_end=58,
+            label=f"正在核验 {rdate} 扣非归母净利润",
+        )
+        inc_prev_rows, inc_prev_ok, inc_prev_fail = _fetch_datacenter_all_pages(
+            report_name="RPT_DMSK_FN_INCOME",
+            columns="SECURITY_CODE,REPORT_DATE,DEDUCT_PARENT_NETPROFIT",
+            filter_expr=f"(REPORT_DATE='{prev_rdate}')",
+            progress_cb=progress_cb,
+            prog_start=59,
+            prog_end=78,
+            label=f"正在拉取去年同期 {prev_rdate} 扣非基数",
+        )
+
+        if not (inc_curr_ok and inc_prev_ok):
+            return {
+                "ok": False,
+                "universe_complete": False,
+                "report_date": rdate,
+                "merged": {},
+                "error": f"{rdate}/{prev_rdate} 扣非净利润接口分页失败（{inc_curr_fail + inc_prev_fail} 页），已保留原缓存，严禁静默改用归母净利同比",
+            }
+
+        curr_kc: dict[str, float] = {}
+        for r in inc_curr_rows:
+            c = str(r.get("SECURITY_CODE") or "").zfill(6)
+            v = r.get("DEDUCT_PARENT_NETPROFIT")
+            if c and isinstance(v, (int, float)) and not math.isnan(v):
+                curr_kc[c] = float(v)
+
+        prev_kc: dict[str, float] = {}
+        for r in inc_prev_rows:
+            c = str(r.get("SECURITY_CODE") or "").zfill(6)
+            v = r.get("DEDUCT_PARENT_NETPROFIT")
+            if c and isinstance(v, (int, float)) and not math.isnan(v):
+                prev_kc[c] = float(v)
+
+        verified_cnt = 0
+        for c, item in merged.items():
+            c_val = curr_kc.get(c)
+            p_val = prev_kc.get(c)
+            if c_val is not None:
+                item["deduct_profit"] = round(c_val, 2)
+            if p_val is not None:
+                item["deduct_prev_profit"] = round(p_val, 2)
+            if c_val is not None and p_val is not None and abs(p_val) > 1e-6:
+                yoy = round(((c_val - p_val) / abs(p_val)) * 100.0, 2)
+                item["deduct_yoy"] = yoy
+                item["deduct_verified"] = "1"
+                verified_cnt += 1
+            else:
+                # 缺失基数或零基数严格标缺失，绝不用 SJLTZ 顶替
+                item["deduct_yoy"] = ""
+                item["deduct_verified"] = "0"
+
+        return {
+            "ok": True,
+            "universe_complete": cpd_ok and len(merged) >= min_complete_mainboard,
+            "report_date": rdate,
+            "verified_deduct_count": verified_cnt,
+            "merged": merged,
+            "error": "",
+        }
+
+    return {
+        "ok": False,
+        "universe_complete": False,
+        "report_date": "",
+        "merged": {},
+        "error": "未找到完整覆盖全沪深主板的季报报告期（已保留原有缓存，未覆盖股票池）",
+    }
+
+
+def _persist_fundamentals_and_universe(sync_res: dict) -> None:
+    """原子落盘已核验的 v2 财务缓存；仅当同步成功且股票池确认完整时才更新 universe.csv"""
+    if sync_res.get("ok") is False:
+        return
+    merged = sync_res.get("merged") or {}
+    if not merged:
+        return
+    os.makedirs(STORAGE_DIR, exist_ok=True)
+    tmp_fund = FUNDAMENTALS_CSV + ".tmp"
+    cols = ["code", "ocf", "deduct_yoy", "deduct_profit", "deduct_prev_profit", "net_profit_yoy", "roe", "report_date", "deduct_verified", "sector"]
+    with open(tmp_fund, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for item in merged.values():
+            w.writerow({k: item.get(k, "") for k in cols})
+    os.replace(tmp_fund, FUNDAMENTALS_CSV)
+
+    if sync_res.get("universe_complete"):
+        tmp_u = UNIVERSE_CSV + ".tmp"
+        with open(tmp_u, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
+            w.writeheader()
+            for item in merged.values():
+                w.writerow({k: item[k] for k in ("code", "name", "ex", "sector")})
+        os.replace(tmp_u, UNIVERSE_CSV)
 
 
 def start_fundamentals_update() -> dict:
-    """后台一键抓取全沪深主板行业分类、每股经营现金流、净利同比与真实流通股本并缓存到本地 CSV"""
+    """后台一键抓取全沪深主板行业分类、每股经营现金流、已核验扣非归母净利同比与真实流通股本并原子缓存到本地 CSV"""
     with _FUND_LOCK:
         if FUND_STATE["running"]:
             return dict(FUND_STATE)
-        FUND_STATE.update({"running": True, "done": 5, "total": 100, "message": "正在连接东方财富季报数据中心...", "finished_at": ""})
+        FUND_STATE.update({"running": True, "done": 5, "total": 100, "message": "正在连接东方财富数据中心（核验真实扣非同比）...", "finished_at": ""})
 
     def _worker():
         try:
@@ -1670,25 +2390,18 @@ def start_fundamentals_update() -> dict:
                 FUND_STATE["done"] = pct
                 FUND_STATE["message"] = msg
 
-            merged, rdate = _sync_mainboard_from_datacenter(progress_cb=_on_prog)
-            if merged:
-                os.makedirs(STORAGE_DIR, exist_ok=True)
-                with open(FUNDAMENTALS_CSV, "w", encoding="utf-8", newline="") as f:
-                    w = csv.DictWriter(f, fieldnames=["code", "ocf", "deduct_yoy", "pe", "sector"])
-                    w.writeheader()
-                    for item in merged.values():
-                        w.writerow({k: item[k] for k in ("code", "ocf", "deduct_yoy", "pe", "sector")})
-                with open(UNIVERSE_CSV, "w", encoding="utf-8", newline="") as f:
-                    w = csv.DictWriter(f, fieldnames=["code", "name", "ex", "sector"])
-                    w.writeheader()
-                    for item in merged.values():
-                        w.writerow({k: item[k] for k in ("code", "name", "ex", "sector")})
+            sync_res = _sync_mainboard_from_datacenter(progress_cb=_on_prog)
+            if sync_res.get("ok") and sync_res.get("merged"):
+                merged = sync_res["merged"]
+                rdate = sync_res["report_date"]
+                v_cnt = sync_res.get("verified_deduct_count", 0)
+                _persist_fundamentals_and_universe(sync_res)
 
-                FUND_STATE["done"] = 78
-                FUND_STATE["message"] = f"季报同步完成（{len(merged)} 只），正在同步真实流通股本用于精准换手率..."
+                FUND_STATE["done"] = 80
+                FUND_STATE["message"] = f"已核验 {rdate} 扣非同比（{v_cnt}/{len(merged)} 只），正在同步真实流通股本..."
 
                 def _on_float_prog(done_c, tot_c, got_n):
-                    FUND_STATE["done"] = min(98, 78 + int((done_c / max(1, tot_c)) * 20))
+                    FUND_STATE["done"] = min(98, 80 + int((done_c / max(1, tot_c)) * 18))
                     FUND_STATE["message"] = f"正在同步真实流通股本（{got_n}/{len(merged)} 只）..."
 
                 try:
@@ -1696,12 +2409,12 @@ def start_fundamentals_update() -> dict:
                 except Exception:
                     pass
 
-                save_settings({"data": {"last_fundamentals_date": dt.date.today().strftime("%Y-%m-%d")}})
+                save_settings({"data": {"last_fundamentals_date": now_beijing().date().isoformat()}})
                 FUND_STATE["done"] = 100
-                FUND_STATE["message"] = f"✅ 季报、行业与真实流通股本缓存完成（报告期 {rdate}）：共 {len(merged)} 只沪深主板股！"
+                FUND_STATE["message"] = f"✅ 季报、行业与扣非同比核验完成（报告期 {rdate}）：主板 {len(merged)} 只，扣非已核验 {v_cnt} 只！"
             else:
                 FUND_STATE["done"] = 0
-                FUND_STATE["message"] = "⚠ 未能获取到季报数据，请检查网络后重试。"
+                FUND_STATE["message"] = f"⚠ {sync_res.get('error') or '未能获取到完整季报数据，已保留旧缓存，请稍后重试。'}"
         except Exception as e:
             FUND_STATE["message"] = f"财报缓存更新异常：{e}"
         finally:
