@@ -2964,7 +2964,7 @@ async function pollLiveStatus(forceVisible = false) {
         badge.className = "badge badge-red";
         badge.textContent = "⚠ 接口缺失(404)·请强刷/核对版本";
       }
-      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.7.2");
+      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.7.3");
     } else if (err.status >= 500) {
       if (badge) {
         badge.className = "badge badge-red";

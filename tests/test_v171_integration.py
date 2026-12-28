@@ -14,6 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from tests import isolation
 import app as main_app
 from backend import db, intraday_scanner, market_data, monitor, net, strategies
 
@@ -259,12 +260,12 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         # /openapi.json version == 1.7.1
         oa_st, oa_body = _asgi_request(main_app.app, "GET", "/openapi.json")
         self.assertEqual(oa_st, 200)
-        self.assertEqual(oa_body["info"]["version"], "1.7.2")
+        self.assertEqual(oa_body["info"]["version"], "1.7.3")
 
         # /api/live-status MUST return 200 with ZERO outbound HTTP calls!
         ls_st, body = _asgi_request(main_app.app, "GET", "/api/live-status")
         self.assertEqual(ls_st, 200)
-        self.assertEqual(body["version"], "1.7.2")
+        self.assertEqual(body["version"], "1.7.3")
         self.assertIn("market", body)
         self.assertIn("discovery", body)
         self.assertFalse(body["discovery"]["push_live_enabled"])

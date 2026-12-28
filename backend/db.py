@@ -3,10 +3,13 @@ import datetime as dt
 import json
 import os
 import sqlite3
+from pathlib import Path
+from contextlib import nullcontext
+from .storage import store, TEST, HOME, identity
 from contextlib import contextmanager
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STORAGE_DIR = os.path.join(BASE_DIR, "storage")
+STORAGE_DIR = str(store.root)
 DB_PATH = os.path.join(STORAGE_DIR, "workbench.db")
 
 DEFAULT_SETTINGS = {
@@ -255,8 +258,18 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 @contextmanager
 def get_conn():
-    os.makedirs(STORAGE_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    if TEST:
+        if not Path(DB_PATH).resolve().is_relative_to(HOME):
+            raise RuntimeError("测试库越界")
+        os.makedirs(STORAGE_DIR, exist_ok=True)
+        conn = sqlite3.connect(DB_PATH, timeout=15)
+    else:
+        if not store.active:
+            raise RuntimeError("账本未就绪")
+        conn = sqlite3.connect(Path(DB_PATH).as_uri()+"?mode=rw", uri=True, timeout=15)
+        if identity(conn) != store.data["id"]:
+            conn.close()
+            raise RuntimeError("账本 ID 不匹配")
     conn.row_factory = sqlite3.Row
     try:
         yield conn
@@ -283,8 +296,8 @@ def _reconcile_watchlist_holdings_conn(conn, now: str) -> None:
     )
 
 
-def init_db():
-    with get_conn() as conn:
+def init_db(connection=None, *, preserve=False):
+    with (nullcontext(connection) if connection is not None else get_conn()) as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -499,7 +512,7 @@ def init_db():
                         now,
                     ),
                 )
-            else:
+            elif not preserve:
                 conn.execute(
                     """
                     UPDATE strategies SET tag = ?, summary = ?, engine_type = ? WHERE id = ? AND is_builtin = 1
@@ -508,7 +521,8 @@ def init_db():
                 )
 
         # v1.6.2: 禁用无确认自动从相邻旧项目迁入持仓，并清理孤立的 watchlist.holding 状态
-        _reconcile_watchlist_holdings_conn(conn, now)
+        if not preserve:
+            _reconcile_watchlist_holdings_conn(conn, now)
 
 
 def get_settings() -> dict:

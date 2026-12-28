@@ -1,0 +1,14 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>选择与恢复账本 · A 股工作台</title>
+<link rel="stylesheet" href="/static/css/style.css">
+<style>body{overflow:auto!important;display:block!important;padding:5vh 6vw}main{margin:auto;max-width:1080px;background:white;padding:24px;border-radius:14px}input{width:100%;margin:6px 0;padding:8px}p,div{overflow-wrap:anywhere;margin:10px 0}button{margin:4px}#result{color:#a34121;white-space:pre-wrap}</style>
+<main><h2>选择与恢复账本</h2>
+<p id="status"></p><p>监控与写入已暂停。先退出所有旧版，检查并暂时停用指向旧目录的启动任务。迁移会在本机创建含私密设置的完整备份。请勿分享备份。</p>
+<label>查找旧程序目录、storage 或完整备份目录<input id="source" placeholder="输入绝对路径，或直接从下方选择"></label>
+<button class="btn" id="preview">只读预览与对照</button>
+<label>新数据目录（须为尚不存在的本机目录）<input id="target"></label>
+<label>可选，另行导入已核对的外部日线 CSV 目录<input id="external"></label>
+<div id="choices"></div><p id="result" role="alert"></p>
+<button class="btn" id="fresh">首次使用，建立空账本</button>
+<button class="btn" id="cancel">取消恢复，保留原绑定</button>
+<p>已绑定盘符离线时请先恢复连接并重启。恢复旧副本会切换到旧数据时间点，当前目录和新增交易仍保留，请先比对。不要让旧程序打开新库。</p></main>
+<script src="/static/js/storage.js"></script></html>

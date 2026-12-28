@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests import isolation
 import app as main_app
 from backend import ai_service, db, market_data, monitor, strategies
 

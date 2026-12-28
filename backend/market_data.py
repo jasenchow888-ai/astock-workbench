@@ -303,33 +303,12 @@ def _is_mainboard_ashare(code: str) -> bool:
 
 
 def _find_v2_dirs() -> list[str]:
-    candidates = []
-    p1 = os.path.dirname(BASE_DIR)
-    p2 = os.path.dirname(p1)
-    for parent in (p1, p2):
-        for sub in ("astock-monitor-v2", "astock-monitor-v2-main", os.path.join("astock-monitor-v2-main", "astock-monitor-v2-main")):
-            d = os.path.join(parent, sub)
-            if os.path.isdir(d):
-                candidates.append(d)
-    return candidates
+    # Legacy compatibility for test fixtures. External data requires explicit import.
+    return []
 
 
 def resolve_data_dir() -> tuple[str, bool]:
-    """返回 (日线CSV目录, 是否存在真实本地日线数据)"""
-    os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
-    if glob.glob(os.path.join(LOCAL_DATA_DIR, "*.csv")):
-        return LOCAL_DATA_DIR, True
-
-    cfg_dir = (get_settings().get("data", {}).get("v2_data_dir") or "").strip()
-    if cfg_dir and os.path.isdir(cfg_dir) and glob.glob(os.path.join(cfg_dir, "*.csv")):
-        return cfg_dir, True
-
-    for v2_root in _find_v2_dirs():
-        d = os.path.join(v2_root, "data")
-        if os.path.isdir(d) and glob.glob(os.path.join(d, "*.csv")):
-            return d, True
-
-    return LOCAL_DATA_DIR, False
+    return LOCAL_DATA_DIR, bool(glob.glob(os.path.join(LOCAL_DATA_DIR, "*.csv")))
 
 
 def is_demo_mode() -> bool:
@@ -704,7 +683,6 @@ def load_index_bars_with_status(
     source = "none"
     for p in (
         INDEX_CSV,
-        os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "sh000001.csv"),
     ):
         if os.path.exists(p):
             cand = _read_csv_bars(p)
@@ -964,7 +942,6 @@ def load_universe_map() -> dict[str, dict]:
     out = {}
     for p in (
         UNIVERSE_CSV,
-        os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "universe.csv"),
     ):
         if os.path.exists(p):
             with open(p, "r", encoding="utf-8", errors="ignore") as f:
@@ -1916,7 +1893,7 @@ def _aggregate_period_bars(daily_bars: list[dict], period: str) -> list[dict]:
                 "low": min(x["low"] for x in grp),
                 "close": grp[-1]["close"],
                 "volume": sum(x["volume"] for x in grp),
-                "amount": round(sum(x["amount"] for x in grp), 2),
+                "amount": round(sum(x["amount"] for x in grp), 2) if all(x.get("amount") is not None for x in grp) else None,
                 "turnover": round(sum(float(x.get("turnover") or 0) for x in grp), 2),
             }
         )

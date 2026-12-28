@@ -4,6 +4,9 @@
   或直接双击【启动炒股工作台.bat】
 """
 import argparse
+import json
+from backend.storage import store, TEST, MUTEX, atomic
+from backend import windows, db
 import csv
 import datetime as dt
 import io
@@ -96,12 +99,28 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.2")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.3")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.middleware("http")
 async def _no_store_api_cache(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        if not TEST:
+            if request.url.hostname not in ("localhost", "127.0.0.1", "::1") or request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+                return JSONResponse({"detail":"仅限本机使用"}, 403)
+            if request.headers.get("origin", str(request.base_url).rstrip("/")) != str(request.base_url).rstrip("/"):
+                return JSONResponse({"detail":"禁止跨站请求"}, 403)
+        if not path.startswith("/api/storage") and (not TEST or store.lock):
+            if store.active:
+                try:
+                    store.verify()
+                except Exception:
+                    store.active = False
+                    store.problem = "账本不可用，请退出并重新验证"
+            if not store.active:
+                return JSONResponse({"detail":"账本未就绪，请刷新进入恢复页面"}, 503)
     resp = await call_next(request)
     path = request.url.path
     if path == "/" or path.startswith("/api/") or path.startswith("/static/"):
@@ -112,9 +131,44 @@ async def _no_store_api_cache(request: Request, call_next):
 
 @app.on_event("startup")
 def _on_startup():
-    init_db()
+    store.acquire()
+    if store.problem:
+        return
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.7.2 started")
+        store.verify()
+        if str(store.root) != os.path.dirname(db.DB_PATH):
+            raise ValueError("绑定已变化，请重启")
+        if store.data["version"] != "1.7.3":
+            store.problem = "需升级，请先将原账本迁移到新目录"
+            return
+        from backend.storage import check, frozen
+        from backend.db import DB_PATH
+        import sqlite3
+        from contextlib import closing
+        from pathlib import Path
+        with closing(sqlite3.connect(Path(DB_PATH).as_uri()+"?mode=rw", uri=True)) as c:
+            check(c)
+            if c.execute("PRAGMA user_version").fetchone()[0] != 173:
+                raise ValueError("版本不一致")
+        with frozen(store.root):
+            pass
+        store.active = True
+        if not TEST:
+            with closing(connect(store.root/"workbench.db", "rw")) as c, c:
+                c.row_factory = sqlite3.Row
+                init_db(c, preserve=True)
+        try:
+            windows.validated_start()
+        except Exception:
+            store.problem = "旧计划任务未修复，请在设置中检查"
+    except Exception:
+        store.active = False
+        store.problem = "账本缺失、忙、版本、权限或 ID 异常。已暂停，核对后重启。"
+        return
+    if TEST:
+        return
+    try:
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.7.3 started")
     except Exception:
         pass
     if not get_latest_scan():
@@ -134,7 +188,7 @@ def _on_startup():
 
 @app.get("/")
 def serve_index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    return FileResponse(os.path.join(STATIC_DIR, "index.html" if store.active else "recovery.html"))
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -213,7 +267,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.7.2",
+        "version": "1.7.3",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market,
         "account": settings["account"],
@@ -259,7 +313,7 @@ def api_live_status():
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     alerts = list_alerts(10)
     return {
-        "version": "1.7.2",
+        "version": "1.7.3",
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market,
         "monitor_state": get_monitor_state(),
@@ -822,6 +876,55 @@ def api_notify_test(payload: dict | None = Body(default=None)):
     )
 
 
+@app.get("/api/storage")
+def storage_status():
+    try:
+        last = json.loads((store.home/"last-backup.json").read_text("utf8"))
+    except Exception:
+        last = {}
+    try:
+        task = windows.query()
+    except Exception:
+        task = {"status": "读取失败，请核实旧任务"}
+    return dict(active=store.active, reason=store.problem, path=str(store.root),
+                default=str(store.default), id=store.data.get("id"), backup=last, task=task,
+                pending=store.pending.exists(), restart=getattr(store, "restart", False))
+
+
+@app.post("/api/storage/{action}")
+def storage_action(action: str, payload: dict):
+    try:
+        with MUTEX:
+            if action == "preview":
+                return {"items": store.discover(payload.get("source"))}
+            if action == "bind" and not store.active and not getattr(store, "restart", False):
+                if payload.get("confirmed") is not True:
+                    raise ValueError("请确认旧版已退出及原账本信息")
+                store.bind(payload.get("source"), payload.get("target"),
+                           fresh=payload.get("fresh") is True, external=payload.get("external"),
+                           reuse=payload.get("reuse") is True)
+                store.restart = True
+            elif action == "backup" and store.active:
+                store.backup()
+                if payload.get("other"):
+                    store.backup(other=payload["other"])
+            elif action == "open" and store.active and os.name == "nt" and not TEST:
+                os.startfile(store.root)
+            elif action == "recover" and store.active:
+                store.backup()
+                atomic(store.home/"recover", True)
+            elif action == "cancel" and not store.pending.exists():
+                (store.home/"recover").unlink(missing_ok=True)
+            else:
+                raise ValueError("当前状态不支持此操作")
+            return storage_status()
+    except ValueError as err:
+        raise HTTPException(400, str(err))
+    except Exception:
+        raise HTTPException(409, "操作停止。请检查磁盘、权限、锁库、源文件和备份空间，原账本保留。")
+
+
+
 @app.get("/api/backup/export")
 def api_export_backup(include_secrets: bool = Query(False)):
     """默认导出脱敏备份（排除所有密钥/Webhook/授权码），绝不默认泄露敏感凭据"""
@@ -848,24 +951,19 @@ def api_import_backup(payload: dict, legacy_account_type: str | None = Query(Non
 def api_windows_schedule(payload: dict):
     enabled = bool(payload.get("enabled", False))
     scan_time = str(payload.get("time") or "16:30")
-    save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
-    if not sys.platform.startswith("win"):
+    dt.datetime.strptime(scan_time, "%H:%M")
+    if TEST or not sys.platform.startswith("win"):
+        save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
         return {
             "ok": True,
             "message": f"已保存定时偏好（每日 {scan_time}）。在 Windows 电脑上运行即可自动写入系统计划任务。",
         }
-    task_name = "AStockWorkbenchDailyScan"
-    bat_path = os.path.join(BASE_DIR, "启动炒股工作台.bat")
     try:
-        if enabled:
-            cmd = ["schtasks", "/Create", "/TN", task_name, "/TR", f'"{bat_path}"', "/SC", "WEEKLY", "/D", "MON,TUE,WED,THU,FRI", "/ST", scan_time, "/F"]
-            subprocess.run(cmd, check=True, capture_output=True)
-            return {"ok": True, "message": f"已开启 Windows 工作日 {scan_time} 自动启动任务。"}
-        else:
-            subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
-            return {"ok": True, "message": "已关闭 Windows 自动启动任务。"}
-    except Exception as e:
-        return {"ok": False, "message": f"写入 Windows 计划任务失败：{e}"}
+        windows.schedule(enabled, scan_time)
+        save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
+        return {"ok": True, "message": "已更新 Windows 工作日启动任务"}
+    except Exception:
+        return {"ok": False, "message": "系统任务操作失败，请检查权限和任务目标"}
 
 
 def main():
@@ -875,7 +973,21 @@ def main():
     parser.add_argument("--no-browser", action="store_true", help="启动时不自动打开浏览器")
     args = parser.parse_args()
 
+    if args.host not in ("127.0.0.1", "localhost"):
+        parser.error("仅允许本机启动")
     url = f"http://{args.host}:{args.port}"
+    try:
+        store.acquire()
+    except RuntimeError as err:
+        print(err)
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+    import socket
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", args.port)) == 0:
+            print("端口已有程序，请确认并退出旧版后重试")
+            return
     print(f"========================================")
     print(f"  A股一体化选股与盯盘工作台 已启动")
     print(f"  访问地址: {url}")

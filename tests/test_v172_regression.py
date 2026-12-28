@@ -28,6 +28,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
+from tests import isolation
 import app as main_app
 import backend.db as db
 import backend.intraday_scanner as intraday_scanner

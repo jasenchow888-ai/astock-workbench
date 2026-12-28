@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.7.2</title>
+  <title>A股一体化选股与盯盘工作台 v1.7.3</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.7.2" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.7.3" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.7.2 严控发现版</div>
+        <div class="brand-sub">浅色个人版 · v1.7.3 数据安全与稳定性修复版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -107,7 +107,7 @@
             <div id="dashMarketAdvice" style="font-size:13px;color:var(--text-sub)">--</div>
           </div>
 
-          <!-- v1.7.2 全市场盘中机会监控 1 行精简状态条（后端未确认前开关保持未知禁用） -->
+          <!-- v1.7.3 全市场盘中机会监控 1 行精简状态条（后端未确认前开关保持未知禁用） -->
           <div id="discoveryStatusBar" class="card" style="padding:10px 14px;margin-bottom:14px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">
@@ -913,6 +913,18 @@
                 </div>
               </div>
               <div style="padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <div style="width:100%;overflow-wrap:anywhere">
+                  <h3>本机完整备份与恢复</h3>
+                  <p id="storageStatus"></p>
+                  <p>含账本及私密配置，仅限本人本机保管。JSON 仅作部分数据交换。</p>
+                  <input id="extraBackup" placeholder="可选异盘备份父目录">
+                  <button class="btn" id="backupNow">立即完整备份</button>
+                  <button class="btn" id="openStorage">打开数据文件夹</button>
+                  <input id="restoreSource" placeholder="旧目录或备份完整路径">
+                  <button class="btn" id="seeRestore">恢复预览</button>
+                  <button class="btn" id="findStorage">找回旧数据</button>
+                  <p style="white-space:pre-wrap" id="backupResult" role="status"></p>
+                </div>
                 <a class="btn" href="/api/backup/export" target="_blank" title="默认已脱敏，不含 API Key、邮箱授权码和 Webhook 密钥">导出脱敏备份 (.json · 不含密钥)</a>
                 <label class="btn" style="margin:0;cursor:pointer">
                   导入备份恢复
@@ -1087,7 +1099,7 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.7.2"></script>
-  <script src="/static/js/app.js?v=1.7.2"></script>
-</body>
+  <script src="/static/js/chart.js?v=1.7.3"></script>
+  <script src="/static/js/app.js?v=1.7.3"></script>
+<script src="/static/js/storage.js?v=1.7.3"></script></body>
 </html>
