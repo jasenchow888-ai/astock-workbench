@@ -424,6 +424,21 @@ def init_db():
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS active_discovery_plans (
+                trade_date TEXT NOT NULL,
+                code TEXT NOT NULL,
+                plan_id TEXT NOT NULL,
+                strategy_id TEXT NOT NULL DEFAULT 'v1_ultrashort',
+                effective_at TEXT NOT NULL,
+                effective_hhmm TEXT NOT NULL,
+                invalid_price REAL NOT NULL DEFAULT 0,
+                pattern_upper_bound REAL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (trade_date, code)
+            );
             """
         )
         # Safe backwards-compatible migrations for existing SQLite databases
@@ -1149,7 +1164,7 @@ def export_backup(include_secrets: bool = False) -> dict:
     settings_out = raw_settings if include_secrets else _redact_settings_secrets(raw_settings)
     return {
         "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.6.2",
+        "version": "1.7.1",
         "secrets_redacted": not include_secrets,
         "settings": settings_out,
         "strategies": list_strategies(),
@@ -1462,13 +1477,23 @@ def get_active_reserved_cash(trade_date: str, *, include_shadow: bool = False) -
     return total, items
 
 
-def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow_mode: bool = False) -> dict:
-    """在单事务中原子校验并落盘机会事件。
-    当 consume_quota=True（实盘推送或工程观察拟推送）时严格执行：
-    - 每股每日最多 1 次；
-    - 上午 ≤ morning_max_alerts (默认2)、下午 ≤ afternoon_max_alerts (默认2)、全天 ≤ daily_max_alerts (默认3)。
+def reserve_opportunity_event(
+    event: dict,
+    *,
+    consume_quota: bool = True,
+    shadow_mode: bool = False,
+    check_cash_mutex: bool = True,
+) -> dict:
+    """在单一短写事务（BEGIN IMMEDIATE）中原子校验并落盘机会事件（绝不把网络调用放入事务）。
+    当 consume_quota=True（实盘推送或工程观察拟推送）时，在同一写事务内原子核验：
+    1. 同代码当日去重（覆盖动态发现与手动星标已触达）；
+    2. 上午 ≤ morning_max_alerts (默认2)、下午 ≤ afternoon_max_alerts (默认2)、全天 ≤ daily_max_alerts (默认3)；
+    3. 当 check_cash_mutex=True 且 reserved_cash > 0 时，原子核对实时持仓市值、单股/总仓上限与未释放共享资金占位，
+       彻底杜绝并发双线程把同一笔钱同时分配给两只股票。
     """
-    cfg = get_settings().get("discovery", {})
+    settings = get_settings()
+    cfg = settings.get("discovery", {})
+    acct_cfg = settings.get("account", {})
     max_daily = int(cfg.get("daily_max_alerts", 3))
     max_morning = int(cfg.get("morning_max_alerts", 2))
     max_afternoon = int(cfg.get("afternoon_max_alerts", 2))
@@ -1477,6 +1502,8 @@ def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow
     code = str(event["code"]).zfill(6)
     bucket = str(event.get("session_bucket") or "morning")
     now = event.get("created_at") or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    need_cash = float(event.get("reserved_cash") or 0.0)
+    buy_amt = float(event.get("buy_amt") or 0.0)
 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -1484,7 +1511,7 @@ def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow
             if shadow_mode:
                 rows = conn.execute(
                     """
-                    SELECT code, session_bucket
+                    SELECT code, session_bucket, source
                     FROM opportunity_events
                     WHERE trade_date = ?
                       AND (
@@ -1497,7 +1524,7 @@ def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow
             else:
                 rows = conn.execute(
                     """
-                    SELECT code, session_bucket
+                    SELECT code, session_bucket, source
                     FROM opportunity_events
                     WHERE trade_date = ?
                       AND status IN ('pending', 'sent', 'unknown')
@@ -1505,14 +1532,90 @@ def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow
                     """,
                     (trade_date,),
                 ).fetchall()
+
+            # Per-code daily dedup includes BOTH dynamic opportunities and watchlist buy_hit events
             if any(r["code"] == code for r in rows):
                 return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已占用过 1 次提醒额度"}
-            if len(rows) >= max_daily:
+
+            # Check also if watchlist focus already emitted buy_hit today (without consuming dynamic quota)
+            wl_dup = conn.execute(
+                """
+                SELECT 1 FROM opportunity_events
+                WHERE trade_date = ? AND code = ? AND source = 'watchlist' AND status = 'watchlist_notified'
+                LIMIT 1
+                """,
+                (trade_date, code),
+            ).fetchone()
+            if wl_dup:
+                return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已由手动星标触发过买点提醒，去重跳过"}
+
+            dyn_rows = [r for r in rows if (r["source"] or "dynamic") != "watchlist"]
+            if len(dyn_rows) >= max_daily:
                 return {"ok": False, "reason": "daily_quota_full", "message": f"今日全天新机会额度({max_daily}只)已用满"}
-            if bucket == "morning" and sum(1 for r in rows if r["session_bucket"] == "morning") >= max_morning:
+            if bucket == "morning" and sum(1 for r in dyn_rows if r["session_bucket"] == "morning") >= max_morning:
                 return {"ok": False, "reason": "morning_quota_full", "message": f"上午新机会额度({max_morning}只)已用满（保留名额给下午）"}
-            if bucket == "afternoon" and sum(1 for r in rows if r["session_bucket"] == "afternoon") >= max_afternoon:
+            if bucket == "afternoon" and sum(1 for r in dyn_rows if r["session_bucket"] == "afternoon") >= max_afternoon:
                 return {"ok": False, "reason": "afternoon_quota_full", "message": f"下午新机会额度({max_afternoon}只)已用满"}
+
+            # Atomic cash & position-cap mutex inside the SAME BEGIN IMMEDIATE transaction!
+            if check_cash_mutex and need_cash > 0:
+                total_asset = float(acct_cfg.get("total_asset", 7700.0))
+                max_single_pct = float(acct_cfg.get("max_single_pos_pct", 40.0)) / 100.0
+                max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
+
+                open_real = conn.execute(
+                    "SELECT code, buy_price, shares FROM trades WHERE status = 'open' AND COALESCE(account_type, 'real') = 'real'"
+                ).fetchall()
+                used_mv = round(sum(float(t["buy_price"]) * int(t["shares"]) for t in open_real), 2)
+                same_code_mv = round(
+                    sum(float(t["buy_price"]) * int(t["shares"]) for t in open_real if str(t["code"]).zfill(6) == code),
+                    2,
+                )
+
+                cash_statuses = ("pending", "sent", "unknown", "shadow_ready") if shadow_mode else ("pending", "sent", "unknown")
+                ph = ",".join("?" for _ in cash_statuses)
+                res_rows = conn.execute(
+                    f"""
+                    SELECT reserved_cash, buy_amt, code
+                    FROM opportunity_events
+                    WHERE trade_date = ?
+                      AND cash_released = 0
+                      AND reserved_cash > 0
+                      AND status IN ({ph})
+                    """,
+                    (trade_date, *cash_statuses),
+                ).fetchall()
+                already_reserved = round(sum(float(r["reserved_cash"] or 0.0) for r in res_rows), 2)
+                reserved_mv_total = round(sum(float(r["buy_amt"] or 0.0) for r in res_rows), 2)
+                reserved_mv_same = round(
+                    sum(float(r["buy_amt"] or 0.0) for r in res_rows if str(r["code"]).zfill(6) == code),
+                    2,
+                )
+
+                base_cash = max(0.0, round(total_asset - used_mv, 2))
+                eff_cash = max(0.0, round(base_cash - already_reserved, 2))
+                single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv - reserved_mv_same, 2))
+                total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv - reserved_mv_total, 2))
+
+                if buy_amt > 0 and (buy_amt > single_mv_cap + 0.005 or buy_amt > total_mv_cap + 0.005):
+                    return {
+                        "ok": False,
+                        "reason": "cash_conflict_standby" if already_reserved > 0 else "position_cap_exceeded",
+                        "reserved_cash": already_reserved,
+                        "eff_cash": eff_cash,
+                        "need_cash": need_cash,
+                        "message": f"仓位上限互斥：本计划需市值 {buy_amt:.2f} 元，扣除持仓与已占位后单股上限剩余 {single_mv_cap:.2f} 元、总仓上限剩余 {total_mv_cap:.2f} 元",
+                    }
+                if need_cash > eff_cash + 0.005:
+                    reason_code = "cash_conflict_standby" if already_reserved > 0 else "insufficient_cash"
+                    return {
+                        "ok": False,
+                        "reason": reason_code,
+                        "reserved_cash": already_reserved,
+                        "eff_cash": eff_cash,
+                        "need_cash": need_cash,
+                        "message": f"共享可用资金互斥：本计划需 {need_cash:.2f} 元，今日未放弃候选已占位 {already_reserved:.2f} 元，剩余可用约 {eff_cash:.2f} 元；暂列为互斥备选，不推送手机。",
+                    }
 
         conn.execute(
             """
@@ -1551,8 +1654,8 @@ def reserve_opportunity_event(event: dict, *, consume_quota: bool = True, shadow
                 float(event.get("hard_net_loss") or 0.0),
                 float(event.get("target_net_profit") or 0.0),
                 float(event.get("exact_rr") or 0.0),
-                float(event.get("buy_amt") or 0.0),
-                float(event.get("reserved_cash") or 0.0),
+                buy_amt,
+                need_cash,
                 int(event.get("cash_released") or 0),
                 str(event.get("market_prev_light") or ""),
                 str(event.get("market_today_light") or ""),
@@ -1576,10 +1679,34 @@ def update_opportunity_delivery(
     delivery_status: str,
     reject_reason: str | None = None,
     release_cash: bool = False,
+    payload_patch: dict | None = None,
 ) -> None:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_conn() as conn:
-        if reject_reason is not None:
+        new_payload_json = None
+        if payload_patch:
+            row = conn.execute("SELECT payload_json FROM opportunity_events WHERE signal_id = ?", (signal_id,)).fetchone()
+            cur_p = {}
+            if row and row["payload_json"]:
+                try:
+                    cur_p = json.loads(row["payload_json"])
+                except Exception:
+                    cur_p = {}
+            cur_p.update(payload_patch)
+            new_payload_json = json.dumps(cur_p, ensure_ascii=False)
+
+        if reject_reason is not None and new_payload_json is not None:
+            conn.execute(
+                """
+                UPDATE opportunity_events
+                SET status = ?, delivery_status = ?, reject_reason = ?, payload_json = ?,
+                    cash_released = CASE WHEN ? THEN 1 ELSE cash_released END,
+                    updated_at = ?
+                WHERE signal_id = ?
+                """,
+                (status, delivery_status, reject_reason, new_payload_json, 1 if release_cash else 0, now, signal_id),
+            )
+        elif reject_reason is not None:
             conn.execute(
                 """
                 UPDATE opportunity_events
@@ -1589,6 +1716,17 @@ def update_opportunity_delivery(
                 WHERE signal_id = ?
                 """,
                 (status, delivery_status, reject_reason, 1 if release_cash else 0, now, signal_id),
+            )
+        elif new_payload_json is not None:
+            conn.execute(
+                """
+                UPDATE opportunity_events
+                SET status = ?, delivery_status = ?, payload_json = ?,
+                    cash_released = CASE WHEN ? THEN 1 ELSE cash_released END,
+                    updated_at = ?
+                WHERE signal_id = ?
+                """,
+                (status, delivery_status, new_payload_json, 1 if release_cash else 0, now, signal_id),
             )
         else:
             conn.execute(
@@ -1639,4 +1777,87 @@ def list_opportunity_events(trade_date: str | None = None, limit: int = 80) -> l
             d["payload"] = {}
         out.append(d)
     return out
+
+
+# ---------------- v1.7.1 持久化动态跟踪计划（生效时间、失效价与计划 ID 跨重启与午休保留） ----------------
+def upsert_active_discovery_plan(
+    trade_date: str,
+    code: str,
+    *,
+    plan_id: str,
+    strategy_id: str,
+    effective_at: str,
+    effective_hhmm: str,
+    invalid_price: float,
+    pattern_upper_bound: float = 0.0,
+) -> dict:
+    """首次建立动态追踪计划时固化生效时间与失效价，重启或再次命中时绝不覆盖原生效时间与原失效价"""
+    c = str(code).zfill(6)
+    now = effective_at or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT * FROM active_discovery_plans WHERE trade_date = ? AND code = ?",
+            (trade_date, c),
+        ).fetchone()
+        if existing:
+            return dict(existing)
+        conn.execute(
+            """
+            INSERT INTO active_discovery_plans (
+                trade_date, code, plan_id, strategy_id, effective_at, effective_hhmm,
+                invalid_price, pattern_upper_bound, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            """,
+            (
+                trade_date,
+                c,
+                plan_id,
+                strategy_id,
+                effective_at,
+                effective_hhmm,
+                float(invalid_price or 0.0),
+                float(pattern_upper_bound or 0.0),
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM active_discovery_plans WHERE trade_date = ? AND code = ?",
+            (trade_date, c),
+        ).fetchone()
+        return dict(row)
+
+
+def get_active_discovery_plan(trade_date: str, code: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM active_discovery_plans WHERE trade_date = ? AND code = ?",
+            (trade_date, str(code).zfill(6)),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_active_discovery_plans(trade_date: str, status: str | None = None) -> list[dict]:
+    with get_conn() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM active_discovery_plans WHERE trade_date = ? AND status = ? ORDER BY created_at ASC",
+                (trade_date, status),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM active_discovery_plans WHERE trade_date = ? ORDER BY created_at ASC",
+                (trade_date,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_active_discovery_plan_status(trade_date: str, code: str, status: str) -> None:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE active_discovery_plans SET status = ?, updated_at = ? WHERE trade_date = ? AND code = ?",
+            (status, now, trade_date, str(code).zfill(6)),
+        )
+
 

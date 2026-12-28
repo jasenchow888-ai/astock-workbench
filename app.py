@@ -16,7 +16,7 @@ import webbrowser
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.ai_service import ai_journal_review, ai_plan_critique, ai_risk_check, test_ai_connection
@@ -51,6 +51,7 @@ from backend.intraday_scanner import (
     auto_start_scanner_if_enabled,
     ensure_daily_universe,
     get_scanner_status,
+    invalidate_universe_cache,
     run_discovery_round,
     start_scanner,
     stop_scanner,
@@ -75,6 +76,7 @@ from backend.market_data import (
     start_fundamentals_update,
 )
 from backend.monitor import (
+    _enabled_external_channels,
     auto_start_if_enabled,
     dispatch_external_notification,
     evaluate_intraday_once,
@@ -93,7 +95,7 @@ from backend.strategies import (
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -130,11 +132,16 @@ def serve_index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html"))
 
 
+@app.get("/favicon.ico", include_in_schema=False)
+def serve_favicon():
+    return Response(status_code=204)
+
+
 # ---------------- 1. 首页总览与市场温度计 ----------------
 @app.get("/api/overview")
 def api_overview():
     now_bj = now_beijing()
-    market = get_market_thermometer(now_bj=now_bj)
+    market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=True)
     settings = get_settings()
     watchlist = list_watchlist()
     open_trades = list_trades("open", account_type="real")
@@ -201,7 +208,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.6.2",
+        "version": "1.7.1",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market,
         "account": settings["account"],
@@ -229,6 +236,7 @@ def api_overview():
             "win_rate": p_win_rate,
             "total_net_pnl": p_total_pnl,
         },
+        "discovery": get_scanner_status(trade_date=now_bj.date().isoformat()),
         "data_info": {
             "is_demo": not has_real,
             "data_dir": data_dir,
@@ -236,6 +244,22 @@ def api_overview():
             "update_state": get_update_status(),
             "monitor_state": get_monitor_state(),
         },
+    }
+
+
+@app.get("/api/live-status")
+def api_live_status():
+    """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
+    now_bj = now_beijing()
+    market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
+    alerts = list_alerts(10)
+    return {
+        "version": "1.7.1",
+        "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        "market": market,
+        "monitor_state": get_monitor_state(),
+        "discovery": get_scanner_status(trade_date=now_bj.date().isoformat()),
+        "unread_alerts": sum(1 for a in alerts if not a["is_read"]),
     }
 
 
@@ -247,12 +271,16 @@ def api_list_strategies():
 
 @app.post("/api/strategies")
 def api_save_strategy(payload: dict):
-    return {"strategy": save_strategy(payload)}
+    st = save_strategy(payload)
+    invalidate_universe_cache()
+    return {"strategy": st}
 
 
 @app.delete("/api/strategies/{strategy_id}")
 def api_delete_strategy(strategy_id: str):
     ok = delete_strategy(strategy_id)
+    if ok:
+        invalidate_universe_cache()
     if not ok:
         raise HTTPException(status_code=400, detail="内置策略模板不可删除，可使用「恢复默认」")
     return {"ok": True}
@@ -358,7 +386,7 @@ def api_calc_eval(payload: dict):
         used_mv=used_mv,
         same_code_mv=same_mv,
         custom_shares=payload.get("shares"),
-        market=get_market_thermometer(),
+        market=get_shared_market_state(max_age_sec=12.0, allow_live_fetch=True),
         used_mv_loaded=used_mv_loaded,
         is_demo_data=bool(payload.get("is_demo_data", False)),
     )
@@ -553,7 +581,7 @@ def api_create_trade(payload: dict):
                 payload = {**payload, "market_level": "unknown_historical"}
             else:
                 try:
-                    payload = {**payload, "market_level": get_market_thermometer().get("level", "")}
+                    payload = {**payload, "market_level": get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False).get("level", "")}
                 except Exception:
                     pass
         return {"trade": create_trade(payload)}
@@ -638,12 +666,18 @@ def api_discovery_status():
 
 @app.post("/api/discovery/toggle")
 def api_discovery_toggle(payload: dict):
-    """独立切换全市场盘中发现开关与正式手机推送开关（绝不按日期自动解锁，关闭发现时保留作废/额度与持仓风控）"""
+    """独立切换全市场盘中发现开关与动态发现正式手机推送开关（绝不按日期自动解锁，关闭发现时保留作废/额度与实盘持仓风控）"""
     patch_disc = {}
     if "enabled" in payload:
         patch_disc["enabled"] = bool(payload["enabled"])
     if "push_live_enabled" in payload:
-        patch_disc["push_live_enabled"] = bool(payload["push_live_enabled"])
+        want_live = bool(payload["push_live_enabled"])
+        if want_live and not _enabled_external_channels():
+            raise HTTPException(
+                status_code=400,
+                detail="尚未启用任何手机通知通道（钉钉/飞书/QQ邮箱），禁止开启正式推手机；请先到「设置与 AI」配置并单测通道后再开启。",
+            )
+        patch_disc["push_live_enabled"] = want_live
     if patch_disc:
         save_settings({"discovery": patch_disc})
     if "enabled" in patch_disc:
@@ -687,6 +721,7 @@ def api_read_all_alerts():
 @app.post("/api/data/update")
 def api_start_update(payload: dict):
     scope = payload.get("scope", "watchlist")
+    invalidate_universe_cache()
     return start_full_data_update(scope=scope)
 
 
@@ -697,6 +732,7 @@ def api_update_status():
 
 @app.post("/api/data/fundamentals-update")
 def api_start_fundamentals():
+    invalidate_universe_cache()
     return start_fundamentals_update()
 
 

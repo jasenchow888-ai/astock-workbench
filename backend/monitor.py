@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import smtplib
+import socket
 import threading
 import time
 import urllib.error
@@ -21,6 +22,7 @@ from backend.db import (
     list_trades,
     list_watchlist,
     record_daily_void,
+    reserve_opportunity_event,
     set_meta,
     update_trade_peak_price,
 )
@@ -219,6 +221,16 @@ def _explain_dingtalk_error(resp: dict) -> str:
     return f"钉钉返回失败(errcode={errcode})：{errmsg}"
 
 
+def _is_ambiguous_transport_error(exc: Exception) -> bool:
+    """区分「响应超时/连接中断（服务端可能已收，结果未知）」与「明确拒绝/配置缺失」"""
+    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+        return True
+    low = str(exc or "").lower()
+    return any(tok in low for tok in ("timed out", "timeout", "read timed out", "connection reset", "remote end closed"))
+
+
 def dispatch_external_notification(
     title: str,
     body: str,
@@ -241,7 +253,9 @@ def dispatch_external_notification(
     feishu_keyword = (cfg.get("feishu_keyword") or "").strip()
     if want_feishu and feishu_enabled:
         if not feishu:
-            errors.append("飞书已开启，但尚未填写 Webhook 地址")
+            err_txt = "飞书已开启，但尚未填写 Webhook 地址"
+            errors.append(err_txt)
+            details.append({"channel": "feishu", "ok": False, "outcome": "failed", "route": "", "message": err_txt})
         else:
             try:
                 payload = _build_feishu_payload(title, body, secret=feishu_secret, keyword=feishu_keyword)
@@ -249,15 +263,16 @@ def dispatch_external_notification(
                 ok_feishu = (resp.get("code") == 0) or (resp.get("StatusCode") == 0)
                 if ok_feishu:
                     sent.append(f"飞书({route})")
-                    details.append({"channel": "feishu", "ok": True, "route": route, "message": f"发送成功（{route}）"})
+                    details.append({"channel": "feishu", "ok": True, "outcome": "platform_accepted", "route": route, "message": f"平台已接受（{route}）"})
                 else:
                     err_txt = _explain_feishu_error(resp)
                     errors.append(err_txt)
-                    details.append({"channel": "feishu", "ok": False, "route": route, "message": err_txt})
+                    details.append({"channel": "feishu", "ok": False, "outcome": "failed", "route": route, "message": err_txt})
             except Exception as e:
-                err_txt = f"飞书网络发送失败：{e}"
+                outcome = "unknown" if _is_ambiguous_transport_error(e) else "failed"
+                err_txt = f"飞书网络{'超时/结果未知' if outcome == 'unknown' else '发送失败'}：{e}"
                 errors.append(err_txt)
-                details.append({"channel": "feishu", "ok": False, "route": "", "message": err_txt})
+                details.append({"channel": "feishu", "ok": False, "outcome": outcome, "route": "", "message": err_txt})
 
     # 2. DingTalk (钉钉)
     ding_enabled = bool(cfg.get("dingtalk_enabled")) if only_channel in (None, "all") else want_ding
@@ -266,22 +281,25 @@ def dispatch_external_notification(
     ding_keyword = (cfg.get("dingtalk_keyword") or "").strip()
     if want_ding and ding_enabled:
         if not ding:
-            errors.append("钉钉已开启，但尚未填写 Webhook 地址")
+            err_txt = "钉钉已开启，但尚未填写 Webhook 地址"
+            errors.append(err_txt)
+            details.append({"channel": "dingtalk", "ok": False, "outcome": "failed", "route": "", "message": err_txt})
         else:
             try:
                 url, payload = _build_dingtalk_request(ding, title, body, secret=ding_secret, keyword=ding_keyword)
                 resp, route = _post_json_smart(url, payload)
                 if resp.get("errcode") == 0:
                     sent.append(f"钉钉({route})")
-                    details.append({"channel": "dingtalk", "ok": True, "route": route, "message": f"发送成功（{route}）"})
+                    details.append({"channel": "dingtalk", "ok": True, "outcome": "platform_accepted", "route": route, "message": f"平台已接受（{route}）"})
                 else:
                     err_txt = _explain_dingtalk_error(resp)
                     errors.append(err_txt)
-                    details.append({"channel": "dingtalk", "ok": False, "route": route, "message": err_txt})
+                    details.append({"channel": "dingtalk", "ok": False, "outcome": "failed", "route": route, "message": err_txt})
             except Exception as e:
-                err_txt = f"钉钉网络发送失败：{e}"
+                outcome = "unknown" if _is_ambiguous_transport_error(e) else "failed"
+                err_txt = f"钉钉网络{'超时/结果未知' if outcome == 'unknown' else '发送失败'}：{e}"
                 errors.append(err_txt)
-                details.append({"channel": "dingtalk", "ok": False, "route": "", "message": err_txt})
+                details.append({"channel": "dingtalk", "ok": False, "outcome": outcome, "route": "", "message": err_txt})
 
     # 3. Email (QQ邮箱免费推微信：自动兼容 SSL 465 与 STARTTLS 587 双端口，并自动去除授权码空格)
     ecfg = cfg.get("email", {})
@@ -293,7 +311,7 @@ def dispatch_external_notification(
         if not (sender and auth_code and receiver):
             err_txt = "QQ邮箱已开启，请补全发件邮箱、16位授权码和收件邮箱"
             errors.append(err_txt)
-            details.append({"channel": "email", "ok": False, "route": "", "message": err_txt})
+            details.append({"channel": "email", "ok": False, "outcome": "failed", "route": "", "message": err_txt})
         else:
             msg = MIMEText(body, "plain", "utf-8")
             msg["Subject"] = f"【A股工作台】{title}"
@@ -318,18 +336,26 @@ def dispatch_external_notification(
                             s.login(sender, auth_code)
                             s.sendmail(sender, [receiver], msg.as_string())
                     sent.append("QQ邮箱")
-                    details.append({"channel": "email", "ok": True, "route": f"SMTP:{p}", "message": f"发送成功（SMTP {p}）"})
+                    details.append({"channel": "email", "ok": True, "outcome": "platform_accepted", "route": f"SMTP:{p}", "message": f"平台已接受（SMTP {p}）"})
                     ok_email = True
                     break
                 except Exception as e:
                     last_err = e
             if not ok_email and last_err is not None:
-                err_txt = f"邮箱发送失败：{last_err}"
+                outcome = "unknown" if _is_ambiguous_transport_error(last_err) else "failed"
+                err_txt = f"邮箱{'超时/结果未知' if outcome == 'unknown' else '发送失败'}：{last_err}"
                 errors.append(err_txt)
-                details.append({"channel": "email", "ok": False, "route": "", "message": err_txt})
+                details.append({"channel": "email", "ok": False, "outcome": outcome, "route": "", "message": err_txt})
 
     if return_detail:
-        return {"ok": len(sent) > 0 and len(errors) == 0, "partial_ok": len(sent) > 0, "channels": sent, "errors": errors, "details": details}
+        return {
+            "ok": len(sent) > 0 and len(errors) == 0,
+            "partial_ok": len(sent) > 0,
+            "has_unknown": any(d.get("outcome") == "unknown" for d in details),
+            "channels": sent,
+            "errors": errors,
+            "details": details,
+        }
     return sent
 
 
@@ -583,7 +609,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         # 1. Check market thermometer & light transition (index failure NEVER stops holding risk checks!)
         mkt = {}
         try:
-            mkt = get_market_thermometer(now_bj=now_dt)
+            mkt = get_market_thermometer(now_bj=now_dt, require_afternoon_fresh=True)
             if now_bj is None:
                 update_shared_market_state(mkt)
             _check_market_light_transition(mkt, _emit)
@@ -622,7 +648,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             c = t["code"]
             name = t["name"]
             q = quotes.get(c)
-            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt)
+            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt, require_afternoon_fresh=True)
             if not q_ok:
                 quote_warnings[c] = q_reason
                 holding_degraded = True
@@ -693,14 +719,15 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
         occupied_dynamic_codes = set(get_quota_usage(today_str).get("occupied_codes") or [])
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        wl_bucket = "afternoon" if mins_now >= 13 * 60 else "morning"
 
         # B. 重点盯盘池（仅 status == 'focus'；无实盘持仓的幽灵 holding 不再触发兜底预警）
-        # 顺序严格修正（GPT v0.4 3⑤）：先记录高开/破位作废（即使红灯或早盘保护期内也立即落盘持久化），再执行大盘与时段限制！
+        # 顺序严格修正（GPT v0.4 3⑤）：先校验源时间戳与午后新鲜度，再记录高开/破位作废（即使红灯或早盘保护期内也立即落盘持久化），再执行大盘与时段限制！
         for w in focus_items:
             c = w["code"]
             name = w["name"]
             q = quotes.get(c)
-            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt)
+            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt, require_afternoon_fresh=True)
             if not q_ok:
                 quote_warnings[c] = q_reason
                 continue
@@ -769,7 +796,30 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
             if price <= buy_plan:
                 msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元），请人工核对大盘、分时与仓位纪律后再决定。"
-                _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
+                em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
+                if em_res in ("delivered", "local_only"):
+                    try:
+                        reserve_opportunity_event(
+                            {
+                                "signal_id": f"{today_str}:{c}:wl_buy_hit",
+                                "trade_date": today_str,
+                                "code": c,
+                                "name": name,
+                                "strategy_id": w.get("strategy_id") or "watchlist",
+                                "source": "watchlist",
+                                "session_bucket": wl_bucket,
+                                "status": "watchlist_notified",
+                                "delivery_status": "none",
+                                "buy_price": buy_plan,
+                                "soft_stop": soft_stop,
+                                "hard_stop": hard_stop,
+                                "target_price": float(w.get("target_price") or 0.0),
+                                "created_at": now_str,
+                            },
+                            consume_quota=False,
+                        )
+                    except Exception:
+                        pass
             elif near_pct > 0 and buy_plan < price <= buy_plan * (1.0 + near_pct):
                 msg = f"价格接近：{name}接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。"
                 _emit(c, name, entity, "buy_near", f"{buy_plan:.2f}", "buy_near", "接近计划买价", msg, price)

@@ -77,11 +77,11 @@ def is_quote_fresh_for_live(
     now_bj: dt.datetime | None = None,
     max_stale_seconds: int = 300,
     allow_post_close: bool = False,
-    require_afternoon_fresh: bool = False,
+    require_afternoon_fresh: bool = True,
 ) -> tuple[bool, str]:
     """严格核验实时报价是否可用于实盘/盘中风控判断。
     核查：is_live=True、is_demo!=True、价格>0、完整北京时间时间戳、交易日一致、非未来时间、盘中非冻结过期。
-    当 require_afternoon_fresh=True 时，13:00–15:00 强制要求报价时间戳 >= 13:00:00（严禁 13:02 沿用 11:29 上午价）。
+    默认 require_afternoon_fresh=True：13:00–15:00 强制要求报价时间戳 >= 13:00:00（严禁 13:02 沿用 11:29 上午价）。
     """
     if not isinstance(q, dict):
         return False, "缺少报价数据"
@@ -132,13 +132,10 @@ def is_quote_fresh_for_live(
             return True, "ok"
         return False, f"午休期间报价停留在 {q_dt.strftime('%H:%M:%S')}（过旧）"
 
-    # Afternoon session (13:00 - 15:00)
+    # Afternoon session (13:00 - 15:00): strictly require afternoon quote (>= 13:00)
     if 13 * 60 <= hm_now <= 15 * 60:
         if require_afternoon_fresh and hm_q < 13 * 60:
-            return False, f"午后时段拒绝上午报价（停留在 {q_dt.strftime('%H:%M:%S')}，须取得 13:00 后新报价）"
-        # First 5 minutes after 13:00 open allow 11:29-11:30 quote ONLY when require_afternoon_fresh=False
-        if (not require_afternoon_fresh) and hm_now <= 13 * 60 + 5 and hm_q >= 11 * 60 + 25:
-            return True, "ok"
+            return False, f"午后时段拒绝上午冻结报价（停留在 {q_dt.strftime('%H:%M:%S')}，须取得 13:00 后新报价）"
         age = (now_dt - q_dt).total_seconds()
         if age > max_stale_seconds:
             return False, f"盘中报价冻结超 {int(age)} 秒（停留于 {q_dt.strftime('%H:%M:%S')}）"
@@ -762,13 +759,13 @@ def load_index_bars_with_status(
                 merged_bars = hist_bars + [
                     {
                         "date": today_str,
-                        "open": iq["open"],
-                        "high": iq["high"],
-                        "low": iq["low"],
-                        "close": iq["price"],
-                        "volume": iq["volume"],
-                        "amount": iq["amount"],
-                        "amount_estimated": iq["amount"] is None,
+                        "open": float(iq.get("open") or iq["price"]),
+                        "high": float(iq.get("high") or iq["price"]),
+                        "low": float(iq.get("low") or iq["price"]),
+                        "close": float(iq["price"]),
+                        "volume": float(iq.get("volume") or 0.0),
+                        "amount": iq.get("amount"),
+                        "amount_estimated": iq.get("amount") is None,
                         "turnover": None,
                     }
                 ]
@@ -2122,18 +2119,24 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
     }
 
 
-def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = False) -> dict:
+def fetch_recent_announcements(
+    code: str,
+    days: int = 30,
+    force_refresh: bool = False,
+    route_group: str = "domestic",
+) -> dict:
     """抓取个股近 N 天完整窗口公告标题并用风险关键词初筛。
     - 完整翻页直至超出日期窗口或拉满 total_hits（含去重、重复页检测、页数安全上限）。
     - 任一页失败、结构异常或未翻完时绝不判 clean：已命中风险标 risk_incomplete，未命中标 incomplete/error。
     - 返回全部窗口内公告明细（风险命中项置顶可追溯，不截断丢弃第 26+ 条）。
+    - 支持独立 route_group（如 scanner），避免扫描公告请求污染 domestic 通道。
     """
     c = str(code).zfill(6)
     cache_key = f"ann_{c}_{days}"
     if not force_refresh:
         cached = _cache_get(cache_key, ttl=600.0)
         if cached is not None:
-            return cached
+            return {**cached, "from_cache": True}
 
     risk_keywords = ["减持", "立案", "处罚", "警示函", "预亏", "亏损", "诉讼", "仲裁", "停牌", "退市", "质押", "解禁", "问询函"]
     cutoff = (now_beijing().date() - dt.timedelta(days=days)).strftime("%Y-%m-%d")
@@ -2158,7 +2161,7 @@ def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = 
         raw_list = None
         for attempt in range(2):
             try:
-                txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/")
+                txt = _http_get(url, timeout=8.0, referer="https://data.eastmoney.com/", route_group=route_group)
                 obj = json.loads(txt)
                 data_node = obj.get("data") if isinstance(obj, dict) else None
                 rl = data_node.get("list") if isinstance(data_node, dict) else None
@@ -2255,7 +2258,7 @@ def fetch_recent_announcements(code: str, days: int = 30, force_refresh: bool = 
         "risk_items": risk_items,
         "items": ordered_items,
         "note": "公告排雷基于标题关键词初筛，未解析 PDF 正文；高危或未完整拉取项请结合券商/巨潮原文人工复核。",
-        "fetched_at": dt.datetime.now().strftime("%H:%M:%S"),
+        "fetched_at": now_beijing().strftime("%H:%M:%S"),
     }
     if live and complete:
         _cache_set(cache_key, result)

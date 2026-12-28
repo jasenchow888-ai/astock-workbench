@@ -1,11 +1,17 @@
-"""v1.7.0 全市场盘中机会监控与实盘候选复核引擎（独立线程、独立限流、默认工程观察模式）
+"""v1.7.1 全市场盘中机会监控与实盘候选复核引擎（独立线程、独立限流、默认工程观察模式）
 
-架构边界与铁律：
-1. 与 backend/monitor.py 实盘持仓风控完全隔离：独立线程、独立锁、独立网络通道组 route_group="scanner"；
-   发生 429 限流或降级时仅影响扫描自身，绝不污染 domestic 持仓风控链路。
-2. 严禁自动交易、严禁模拟盘门槛、严禁按日期自动解锁正式推送（push_live_enabled 默认 False，须用户验收后手动开启）。
-3. 严禁假数据/演示数据进入终审；严格执行方案 A（结构硬止损 3%~7.5% + 真实前 60 日高点×0.99 + 硬止损净亏 ≤ 预算 + 精确 Decimal 净盈亏比 ≥ 1.5）。
-4. 严格执行时段窗口（09:55-11:30、13:00-14:50）、原子额度（上午≤2/下午≤2/全天≤3/每股≤1）、共享资金互斥与重启持久化作废。
+v1.7.1 返修核心强化（逐项对齐 GPT 交付复核单 01–07 及第三节）：
+1. 严格解包并校验 fetch_intraday_m1_ohlc() 与 fetch_intraday_series() 的真实返回字典（bars/time、points/exact_vwap），
+   绝不拿图表近似 vwap 冒充交易所真实累计额精确 VWAP；分时与公告全程透传 route_group="scanner"；单只异常绝不中断后续标的。
+2. 所有计数、判作废、阶段一评估与终审前均强制校验 is_quote_fresh_for_live(..., require_afternoon_fresh=True)，
+   过期/昨日/午后上午旧价绝不计入有效覆盖率，绝不污染 daily_voids，并分别暴露全池日线完整率与本轮新鲜报价覆盖率。
+3. 动态跟踪计划（effective_at 秒级时间、invalid_price、plan_id）持久化到 SQLite active_discovery_plans，
+   跨重启、跨午休与红灯持续校验破位；严检末根分钟线滞后（默认≤2分钟），严禁生效前旧 K 线代过，严禁跨午休拼接企稳三根。
+4. 公告查询等耗时步骤后强制刷新时钟、双开关（enabled + push_live_enabled）、当日作废与新鲜行情重算，杜绝越过 14:50 或关闭开关仍外发。
+5. 无外部通道时绝不标 platform_accepted（标 local_only）；调用 dispatch_external_notification(return_detail=True)
+   准确区分 platform_accepted / failed / unknown（响应超时保占位防重启重发），并持久化 platform_accepted_at。
+6. 共享资金互斥、仓位上限与当日额度全部放入 SQLite 单一 BEGIN IMMEDIATE 写事务，并发双线程绝不超额分配。
+7. 策略/数据变更自动重建可达池；阶段二显式记录候选积压与轮转偏移，避免排名靠后标的永久饿死。
 """
 import datetime as dt
 import math
@@ -13,17 +19,23 @@ import statistics
 import threading
 import time
 import uuid
+from typing import Callable
 
 from backend.db import (
     add_alert,
+    get_active_discovery_plan,
     get_active_reserved_cash,
     get_quota_usage,
     get_settings,
     is_code_voided_today,
+    list_active_discovery_plans,
     list_opportunity_events,
+    list_strategies,
     record_daily_void,
     reserve_opportunity_event,
+    update_active_discovery_plan_status,
     update_opportunity_delivery,
+    upsert_active_discovery_plan,
 )
 from backend.market_data import (
     BJ_TZ,
@@ -32,6 +44,7 @@ from backend.market_data import (
     fetch_intraday_series,
     fetch_live_quotes_strict,
     fetch_recent_announcements,
+    is_quote_fresh_for_live,
     now_beijing,
 )
 from backend.monitor import _enabled_external_channels, _is_high_open_gt_3pct, dispatch_external_notification
@@ -46,14 +59,14 @@ from backend.strategies import (
 )
 
 _SCANNER_LOCK = threading.Lock()
+_ROUND_RUN_LOCK = threading.Lock()
 _SCANNER_STOP_EVENT = threading.Event()
 _SCANNER_THREAD: threading.Thread | None = None
 
-# In-memory daily state (rebuilt on date change or manual reload; persistent voids & quotas live in SQLite)
-_UNIVERSE_CACHE: dict = {"trade_date": "", "data": None}
-_STAGE1_TRACKERS: dict[tuple[str, str], dict] = {}
-_M1_CACHE: dict[tuple[str, str, str], dict] = {}  # (date, code, latest_min_key) -> result
-_PENDING_RETRY_CANCELLED = False
+# Cache keyed by (trade_date, cache_fingerprint) so strategy or data updates auto-rebuild!
+_UNIVERSE_CACHE: dict = {"key": "", "data": None}
+_M1_CACHE: dict[tuple[str, str, str], dict] = {}
+_STAGE2_ROTATION_OFFSET: int = 0
 
 SCANNER_STATE: dict = {
     "running": False,
@@ -61,6 +74,10 @@ SCANNER_STATE: dict = {
     "push_live_enabled": False,
     "trade_date": "",
     "total_universe": 0,
+    "full_universe_count": 0,
+    "kline_complete_count": 0,
+    "kline_missing_count": 0,
+    "kline_complete_pct": 0.0,
     "reachable_count": 0,
     "pending_review_count": 0,
     "strategy_counts": {},
@@ -72,7 +89,12 @@ SCANNER_STATE: dict = {
     "coverage_pct": 0.0,
     "valid_count": 0,
     "suspended_count": 0,
+    "stale_count": 0,
     "missing_count": 0,
+    "stage1_total_count": 0,
+    "stage2_checked_count": 0,
+    "stage2_backlog_count": 0,
+    "stage2_rotation_offset": 0,
     "rate_limited": False,
     "degrade_reason": "",
     "last_summary": "全市场盘中机会监控尚未启动",
@@ -97,16 +119,29 @@ SCANNER_STATE: dict = {
 }
 
 
+def invalidate_universe_cache() -> None:
+    """策略参数变更或本地日线/财务数据更新后调用，确保下一轮自动重建可达池"""
+    with _SCANNER_LOCK:
+        _UNIVERSE_CACHE["key"] = ""
+        _UNIVERSE_CACHE["data"] = None
+
+
 def reset_scanner_runtime_state() -> None:
     """仅用于隔离测试或新交易日重置内存缓存（不清空 SQLite 持久化记录）"""
+    global _STAGE2_ROTATION_OFFSET
     _SCANNER_STOP_EVENT.clear()
     with _SCANNER_LOCK:
-        _UNIVERSE_CACHE["trade_date"] = ""
+        _UNIVERSE_CACHE["key"] = ""
         _UNIVERSE_CACHE["data"] = None
-        _STAGE1_TRACKERS.clear()
         _M1_CACHE.clear()
+        _STAGE2_ROTATION_OFFSET = 0
         SCANNER_STATE["stage1_candidates"] = []
         SCANNER_STATE["tail_v2_previews"] = []
+        SCANNER_STATE["stage1_total_count"] = 0
+        SCANNER_STATE["stage2_checked_count"] = 0
+        SCANNER_STATE["stage2_backlog_count"] = 0
+        SCANNER_STATE["stage2_rotation_offset"] = 0
+        SCANNER_STATE["stale_count"] = 0
         SCANNER_STATE["dual_freshness_stats"] = {
             "strict_pass": 0,
             "strict_reject_wide_pass": 0,
@@ -144,78 +179,208 @@ def _session_bucket_for_time(now_dt: dt.datetime) -> tuple[bool, str, str]:
     return False, "closed", "非交易时段"
 
 
+def _hhmm_to_min(hhmm: str) -> int | None:
+    try:
+        s = str(hhmm or "").strip()
+        if len(s) == 4 and s.isdigit():
+            return int(s[:2]) * 60 + int(s[2:4])
+        if len(s) >= 5 and s[2] == ":":
+            return int(s[:2]) * 60 + int(s[3:5])
+    except Exception:
+        pass
+    return None
+
+
+def _min_to_hhmm(m: int) -> str:
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
 def _expected_trading_minutes_between(start_hhmm: str, end_hhmm: str) -> list[str]:
     """返回同一半场（上午 09:31..11:30 或下午 13:01..15:00）内闭区间的标准 1 分钟结束时间戳列表，绝不跨越午休拼接"""
-    try:
-        sh, sm = int(start_hhmm[:2]), int(start_hhmm[3:5])
-        eh, em = int(end_hhmm[:2]), int(end_hhmm[3:5])
-    except Exception:
+    s_min = _hhmm_to_min(start_hhmm)
+    e_min = _hhmm_to_min(end_hhmm)
+    if s_min is None or e_min is None or e_min < s_min:
         return []
-    s_min = sh * 60 + sm
-    e_min = eh * 60 + em
-    if e_min < s_min:
-        return []
-    # Do not stitch across lunch break (11:30 -> 13:01)
     if s_min <= 11 * 60 + 30 and e_min >= 13 * 60 + 1:
         return []
-    out = []
-    for m in range(s_min, e_min + 1):
-        out.append(f"{m // 60:02d}:{m % 60:02d}")
-    return out
+    return [_min_to_hhmm(m) for m in range(s_min, e_min + 1)]
+
+
+def _expected_latest_completed_bar_min(now_bj: dt.datetime, settle_delay_sec: int) -> int | None:
+    """给定当前北京时间与结算缓冲秒数，计算当前半场理论上最新已完成 1 分钟 K 线的结束分钟数"""
+    eff_dt = now_bj - dt.timedelta(seconds=int(settle_delay_sec))
+    hm = eff_dt.hour * 60 + eff_dt.minute
+    # Clamp to active trading bar-end minutes: 09:31..11:30, 13:01..15:00
+    if 9 * 60 + 31 <= hm <= 11 * 60 + 30:
+        return hm
+    if 11 * 60 + 30 < hm < 13 * 60 + 1:
+        return 11 * 60 + 30
+    if 13 * 60 + 1 <= hm <= 15 * 60:
+        return hm
+    if hm > 15 * 60:
+        return 15 * 60
+    return None
+
+
+def _parse_effective_boundary(
+    effective_at: str | None,
+    effective_at_hhmm: str | None,
+) -> tuple[str | None, str | None]:
+    """解析计划生效边界（适配腾讯分钟线“结束时间”标签）：
+    返回 (ambiguous_bar_hhmm, strict_post_start_hhmm)：
+    - 若提供精确到秒的 effective_at（如 '2026-12-25 10:20:35'）：
+      * 秒数 > 0：落于 (10:20, 10:21] 区间，因此 10:21 根为 mid-minute 歧义根，严格生效后从 10:22 起算；
+      * 秒数 == 0：恰好落于 10:20 结束时刻，无歧义根，严格生效后从 10:21 起算；
+    - 若仅提供分钟标签 effective_at_hhmm（如 '10:21'）：
+      * 10:21 根视为 mid-minute 歧义根，严格生效后从 10:22 起算（兼容既有单测语义）。
+    """
+    if effective_at:
+        s = str(effective_at).strip()
+        time_part = s.split(" ")[-1] if " " in s else s
+        parts = time_part.split(":")
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() and parts[2][:2].isdigit():
+            hh, mm, ss = int(parts[0]), int(parts[1]), int(parts[2][:2])
+            base_m = hh * 60 + mm
+            if ss == 0:
+                return None, _min_to_hhmm(base_m + 1)
+            amb_m = base_m + 1
+            return _min_to_hhmm(amb_m), _min_to_hhmm(amb_m + 1)
+    if effective_at_hhmm:
+        m = _hhmm_to_min(effective_at_hhmm)
+        if m is not None:
+            return _min_to_hhmm(m), _min_to_hhmm(m + 1)
+    return None, None
 
 
 def verify_m1_stabilization(
-    m1_bars: list[dict],
-    minute_series: list[dict],
+    m1_bars: dict | list[dict],
+    minute_series: dict | list[dict],
     now_bj: dt.datetime,
     *,
+    code: str | None = None,
+    effective_at: str | None = None,
     effective_at_hhmm: str | None = None,
     invalid_price: float | None = None,
     settle_delay_sec: int = 15,
+    max_bar_lag_min: int = 2,
     rebound_pct: float = 0.3,
 ) -> dict:
-    """阶段二核心纯函数：严格验证真实 1 分钟 K 线回踩企稳 + 同分钟交易所累计成交额 VWAP 回收。
+    """阶段二核心纯函数：严格验证真实 1 分钟 K 线回踩企稳 + 同分钟交易所累计成交额精确 VWAP 回收。
 
-    规则（对齐 GPT v0.4 第 3①、3③ 节）：
-    1. 仅使用当日且已确认完成的 1 分钟 K 线（bar_end_dt + settle_delay_sec <= now_bj），绝不用未走完的当前分钟；
-    2. 按半场核验分钟连续性（绝不跨 11:30–13:00 午休拼接），近 15 根内缺失 >= 2 根直接判未核验不放行；
-    3. 先验失效、再验企稳：
-       - 若计划在某分钟中途生效（effective_at_hhmm），绝不拿更早分钟去判作废；
-       - 若生效当分钟最低价 <= invalid_price，因单根 K 线无法证明先后顺序，判 ambiguous_mid_minute 仅观察；
-       - 若生效之后任一已完成分钟最低价 <= invalid_price，判 voided=True 当日永久作废；
-    4. 企稳条件：在有效观察区间内找到回踩低点所在分钟（完成后起算），之后连续 3 根已完成分钟均满足
-       low >= pullback_low（创新低则重新计时），且第 3 根（最新已完成分钟）收盘价同时满足：
-       - close >= pullback_low * (1 + rebound_pct / 100) （默认 +0.3%）
-       - close >= 同分钟精确累计 VWAP（minute_series 中必须存在对应分钟的 exact_vwap，缺失或不同步均不放行）。
+    支持直接传入 fetch_intraday_m1_ohlc() 与 fetch_intraday_series() 的真实返回字典（也兼容纯 list 单测夹具）：
+    1. 核验 is_live / rate_limited / code / date / has_exact_vwap，绝不用图表近似 vwap 替代 exact_vwap；
+    2. 仅使用当日已完成 1 分钟 K 线（bar_end_dt + settle_delay_sec <= now_bj）；
+    3. 核验跨全天（含跨午休）生效后破位：生效前低点不追溯，歧义根破位判 ambiguous_mid_minute 仅观察，
+       生效后任一已完成根（哪怕上午破位下午反弹）低点 <= invalid_price 一律判 voided=True 当日永久作废；
+    4. 严检最新已完成分钟线滞后（滞后超过 max_bar_lag_min 分钟判过期不放行）与近 15 根缺失 >= 2 根拒放；
+    5. 动态计划若已设定生效时间，严禁拿生效前的旧分钟线凑数通过，必须在生效后形成完整回踩与连续 3 根不破新低；
+    6. 企稳三根必须在同一半场内连续（绝不跨 11:30–13:00 午休拼接），且末根收盘同时 >= pullback_low*(1+0.3%) 与同分钟精确 VWAP。
     """
     today_str = now_bj.date().isoformat()
-    now_min = now_bj.hour * 60 + now_bj.minute
-    in_afternoon = now_min >= 13 * 60
+    norm_code = str(code).zfill(6) if code else None
 
-    # 1) Filter to today's strictly completed bars (bar_end + settle_delay_sec <= now_bj)
-    completed: list[dict] = []
-    for b in m1_bars or []:
+    # 1) Unpack and validate raw m1_bars payload
+    if isinstance(m1_bars, dict):
+        if m1_bars.get("rate_limited"):
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "rate_limited": True, "reason": "1分钟K线接口触发429限流"}
+        if not m1_bars.get("is_live"):
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": f"1分钟K线非实时有效数据({m1_bars.get('error', '')})"}
+        m1_code = str(m1_bars.get("code") or "").zfill(6) if m1_bars.get("code") else None
+        if norm_code and m1_code and m1_code != norm_code:
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": f"1分钟K线代码错配({m1_code}!={norm_code})"}
+        raw_bars = m1_bars.get("bars") or []
+    elif isinstance(m1_bars, list):
+        raw_bars = m1_bars
+    else:
+        return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": "1分钟K线数据结构无效"}
+
+    # 2) Unpack and validate raw minute_series payload (STRICT exact_vwap, NO chart approximation!)
+    strict_exact_vwap_only = False
+    if isinstance(minute_series, dict):
+        strict_exact_vwap_only = True
+        if minute_series.get("rate_limited"):
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "rate_limited": True, "reason": "分时接口触发429限流"}
+        if not minute_series.get("is_live"):
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": f"分时数据非实时有效({minute_series.get('error', '')})"}
+        ms_code = str(minute_series.get("code") or "").zfill(6) if minute_series.get("code") else None
+        if norm_code and ms_code and ms_code != norm_code:
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": f"分时数据代码错配({ms_code}!={norm_code})"}
+        ms_date = str(minute_series.get("date") or "").strip()
+        if ms_date and ms_date != today_str:
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": f"分时数据日期({ms_date})非当日({today_str})"}
+        if not minute_series.get("has_exact_vwap"):
+            return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": "分时数据缺少交易所累计成交额，无法计算精确VWAP（禁用图表近似均价）"}
+        raw_points = minute_series.get("points") or []
+    elif isinstance(minute_series, list):
+        raw_points = minute_series
+    else:
+        return {"ok": False, "voided": False, "ambiguous_mid_minute": False, "reason": "分时数据结构无效"}
+
+    # 3) Normalize ALL today's completed bars (both morning & afternoon) for cross-lunch invalidation check
+    all_completed_today: list[dict] = []
+    for b in raw_bars:
+        if not isinstance(b, dict):
+            continue
         if str(b.get("date") or "") != today_str:
             continue
-        hhmm = str(b.get("hhmm") or "")
-        if len(hhmm) != 5 or ":" not in hhmm:
+        raw_t = b.get("time") or b.get("hhmm") or ""
+        t_min = _hhmm_to_min(raw_t)
+        if t_min is None:
             continue
-        try:
-            bh, bm = int(hhmm[:2]), int(hhmm[3:5])
-        except Exception:
-            continue
+        hhmm = _min_to_hhmm(t_min)
+        bh, bm = t_min // 60, t_min % 60
         bar_end_dt = dt.datetime(now_bj.year, now_bj.month, now_bj.day, bh, bm, 0, tzinfo=BJ_TZ)
         if bar_end_dt + dt.timedelta(seconds=int(settle_delay_sec)) > now_bj:
             continue
-        # Session isolation: if afternoon, only confirm within afternoon session (do not stitch lunch)
-        bar_min = bh * 60 + bm
-        if in_afternoon and bar_min <= 11 * 60 + 30:
+        try:
+            lo = float(b["low"])
+            cl = float(b["close"])
+            hi = float(b["high"])
+        except Exception:
             continue
-        if (not in_afternoon) and bar_min >= 13 * 60:
+        if lo <= 0 or hi < lo:
             continue
-        completed.append(b)
+        all_completed_today.append({**b, "hhmm": hhmm, "time": hhmm, "_min": t_min, "low": lo, "close": cl, "high": hi})
 
-    completed.sort(key=lambda x: str(x.get("hhmm") or ""))
+    all_completed_today.sort(key=lambda x: x["_min"])
+
+    # 4) Cross-lunch post-effective invalidation check BEFORE session filtering!
+    amb_hhmm, post_start_hhmm = _parse_effective_boundary(effective_at, effective_at_hhmm)
+    if invalid_price is not None and float(invalid_price) > 0 and (amb_hhmm or post_start_hhmm):
+        inv_p = float(invalid_price)
+        for b in all_completed_today:
+            hhmm = b["hhmm"]
+            if post_start_hhmm and hhmm >= post_start_hhmm:
+                if b["low"] <= inv_p:
+                    return {
+                        "ok": False,
+                        "voided": True,
+                        "ambiguous_mid_minute": False,
+                        "reason": f"生效后已完成分钟 {hhmm} 最低价 {b['low']:.2f} 跌破失效价 {inv_p:.2f}，当日作废",
+                        "triggered_price": b["low"],
+                        "triggered_hhmm": hhmm,
+                        "completed_count": len(all_completed_today),
+                        "m1_gap_count": 0,
+                    }
+            elif amb_hhmm and hhmm == amb_hhmm:
+                if b["low"] <= inv_p:
+                    return {
+                        "ok": False,
+                        "voided": False,
+                        "ambiguous_mid_minute": True,
+                        "reason": f"计划于 {amb_hhmm} 分钟中途生效且该分钟最低价 {b['low']:.2f} ≤ 失效价 {inv_p:.2f}，先后顺序无法证明，降级观察",
+                        "completed_count": len(all_completed_today),
+                        "m1_gap_count": 0,
+                    }
+
+    # 5) Filter to CURRENT trading session ONLY for stabilization confirmation (NEVER stitch across lunch!)
+    now_min = now_bj.hour * 60 + now_bj.minute
+    in_afternoon = now_min >= 13 * 60
+    completed = [
+        b for b in all_completed_today
+        if (b["_min"] >= 13 * 60 if in_afternoon else b["_min"] <= 11 * 60 + 30)
+    ]
+
     if len(completed) < 4:
         return {
             "ok": False,
@@ -226,7 +391,22 @@ def verify_m1_stabilization(
             "m1_gap_count": 0,
         }
 
-    # 2) Check minute continuity in recent 15 trading minutes (strictly no >=2 missing bars)
+    # 6) Check latest completed bar freshness lag (e.g., at 10:41, last bar 10:25 is 15m stale -> REJECT!)
+    exp_latest_min = _expected_latest_completed_bar_min(now_bj, settle_delay_sec)
+    if exp_latest_min is not None:
+        last_bar_min = completed[-1]["_min"]
+        lag_min = exp_latest_min - last_bar_min
+        if lag_min > int(max_bar_lag_min):
+            return {
+                "ok": False,
+                "voided": False,
+                "ambiguous_mid_minute": False,
+                "reason": f"1分钟K线末根滞后（末根 {completed[-1]['hhmm']}，距理论已完成根 {_min_to_hhmm(exp_latest_min)} 滞后 {lag_min} 分钟 > {max_bar_lag_min} 分钟）",
+                "completed_count": len(completed),
+                "m1_gap_count": lag_min,
+            }
+
+    # 7) Check minute continuity in recent 15 trading minutes (strictly no >=2 missing bars)
     recent = completed[-15:]
     expected_mins = _expected_trading_minutes_between(recent[0]["hhmm"], recent[-1]["hhmm"])
     present_set = {b["hhmm"] for b in recent}
@@ -241,56 +421,40 @@ def verify_m1_stabilization(
             "m1_gap_count": len(missing_mins),
         }
 
-    # 3) Check post-effective invalidation BEFORE checking stabilization
-    if invalid_price is not None and float(invalid_price) > 0 and effective_at_hhmm:
-        inv_p = float(invalid_price)
-        for b in completed:
-            hhmm = b["hhmm"]
-            if hhmm < effective_at_hhmm:
-                continue
-            if hhmm == effective_at_hhmm:
-                if float(b["low"]) <= inv_p:
-                    return {
-                        "ok": False,
-                        "voided": False,
-                        "ambiguous_mid_minute": True,
-                        "reason": f"计划于 {effective_at_hhmm} 分钟中途生效且该分钟最低价 {b['low']:.2f} ≤ 失效价 {inv_p:.2f}，先后顺序无法证明，降级观察",
-                        "completed_count": len(completed),
-                        "m1_gap_count": len(missing_mins),
-                    }
-            else:
-                if float(b["low"]) <= inv_p:
-                    return {
-                        "ok": False,
-                        "voided": True,
-                        "ambiguous_mid_minute": False,
-                        "reason": f"生效后已完成分钟 {hhmm} 最低价 {b['low']:.2f} 跌破失效价 {inv_p:.2f}，当日作废",
-                        "triggered_price": float(b["low"]),
-                        "triggered_hhmm": hhmm,
-                        "completed_count": len(completed),
-                        "m1_gap_count": len(missing_mins),
-                    }
-
-    # 4) Build exact minute -> cumulative VWAP map from minute_series
+    # 8) Build exact minute -> cumulative VWAP map (STRICT exact_vwap, zero chart approximation!)
     vwap_map: dict[str, float] = {}
-    for pt in minute_series or []:
-        t_lbl = str(pt.get("time") or "")
-        if len(t_lbl) == 4 and t_lbl.isdigit():
-            t_lbl = f"{t_lbl[:2]}:{t_lbl[2:]}"
-        avg_v = pt.get("avg")
-        if t_lbl and avg_v is not None and float(avg_v) > 0:
-            vwap_map[t_lbl] = float(avg_v)
+    for pt in raw_points:
+        if not isinstance(pt, dict):
+            continue
+        t_min = _hhmm_to_min(pt.get("time") or pt.get("hhmm") or "")
+        if t_min is None:
+            continue
+        t_lbl = _min_to_hhmm(t_min)
+        if strict_exact_vwap_only or ("exact_vwap" in pt):
+            ex_v = pt.get("exact_vwap")
+            if ex_v is not None and float(ex_v) > 0:
+                vwap_map[t_lbl] = float(ex_v)
+        else:
+            avg_v = pt.get("avg")
+            if avg_v is not None and float(avg_v) > 0:
+                vwap_map[t_lbl] = float(avg_v)
 
-    # 5) Scan completed bars (preferring post-effective window if available, else recent 30 bars)
-    #    Find the pullback low and verify 3 consecutive completed bars strictly AFTER pullback_low bar
-    #    with low >= pullback_low (resetting whenever a new lower low appears!).
-    scan_bars = completed[-30:]
-    if effective_at_hhmm:
-        post_bars = [b for b in completed if b["hhmm"] > effective_at_hhmm]
-        if len(post_bars) >= 4:
-            scan_bars = post_bars[-30:]
+    # 9) Strict post-effective confirmation window (NEVER fall back to pre-effective old bars!)
+    if post_start_hhmm:
+        scan_bars = [b for b in completed if b["hhmm"] >= post_start_hhmm][-30:]
+        if len(scan_bars) < 4:
+            return {
+                "ok": False,
+                "voided": False,
+                "ambiguous_mid_minute": False,
+                "reason": f"计划生效({post_start_hhmm}起)后本半场仅完成 {len(scan_bars)} 根分钟线（需至少4根，禁用生效前旧K线代过）",
+                "completed_count": len(completed),
+                "m1_gap_count": len(missing_mins),
+            }
+    else:
+        scan_bars = completed[-30:]
 
-    # Track running lowest completed bar and consecutive non-breaking bars after it
+    # 10) Find pullback low and verify 3 consecutive completed bars strictly AFTER pullback_low bar
     low_val = float(scan_bars[0]["low"])
     low_idx = 0
     for idx in range(1, len(scan_bars)):
@@ -299,8 +463,6 @@ def verify_m1_stabilization(
             low_val = cur_low
             low_idx = idx
 
-    # Also allow localized pullback in the trailing window (e.g., last 10 bars) if global low was early
-    # Wait: if the lowest bar in scan_bars has < 3 bars after it, check if it broke low recently -> NOT stabilized yet!
     bars_after_low = len(scan_bars) - 1 - low_idx
     if bars_after_low < 3:
         return {
@@ -315,7 +477,6 @@ def verify_m1_stabilization(
             "m1_gap_count": len(missing_mins),
         }
 
-    # Verify the last 3 completed bars have zero breaks below low_val AND no gap among them
     confirm_bars = scan_bars[-3:]
     if any(float(b["low"]) < low_val - 1e-9 for b in confirm_bars):
         return {
@@ -363,7 +524,6 @@ def verify_m1_stabilization(
             "m1_gap_count": len(missing_mins),
         }
 
-    # Exact VWAP alignment at the exact same completed minute (NO fallback to stale/other-minute VWAP!)
     vwap_at_bar = vwap_map.get(last_hhmm)
     if vwap_at_bar is None or vwap_at_bar <= 0:
         return {
@@ -401,7 +561,7 @@ def verify_m1_stabilization(
         "ok": True,
         "voided": False,
         "ambiguous_mid_minute": False,
-        "reason": f"回踩低点 {low_val:.2f}({scan_bars[low_idx]['hhmm']}) 后连续 {bars_after_low} 根已完成分钟未破新低，{last_hhmm} 收 {last_close:.2f} 已收回同分钟分时均价 {vwap_at_bar:.3f}",
+        "reason": f"回踩低点 {low_val:.2f}({scan_bars[low_idx]['hhmm']}) 后连续 {bars_after_low} 根已完成分钟未破新低，{last_hhmm} 收 {last_close:.2f} 已收回同分钟精确分时均价 {vwap_at_bar:.3f}",
         "pullback_low": round(low_val, 2),
         "pullback_low_time": scan_bars[low_idx]["hhmm"],
         "last_bar_time": last_hhmm,
@@ -420,15 +580,30 @@ def evaluate_stage1_for_code(
     strategy_engines: dict[str, str],
     trade_date: str,
     now_str: str,
+    *,
+    now_bj: dt.datetime | None = None,
 ) -> dict:
-    """用动态可达池预计算项 + 实时快照评估单只股票的阶段一命中状态（零经验剪枝、严格 AND）。
-    返回 {"matched_v1": bool, "matched_v2_tail": bool, "voided": bool, "ex_rights": bool, ...}
+    """用动态可达池预计算项 + 新鲜实时快照评估单只股票的阶段一命中状态（零经验剪枝、严格 AND）。
+    严格先核验报价新鲜度（含交易日一致与午后须为午后价），过期数据绝不写入 daily_voids！
     """
     code = pre["code"]
     if not q or not q.get("is_live") or q.get("is_demo"):
         return {"status": "missing", "reason": "缺少有效实时快照"}
     if q.get("is_suspended"):
         return {"status": "suspended", "reason": "今日停牌/零成交"}
+
+    # Strict quote freshness check BEFORE writing any daily_voids or evaluating patterns!
+    if now_bj is not None or q.get("time"):
+        check_dt = now_bj
+        if check_dt is None:
+            try:
+                check_dt = dt.datetime.strptime(now_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=BJ_TZ)
+            except Exception:
+                check_dt = now_beijing()
+        if q.get("time"):
+            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=check_dt, max_stale_seconds=60, require_afternoon_fresh=True)
+            if not q_ok:
+                return {"status": "stale", "reason": q_reason}
 
     price = float(q.get("price") or 0.0)
     open_p = float(q.get("open") or 0.0)
@@ -444,7 +619,7 @@ def evaluate_stage1_for_code(
             "reason": f"实时昨收({prev_c_q:.2f})与本地前收({prev_c_local:.2f})偏差>2%，疑似除权除息，转待核查",
         }
 
-    # High-open strictly > 3% (integer cents) -> persist void IMMEDIATELY regardless of market light/time!
+    # High-open strictly > 3% (integer cents) -> persist void IMMEDIATELY (only after freshness passed!)
     if _is_high_open_gt_3pct(open_p, prev_c_q):
         record_daily_void(
             trade_date,
@@ -467,7 +642,6 @@ def evaluate_stage1_for_code(
     ma60_live = (pre["sum_prev59"] + price) / 60.0
     chg_pct = round((price / prev_c_q - 1.0) * 100.0, 2)
 
-    # Exact vol20_live with IDENTICAL 2-decimal rounding parity to strategies.compute_indicators!
     prev19_rets = pre.get("prev19_rets") or []
     if len(prev19_rets) >= 19 and prev_c_local > 0:
         r_today = price / prev_c_local - 1.0
@@ -475,7 +649,6 @@ def evaluate_stage1_for_code(
     else:
         vol20_live = 0.0
 
-    # Exact amt20_live (ONLY real amounts; NEVER synthetic estimate!)
     raw_amt_yuan = float(q.get("amount") or 0.0)
     if int(pre.get("real_amt_days_prev19") or 0) == 19 and raw_amt_yuan > 0:
         amt20_live_yi = round((float(pre["sum_amt_prev19"]) + raw_amt_yuan) / 20.0 / 1e8, 3)
@@ -532,7 +705,6 @@ def evaluate_stage1_for_code(
         max_vr = float(p.get("max_vol_ratio", 100) or 100)
 
         if et == "v1_ultrashort":
-            # Intraday V1 strict AND: near_ma AND valid shrinking volume ratio <= max_vol_ratio!
             if (
                 ma20_live >= ma60_live * 0.98
                 and near_ma
@@ -553,6 +725,7 @@ def evaluate_stage1_for_code(
         "code": code,
         "name": pre.get("name", code),
         "price": price,
+        "low": float(q.get("low") or price),
         "open": open_p,
         "prev_close": prev_c_q,
         "chg_pct": chg_pct,
@@ -650,38 +823,102 @@ def _record_freshness_metrics(dual: dict, code: str, now_dt: dt.datetime, outcom
         del tl[:-50]
 
 
+def _classify_dispatch_result(raw_res) -> tuple[str, list[str], str]:
+    """统一解析 dispatch_external_notification(return_detail=True) 或测试 mock 返回值。
+    返回 (delivery_outcome, accepted_channels, error_summary)，
+    其中 delivery_outcome ∈ {'platform_accepted', 'unknown', 'failed'}。
+    """
+    if isinstance(raw_res, dict):
+        accepted = list(raw_res.get("channels") or [])
+        if accepted:
+            return "platform_accepted", accepted, "; ".join(raw_res.get("errors") or [])
+        details = raw_res.get("details") or []
+        has_unknown = bool(raw_res.get("has_unknown")) or any(
+            isinstance(d, dict) and d.get("outcome") == "unknown" for d in details
+        )
+        err_msg = "；".join(raw_res.get("errors") or [])
+        if has_unknown:
+            return "unknown", [], err_msg or "通知请求超时或连接中断，平台是否接收未知"
+        return "failed", [], err_msg or "外部通知通道返回明确失败"
+    if isinstance(raw_res, list):
+        if raw_res:
+            return "platform_accepted", list(raw_res), ""
+        return "failed", [], "外部通知通道返回空列表"
+    return "failed", [], "外部通知返回格式未知"
+
+
 def audit_and_dispatch_candidate(
     pre: dict,
     stage1_res: dict,
     m1_res: dict,
-    now_dt: dt.datetime,
+    now_dt: dt.datetime | None = None,
     *,
     strategy_id: str = "v1_ultrashort",
     effective_at_hhmm: str | None = None,
+    clock_fn: Callable[[], dt.datetime] | None = None,
 ) -> dict:
-    """单次同源终审 + 方案 A 精确核算 + 共享资金互斥 + 原子额度占位 + 工程观察/实盘分发。
-    所有终审数据均取自同一轮次最新有效报价与完整公告，绝不混用过期缓存。
-    """
+    """单次同源终审 + 方案 A 精确核算 + 耗时后二次时钟/双开关/报价复核 + SQLite 原子资金互斥 + 准确投递状态机。"""
+    t_entry_mono = time.monotonic()
+
+    def _current_time() -> dt.datetime:
+        if clock_fn is not None:
+            t = clock_fn()
+            return t if t.tzinfo else t.replace(tzinfo=BJ_TZ)
+        if now_dt is None:
+            return now_beijing()
+        # Support tests that advance now_beijing() during slow announcement calls!
+        nb = now_beijing()
+        if nb.date() == now_dt.date() and nb >= now_dt:
+            return nb
+        elapsed = max(0.0, time.monotonic() - t_entry_mono)
+        return now_dt + dt.timedelta(seconds=elapsed)
+
+    now_start = _current_time()
     code = pre["code"]
     name = pre.get("name", code)
-    today_str = now_dt.date().isoformat()
-    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    today_str = now_start.date().isoformat()
     settings = get_settings()
     acct_cfg = settings["account"]
     disc_cfg = settings.get("discovery", {})
+    if not bool(disc_cfg.get("enabled", True)):
+        return {"ok": False, "status": "cancelled", "reason": "盘中机会发现已关闭"}
+
     is_shadow = not bool(disc_cfg.get("push_live_enabled", False))
     stop_min_pct = float(disc_cfg.get("struct_stop_min_pct", 3.0))
     stop_max_pct = float(disc_cfg.get("struct_stop_max_pct", 7.5))
     soft_ratio = float(disc_cfg.get("soft_stop_ratio", 0.6))
 
-    in_window, bucket, win_reason = _session_bucket_for_time(now_dt)
+    in_window, bucket, win_reason = _session_bucket_for_time(now_start)
     if not in_window:
         return {"ok": False, "status": "outside_window", "reason": win_reason}
 
     if is_code_voided_today(today_str, code):
         return {"ok": False, "status": "voided", "reason": "当日已触发作废纪律"}
 
-    # 1) Single combined final quote fetch (index + stock together for minimal skew!)
+    # 1) Complete 30-day announcement audit FIRST (on isolated scanner route_group!) so slow HTTP finishes BEFORE final quote snapshot!
+    SCANNER_STATE["req_counts"]["ann_reqs"] += 1
+    ann = fetch_recent_announcements(code, days=30, route_group="scanner")
+    now_post_ann = _current_time()
+    ann_checked_at = str((ann or {}).get("fetched_at") or now_post_ann.strftime("%H:%M:%S"))
+
+    # 2) Post-announcement MANDATORY re-check of clock, window, BOTH switches, and daily voids!
+    in_window_post, bucket_post, win_reason_post = _session_bucket_for_time(now_post_ann)
+    if not in_window_post:
+        return {"ok": False, "status": "outside_window", "reason": f"公告核验后已越过提醒窗口：{win_reason_post}"}
+
+    settings = get_settings()
+    acct_cfg = settings["account"]
+    disc_cfg = settings.get("discovery", {})
+    if not bool(disc_cfg.get("enabled", True)):
+        return {"ok": False, "status": "cancelled", "reason": "终审期间盘中发现已关闭，取消后续动作"}
+    # Re-read push_live_enabled dynamically! If user turned it OFF mid-flight, NEVER send externally!
+    is_shadow = not bool(disc_cfg.get("push_live_enabled", False))
+    bucket = bucket_post
+
+    if is_code_voided_today(today_str, code):
+        return {"ok": False, "status": "voided", "reason": "公告核验期间触发当日作废纪律"}
+
+    # 3) Single combined fresh final quote fetch AFTER slow announcement completes!
     SCANNER_STATE["req_counts"]["quote_batches"] += 1
     q_pack = fetch_live_quotes_strict([code], include_index=True, route_group="scanner", max_workers=1)
     if q_pack.get("rate_limited"):
@@ -689,26 +926,33 @@ def audit_and_dispatch_candidate(
         return {"ok": False, "status": "rate_limited", "reason": "终审报价触发限流"}
     idx_q = q_pack.get("index_quote")
     stk_q = (q_pack.get("quotes") or {}).get(code)
+    now_final = _current_time()
+    now_str = now_final.strftime("%Y-%m-%d %H:%M:%S")
 
-    # 2) Dual freshness gate (always collect strict & wide stats; push strictly on strict_ok!)
-    dual = evaluate_dual_freshness(idx_q, stk_q, now_bj=now_dt)
+    in_window_fin, bucket_fin, win_reason_fin = _session_bucket_for_time(now_final)
+    if not in_window_fin:
+        return {"ok": False, "status": "outside_window", "reason": f"终审报价后已越过提醒窗口：{win_reason_fin}"}
+    bucket = bucket_fin
+
+    # 4) Dual freshness gate on the fresh final snapshot (strict gates push; wide logged for comparison)
+    dual = evaluate_dual_freshness(idx_q, stk_q, now_bj=now_final)
     if not dual["strict_ok"]:
-        _record_freshness_metrics(dual, code, now_dt, "rejected_freshness")
+        _record_freshness_metrics(dual, code, now_final, "rejected_freshness")
         return {"ok": False, "status": "stale_quote", "reason": f"终审时效未过严组门槛：{dual['strict_reason']}", "dual": dual}
 
-    # 3) Live market light re-verification using this exact fresh index quote
+    # 5) Live market light re-verification using this exact fresh index quote
     mkt = get_market_thermometer(
-        now_bj=now_dt,
+        now_bj=now_final,
         allow_live_fetch=False,
         max_stale_seconds=30,
         require_afternoon_fresh=True,
         live_index_quote=idx_q,
     )
-    if now_dt.date() == now_beijing().date():
+    if now_dt is None:
         update_shared_market_state(mkt)
 
     if not mkt.get("v1_eligible", False):
-        _record_freshness_metrics(dual, code, now_dt, f"blocked_market_{mkt.get('level')}")
+        _record_freshness_metrics(dual, code, now_final, f"blocked_market_{mkt.get('level')}")
         return {
             "ok": False,
             "status": "market_blocked",
@@ -716,14 +960,11 @@ def audit_and_dispatch_candidate(
             "market": mkt,
         }
 
-    # 4) Complete 30-day announcement audit (incomplete / error / risk -> local observe ONLY!)
-    SCANNER_STATE["req_counts"]["ann_reqs"] += 1
-    ann = fetch_recent_announcements(code, days=30)
-    ann_checked_at = now_dt.strftime("%H:%M:%S")
+    # 6) Announcement completeness & risk gate
     if (not ann) or ann.get("status") != "clean" or (not bool(ann.get("complete", False))):
-        _record_freshness_metrics(dual, code, now_dt, "blocked_announcement")
+        _record_freshness_metrics(dual, code, now_final, "blocked_announcement")
         reason = f"公告排雷未通过或分页不完整({(ann or {}).get('summary', '拉取失败')})，仅本地观察"
-        sig_id = f"{today_str}:{code}:ann_obs:{now_dt.strftime('%H%M')}"
+        sig_id = f"{today_str}:{code}:ann_obs:{now_final.strftime('%H%M')}"
         reserve_opportunity_event(
             {
                 "signal_id": sig_id,
@@ -749,14 +990,14 @@ def audit_and_dispatch_candidate(
         )
         return {"ok": False, "status": "observed", "reason": reason}
 
-    # 5) Executable conservative buy price (ask1 if > 0 else latest live price; NEVER stale low!)
+    # 7) Executable conservative buy price (ask1 if > 0 else latest live price; NEVER stale low!)
     ask1 = float(stk_q.get("ask1") or 0.0)
     last_p = float(stk_q.get("price") or 0.0)
     ref_buy_price = round(ask1 if ask1 > 0 else last_p, 2)
     if ref_buy_price <= 0:
         return {"ok": False, "status": "invalid_price", "reason": "终审无有效可成交买价"}
 
-    # 6) Structural Plan A + Shared-Cash Mutual Exclusion
+    # 8) Structural Plan A evaluation (base cash check first, then atomic mutex inside SQLite BEGIN IMMEDIATE!)
     used_mv, same_code_mv = get_real_portfolio_exposure(code_for_same=code)
     total_asset = float(acct_cfg.get("total_asset", 7700.0))
     base_cash = max(0.0, round(total_asset - used_mv, 2))
@@ -781,8 +1022,8 @@ def audit_and_dispatch_candidate(
     )
 
     if not base_struct["eligible"]:
-        _record_freshness_metrics(dual, code, now_dt, "observed_plan_rejected")
-        sig_id = f"{today_str}:{code}:obs:{now_dt.strftime('%H%M')}"
+        _record_freshness_metrics(dual, code, now_final, "observed_plan_rejected")
+        sig_id = f"{today_str}:{code}:obs:{now_final.strftime('%H%M')}"
         p_info = base_struct.get("plan") or {}
         reserve_opportunity_event(
             {
@@ -818,7 +1059,7 @@ def audit_and_dispatch_candidate(
         )
         return {"ok": False, "status": "observed", "reason": base_struct["reject_reason"], "struct_plan": base_struct}
 
-    # Check shared-cash mutual exclusion against active un-released signals today!
+    # Pre-check against currently reserved cash to size shares accurately if cash is partially occupied
     final_struct = base_struct
     if reserved_cash > 0:
         eff_cash = max(0.0, round(base_cash - reserved_cash, 2))
@@ -840,50 +1081,17 @@ def audit_and_dispatch_candidate(
             is_demo_data=False,
         )
         if not eff_struct["eligible"]:
-            _record_freshness_metrics(dual, code, now_dt, "cash_conflict_standby")
+            _record_freshness_metrics(dual, code, now_final, "cash_conflict_standby")
             p_base = base_struct["plan"]
             need_cash = round(p_base["buy_amt"] + p_base["buy_fee"], 2)
             c_reason = f"共享可用资金互斥：本计划需 {need_cash:.2f} 元，今日未放弃候选已占位 {reserved_cash:.2f} 元，剩余可用约 {eff_cash:.2f} 元；暂列为互斥备选，不推送手机。"
-            sig_id = f"{today_str}:{code}:standby:{now_dt.strftime('%H%M')}"
-            reserve_opportunity_event(
-                {
-                    "signal_id": sig_id,
-                    "trade_date": today_str,
-                    "code": code,
-                    "name": name,
-                    "strategy_id": strategy_id,
-                    "source": "dynamic",
-                    "session_bucket": bucket,
-                    "status": "cash_conflict_standby",
-                    "delivery_status": "none",
-                    "buy_price": ref_buy_price,
-                    "max_buy_price": base_struct["max_buy_price"],
-                    "soft_stop": base_struct["soft_stop"],
-                    "hard_stop": base_struct["hard_stop"],
-                    "target_price": base_struct["target_price"],
-                    "invalid_price": base_struct["hard_stop"],
-                    "shares": p_base["rec_shares"],
-                    "hard_net_loss": p_base["hard_net_loss"],
-                    "target_net_profit": p_base["target_net_profit"],
-                    "exact_rr": p_base["exact_rr"],
-                    "buy_amt": p_base["buy_amt"],
-                    "reserved_cash": 0.0,
-                    "cash_released": 1,
-                    "market_prev_light": (mkt.get("prev_close") or {}).get("light", ""),
-                    "market_today_light": mkt.get("light", ""),
-                    "idx_quote_time": str(idx_q.get("time") or ""),
-                    "stk_quote_time": str(stk_q.get("time") or ""),
-                    "ann_checked_at": ann_checked_at,
-                    "reason_text": m1_res.get("reason", ""),
-                    "reject_reason": c_reason,
-                    "created_at": now_str,
-                },
-                consume_quota=False,
+            _record_standby_event(
+                today_str, code, name, strategy_id, bucket, ref_buy_price, base_struct, mkt, idx_q, stk_q, ann_checked_at, m1_res, c_reason, now_str
             )
             return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": base_struct}
         final_struct = eff_struct
 
-    # 7) Format exact GPT Section 2 message from THIS single final audit snapshot
+    # 9) Format exact GPT Section 2 message from THIS single final audit snapshot
     p_fin = final_struct["plan"]
     need_cash_fin = round(p_fin["buy_amt"] + p_fin["buy_fee"], 2)
     idx_qt = str(idx_q.get("time") or "")
@@ -893,7 +1101,7 @@ def audit_and_dispatch_candidate(
         strategy_label=strat_label,
         code=code,
         name=name,
-        now_dt=now_dt,
+        now_dt=now_final,
         mkt=mkt,
         m1_res=m1_res,
         struct_plan=final_struct,
@@ -902,6 +1110,10 @@ def audit_and_dispatch_candidate(
         ann_checked_at=ann_checked_at,
         is_shadow=is_shadow,
     )
+
+    # Check external channels BEFORE atomic reservation in live mode!
+    enabled_chs = _enabled_external_channels(settings)
+    local_only_live = (not is_shadow) and (len(enabled_chs) == 0)
 
     sig_id = f"{today_str}:{code}:{strategy_id}:{uuid.uuid4().hex[:8]}"
     ev_payload = {
@@ -912,8 +1124,8 @@ def audit_and_dispatch_candidate(
         "strategy_id": strategy_id,
         "source": "dynamic",
         "session_bucket": bucket,
-        "status": "shadow_ready" if is_shadow else "pending",
-        "delivery_status": "shadow" if is_shadow else "pending",
+        "status": "shadow_ready" if is_shadow else ("local_only" if local_only_live else "pending"),
+        "delivery_status": "shadow" if is_shadow else ("local_only" if local_only_live else "pending"),
         "buy_price": ref_buy_price,
         "max_buy_price": final_struct["max_buy_price"],
         "soft_stop": final_struct["soft_stop"],
@@ -933,7 +1145,7 @@ def audit_and_dispatch_candidate(
         "stk_quote_time": stk_qt,
         "ann_checked_at": ann_checked_at,
         "reason_text": m1_res.get("reason", ""),
-        "reject_reason": "",
+        "reject_reason": "" if not local_only_live else "未配置任何外部手机通知通道，仅记录本地提醒（未标平台已接受）",
         "payload": {
             "title": title,
             "message": msg,
@@ -949,15 +1161,23 @@ def audit_and_dispatch_candidate(
         "created_at": now_str,
     }
 
-    # 8) Atomic quota reservation BEFORE any network send!
-    resv = reserve_opportunity_event(ev_payload, consume_quota=True, shadow_mode=is_shadow)
+    # 10) SINGLE ATOMIC BEGIN IMMEDIATE transaction for quota + per-code dedup + shared-cash & cap mutex!
+    resv = reserve_opportunity_event(ev_payload, consume_quota=True, shadow_mode=is_shadow, check_cash_mutex=True)
     if not resv.get("ok"):
-        _record_freshness_metrics(dual, code, now_dt, f"quota_blocked_{resv.get('reason')}")
+        reason_code = resv.get("reason", "quota_blocked")
+        if reason_code == "cash_conflict_standby":
+            _record_freshness_metrics(dual, code, now_final, "cash_conflict_standby_atomic")
+            c_reason = resv.get("message", "共享可用资金互斥")
+            _record_standby_event(
+                today_str, code, name, strategy_id, bucket, ref_buy_price, final_struct, mkt, idx_q, stk_q, ann_checked_at, m1_res, c_reason, now_str
+            )
+            return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": final_struct}
+        _record_freshness_metrics(dual, code, now_final, f"quota_blocked_{reason_code}")
         return {"ok": False, "status": "quota_blocked", "reason": resv.get("message", "额度已满")}
 
-    _record_freshness_metrics(dual, code, now_dt, "shadow_ready" if is_shadow else "live_dispatch")
+    _record_freshness_metrics(dual, code, now_final, "shadow_ready" if is_shadow else ("local_only" if local_only_live else "live_dispatch"))
 
-    # Shadow / Engineering-Observe mode: NEVER push to phone; record cleanly for 1-day live audit!
+    # Shadow / Engineering-Observe mode: NEVER push externally!
     if is_shadow:
         return {
             "ok": True,
@@ -969,24 +1189,12 @@ def audit_and_dispatch_candidate(
             "dual": dual,
         }
 
-    # Live Push mode (ONLY when user manually enabled push_live_enabled=True!)
-    if _SCANNER_STOP_EVENT.is_set() or (not bool(get_settings().get("discovery", {}).get("enabled", True))):
-        update_opportunity_delivery(
-            sig_id,
-            status="cancelled",
-            delivery_status="cancelled",
-            reject_reason="发现模块已关闭，取消待发任务",
-            release_cash=True,
-        )
-        return {"ok": False, "status": "cancelled", "signal_id": sig_id, "reason": "发现模块已关闭"}
-
-    enabled_chs = _enabled_external_channels(settings)
-    if not enabled_chs:
+    # No external phone channel configured -> NEVER mark platform_accepted!
+    if local_only_live:
         add_alert(code, name, "buy_hit", title, msg, ref_buy_price)
-        update_opportunity_delivery(sig_id, status="sent", delivery_status="platform_accepted")
         return {
             "ok": True,
-            "status": "sent",
+            "status": "local_only",
             "delivery_status": "local_only",
             "signal_id": sig_id,
             "title": title,
@@ -994,53 +1202,203 @@ def audit_and_dispatch_candidate(
             "struct_plan": final_struct,
         }
 
+    # 11) FINAL PRE-SEND GATE right before external HTTP call (re-check clock, BOTH switches, and void!)
+    now_pre_send = _current_time()
+    latest_disc = get_settings().get("discovery", {})
+    in_win_send, _, win_send_reason = _session_bucket_for_time(now_pre_send)
+    if (
+        (not in_win_send)
+        or (not bool(latest_disc.get("enabled", True)))
+        or (not bool(latest_disc.get("push_live_enabled", False)))
+        or is_code_voided_today(today_str, code)
+    ):
+        cancel_reason = (
+            f"发送前复核拦截：已过窗({win_send_reason})"
+            if not in_win_send
+            else "发送前复核拦截：盘中发现或正式推手机开关已关闭，或标的已作废"
+        )
+        update_opportunity_delivery(
+            sig_id,
+            status="cancelled",
+            delivery_status="cancelled",
+            reject_reason=cancel_reason,
+            release_cash=True,
+        )
+        return {"ok": False, "status": "cancelled", "signal_id": sig_id, "reason": cancel_reason}
+
+    # 12) External network dispatch strictly OUTSIDE DB write transaction!
     try:
-        accepted = dispatch_external_notification(title, msg)
-        if accepted:
+        raw_dispatch = dispatch_external_notification(title, msg, return_detail=True)
+        outcome, accepted_chs, err_summary = _classify_dispatch_result(raw_dispatch)
+        if outcome == "platform_accepted":
+            acc_at = _current_time().strftime("%Y-%m-%d %H:%M:%S")
             add_alert(code, name, "buy_hit", title, msg, ref_buy_price)
-            update_opportunity_delivery(sig_id, status="sent", delivery_status="platform_accepted")
+            update_opportunity_delivery(
+                sig_id,
+                status="sent",
+                delivery_status="platform_accepted",
+                payload_patch={"platform_accepted_at": acc_at, "accepted_channels": accepted_chs},
+            )
             return {
                 "ok": True,
                 "status": "sent",
                 "delivery_status": "platform_accepted",
-                "accepted_channels": accepted,
+                "accepted_channels": accepted_chs,
+                "platform_accepted_at": acc_at,
                 "signal_id": sig_id,
                 "title": title,
                 "message": msg,
                 "struct_plan": final_struct,
             }
-        # Explicit failure -> release quota & cash cleanly (NEVER consume quota on confirmed fail!)
+        if outcome == "unknown":
+            # Timeout / connection reset -> KEEP quota & cash reserved so restart NEVER double-sends!
+            update_opportunity_delivery(
+                sig_id,
+                status="unknown",
+                delivery_status="unknown",
+                reject_reason=f"发送超时或结果未知({err_summary})，保留额度与占位防重启重复发送",
+                release_cash=False,
+                payload_patch={"unknown_at": _current_time().strftime("%Y-%m-%d %H:%M:%S")},
+            )
+            return {
+                "ok": False,
+                "status": "unknown",
+                "delivery_status": "unknown",
+                "signal_id": sig_id,
+                "reason": err_summary,
+            }
+        # Explicit failure -> release quota & cash cleanly!
         update_opportunity_delivery(
             sig_id,
             status="failed",
             delivery_status="failed",
-            reject_reason="外部通知通道返回明确失败，已释放额度与资金占位",
+            reject_reason=f"外部通道明确拒绝/失败({err_summary})，已释放额度与资金占位",
             release_cash=True,
         )
-        return {"ok": False, "status": "failed", "delivery_status": "failed", "signal_id": sig_id, "reason": "通道发送失败"}
+        return {
+            "ok": False,
+            "status": "failed",
+            "delivery_status": "failed",
+            "signal_id": sig_id,
+            "reason": err_summary,
+        }
     except Exception as e:
-        # Timeout / unknown outcome -> KEEP quota occupied to prevent duplicate send on restart!
         update_opportunity_delivery(
             sig_id,
             status="unknown",
             delivery_status="unknown",
-            reject_reason=f"发送超时或结果未知({e})，保留额度占位防重启重复发送",
+            reject_reason=f"发送异常/结果未知({e})，保留额度与占位防重启重复发送",
             release_cash=False,
+            payload_patch={"unknown_at": _current_time().strftime("%Y-%m-%d %H:%M:%S")},
         )
         return {"ok": False, "status": "unknown", "delivery_status": "unknown", "signal_id": sig_id, "reason": str(e)}
 
 
+def _record_standby_event(
+    today_str: str,
+    code: str,
+    name: str,
+    strategy_id: str,
+    bucket: str,
+    ref_buy_price: float,
+    struct_plan: dict,
+    mkt: dict,
+    idx_q: dict,
+    stk_q: dict,
+    ann_checked_at: str,
+    m1_res: dict,
+    c_reason: str,
+    now_str: str,
+) -> None:
+    p_base = struct_plan["plan"]
+    sig_id = f"{today_str}:{code}:standby:{uuid.uuid4().hex[:6]}"
+    reserve_opportunity_event(
+        {
+            "signal_id": sig_id,
+            "trade_date": today_str,
+            "code": code,
+            "name": name,
+            "strategy_id": strategy_id,
+            "source": "dynamic",
+            "session_bucket": bucket,
+            "status": "cash_conflict_standby",
+            "delivery_status": "none",
+            "buy_price": ref_buy_price,
+            "max_buy_price": struct_plan["max_buy_price"],
+            "soft_stop": struct_plan["soft_stop"],
+            "hard_stop": struct_plan["hard_stop"],
+            "target_price": struct_plan["target_price"],
+            "invalid_price": struct_plan["hard_stop"],
+            "shares": p_base["rec_shares"],
+            "hard_net_loss": p_base["hard_net_loss"],
+            "target_net_profit": p_base["target_net_profit"],
+            "exact_rr": p_base["exact_rr"],
+            "buy_amt": p_base["buy_amt"],
+            "reserved_cash": 0.0,
+            "cash_released": 1,
+            "market_prev_light": (mkt.get("prev_close") or {}).get("light", ""),
+            "market_today_light": mkt.get("light", ""),
+            "idx_quote_time": str(idx_q.get("time") or ""),
+            "stk_quote_time": str(stk_q.get("time") or ""),
+            "ann_checked_at": ann_checked_at,
+            "reason_text": m1_res.get("reason", ""),
+            "reject_reason": c_reason,
+            "created_at": now_str,
+        },
+        consume_quota=False,
+    )
+
+
+def _universe_cache_fingerprint(trade_date: str) -> str:
+    """结合交易日、策略完整参数哈希、股票池/财务文件 mtime_ns 与数据更新时间生成指纹，策略改参或数据更新后毫秒级自动重建可达池"""
+    import hashlib as _hl
+    import json as _json
+    import os as _os
+    from backend import market_data as _md
+
+    settings = get_settings()
+    data_d = str(settings.get("data", {}).get("last_update_date", ""))
+    fund_d = str(settings.get("data", {}).get("last_fundamentals_date", ""))
+    s_ids = ",".join(settings.get("discovery", {}).get("strategies") or ["v1_ultrashort", "v2_slowbull"])
+    try:
+        st_payload = [
+            {
+                "id": s["id"],
+                "engine_id": s.get("engine_id", ""),
+                "updated_at": s.get("updated_at", ""),
+                "params": s.get("params", {}),
+            }
+            for s in list_strategies()
+        ]
+        st_sig = _hl.md5(_json.dumps(st_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    except Exception:
+        st_sig = ""
+    f_sigs = []
+    for p in (_md.UNIVERSE_CSV, _md.FUNDAMENTALS_CSV):
+        try:
+            st = _os.stat(p)
+            f_sigs.append(f"{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            f_sigs.append("0")
+    return f"{trade_date}|{data_d}|{fund_d}|{s_ids}|{st_sig}|{'/'.join(f_sigs)}"
+
+
 def ensure_daily_universe(trade_date: str | None = None, *, force_rebuild: bool = False) -> dict:
     t_date = trade_date or now_beijing().date().isoformat()
+    fp = _universe_cache_fingerprint(t_date)
     with _SCANNER_LOCK:
-        if (not force_rebuild) and _UNIVERSE_CACHE["trade_date"] == t_date and _UNIVERSE_CACHE["data"] is not None:
+        if (not force_rebuild) and _UNIVERSE_CACHE["key"] == fp and _UNIVERSE_CACHE["data"] is not None:
             return _UNIVERSE_CACHE["data"]
     data = build_daily_reachable_universe(trade_date=t_date)
     with _SCANNER_LOCK:
-        _UNIVERSE_CACHE["trade_date"] = t_date
+        _UNIVERSE_CACHE["key"] = fp
         _UNIVERSE_CACHE["data"] = data
         SCANNER_STATE["trade_date"] = t_date
         SCANNER_STATE["total_universe"] = data["total_universe"]
+        SCANNER_STATE["full_universe_count"] = data.get("full_universe_count", data["total_universe"])
+        SCANNER_STATE["kline_complete_count"] = data.get("kline_complete_count", data["total_universe"])
+        SCANNER_STATE["kline_missing_count"] = data.get("kline_missing_count", 0)
+        SCANNER_STATE["kline_complete_pct"] = data.get("kline_complete_pct", 0.0)
         SCANNER_STATE["reachable_count"] = data["reachable_count"]
         SCANNER_STATE["pending_review_count"] = data["pending_review_count"]
         SCANNER_STATE["strategy_counts"] = data["strategy_counts"]
@@ -1053,216 +1411,322 @@ def run_discovery_round(
     force: bool = False,
     now_bj: dt.datetime | None = None,
     universe_override: dict | None = None,
+    stage2_batch_limit: int = 12,
 ) -> dict:
-    """执行一轮全市场动态可达池扫描（阶段一快照 -> 阶段二分钟企稳 -> 终审分发）。
-    完全独立于 monitor.py 持仓风控，严禁阻塞或修改实盘账本。
+    """执行一轮全市场动态可达池扫描（自动轮询与手动扫一轮共享串行锁防并发重复分配）。
+    完全独立于 monitor.py 持仓风控，单只异常绝不中断后续标的。
     """
-    t0 = time.perf_counter()
-    now_dt = now_bj or now_beijing()
-    today_str = now_dt.date().isoformat()
-    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
-    settings = get_settings()
-    disc_cfg = settings.get("discovery", {})
-    enabled = bool(disc_cfg.get("enabled", True))
-    push_live = bool(disc_cfg.get("push_live_enabled", False))
-    SCANNER_STATE["enabled"] = enabled
-    SCANNER_STATE["push_live_enabled"] = push_live
+    global _STAGE2_ROTATION_OFFSET
+    acquired = _ROUND_RUN_LOCK.acquire(blocking=force, timeout=15.0 if force else 0.0)
+    if not acquired:
+        return get_scanner_status(trade_date=(now_bj or now_beijing()).date().isoformat())
 
-    if (not enabled) and (not force):
-        SCANNER_STATE["last_summary"] = "全市场盘中发现已关闭（持仓风控与当日作废/额度继续生效）"
-        return get_scanner_status(trade_date=today_str)
+    try:
+        t0 = time.perf_counter()
+        now_dt = now_bj or now_beijing()
+        today_str = now_dt.date().isoformat()
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        settings = get_settings()
+        disc_cfg = settings.get("discovery", {})
+        enabled = bool(disc_cfg.get("enabled", True))
+        push_live = bool(disc_cfg.get("push_live_enabled", False))
+        SCANNER_STATE["enabled"] = enabled
+        SCANNER_STATE["push_live_enabled"] = push_live
 
-    session = get_market_session_info(now_bj=now_dt)
-    if (not force) and (not session["is_open"]):
-        SCANNER_STATE["last_summary"] = f"{session['status']}，全市场机会扫描待机中"
-        return get_scanner_status(trade_date=today_str)
+        if (not enabled) and (not force):
+            SCANNER_STATE["last_summary"] = "全市场盘中发现已关闭（实盘持仓风控与当日作废/额度照常生效）"
+            return get_scanner_status(trade_date=today_str)
 
-    univ = universe_override if universe_override is not None else ensure_daily_universe(today_str)
-    rmap = univ.get("reachable_map") or {}
-    codes = list(rmap.keys())
-    if not codes:
-        SCANNER_STATE["last_round_at"] = now_dt.strftime("%H:%M:%S")
-        SCANNER_STATE["last_duration_sec"] = round(time.perf_counter() - t0, 2)
-        SCANNER_STATE["degrade_reason"] = "可达池为空（请确认本地日线/财务缓存已更新）"
-        SCANNER_STATE["last_summary"] = SCANNER_STATE["degrade_reason"]
-        return get_scanner_status(trade_date=today_str)
+        session = get_market_session_info(now_bj=now_dt)
+        if (not force) and (not session["is_open"]):
+            SCANNER_STATE["last_summary"] = f"{session['status']}，全市场机会扫描待机中"
+            return get_scanner_status(trade_date=today_str)
 
-    # Batch fetch real-time snapshots over scanner route_group (ZERO disk writes, ZERO demo fallback!)
-    batch_size = 60
-    num_batches = max(1, math.ceil(len(codes) / batch_size))
-    SCANNER_STATE["req_counts"]["quote_batches"] += num_batches
-    q_pack = fetch_live_quotes_strict(
-        codes,
-        include_index=True,
-        batch_size=batch_size,
-        max_workers=2,
-        route_group="scanner",
-    )
-    quotes = q_pack.get("quotes") or {}
-    idx_q = q_pack.get("index_quote")
-    rate_limited = bool(q_pack.get("rate_limited"))
+        univ = universe_override if universe_override is not None else ensure_daily_universe(today_str)
+        rmap = univ.get("reachable_map") or {}
+        codes = list(rmap.keys())
+        SCANNER_STATE["full_universe_count"] = univ.get("full_universe_count", univ.get("total_universe", len(codes)))
+        SCANNER_STATE["kline_complete_count"] = univ.get("kline_complete_count", len(codes))
+        SCANNER_STATE["kline_missing_count"] = univ.get("kline_missing_count", 0)
+        SCANNER_STATE["kline_complete_pct"] = univ.get("kline_complete_pct", 100.0 if codes else 0.0)
+        SCANNER_STATE["reachable_count"] = len(codes)
 
-    # Refresh live shared market state when index quote is fresh
-    mkt_live = get_market_thermometer(
-        now_bj=now_dt,
-        allow_live_fetch=False,
-        max_stale_seconds=60,
-        require_afternoon_fresh=(now_dt.hour * 60 + now_dt.minute >= 13 * 60),
-        live_index_quote=idx_q,
-    )
-    if now_bj is None:
-        update_shared_market_state(mkt_live)
+        if not codes:
+            SCANNER_STATE["last_round_at"] = now_dt.strftime("%H:%M:%S")
+            SCANNER_STATE["last_duration_sec"] = round(time.perf_counter() - t0, 2)
+            SCANNER_STATE["degrade_reason"] = "可达池为空（请确认本地日线/财务缓存已更新）"
+            SCANNER_STATE["last_summary"] = SCANNER_STATE["degrade_reason"]
+            return get_scanner_status(trade_date=today_str)
 
-    valid_cnt = 0
-    susp_cnt = 0
-    miss_cnt = 0
-    stage1_v1: list[dict] = []
-    tail_v2: list[dict] = []
-    mins_now = now_dt.hour * 60 + now_dt.minute
-    is_tail_preview = (14 * 60 + 40 <= mins_now < 14 * 60 + 50)
-    cur_hhmm = now_dt.strftime("%H:%M")
+        # Batch fetch real-time snapshots over isolated scanner route_group (ZERO disk writes, ZERO demo fallback!)
+        batch_size = 60
+        num_batches = max(1, math.ceil(len(codes) / batch_size))
+        SCANNER_STATE["req_counts"]["quote_batches"] += num_batches
+        q_pack = fetch_live_quotes_strict(
+            codes,
+            include_index=True,
+            max_workers=2,
+            route_group="scanner",
+        )
+        quotes = q_pack.get("quotes") or {}
+        idx_q = q_pack.get("index_quote")
+        rate_limited = bool(q_pack.get("rate_limited"))
 
-    s_params = univ.get("strategy_params") or {}
-    s_engines = univ.get("strategy_engines") or {}
+        # Refresh shared market state (with strict afternoon check!)
+        mkt_live = get_market_thermometer(
+            now_bj=now_dt,
+            allow_live_fetch=False,
+            max_stale_seconds=60,
+            require_afternoon_fresh=True,
+            live_index_quote=idx_q,
+        )
+        if now_bj is None:
+            update_shared_market_state(mkt_live)
 
-    for c in codes:
-        q = quotes.get(c)
-        if not q:
-            miss_cnt += 1
-            continue
-        if q.get("is_suspended"):
-            susp_cnt += 1
-            continue
-        valid_cnt += 1
+        valid_cnt = 0
+        susp_cnt = 0
+        stale_cnt = 0
+        miss_cnt = 0
+        stage1_v1: list[dict] = []
+        tail_v2: list[dict] = []
+        mins_now = now_dt.hour * 60 + now_dt.minute
+        is_tail_preview = (14 * 60 + 40 <= mins_now < 14 * 60 + 50)
+        cur_hhmm = now_dt.strftime("%H:%M")
 
-        s1 = evaluate_stage1_for_code(rmap[c], q, s_params, s_engines, today_str, now_str)
-        if s1.get("status") != "ok":
-            continue
-        if s1["matched_v1"]:
-            key = (today_str, c)
-            tracker = _STAGE1_TRACKERS.get(key)
-            if tracker is None:
-                tracker = {
-                    "effective_at_hhmm": cur_hhmm,
-                    "first_seen_at": now_str,
-                    "invalid_price": None,
-                }
-                _STAGE1_TRACKERS[key] = tracker
-            stage1_v1.append({**s1, "effective_at_hhmm": tracker["effective_at_hhmm"]})
-        if s1["matched_v2_tail"] and is_tail_preview:
-            tail_v2.append(s1)
+        s_params = univ.get("strategy_params") or {}
+        s_engines = univ.get("strategy_engines") or {}
 
-    # Coverage & adaptive degradation
-    active_den = max(1, len(codes) - susp_cnt)
-    coverage_pct = round((valid_cnt / active_den) * 100.0, 1)
-    degrade_reasons = []
-    if rate_limited:
-        degrade_reasons.append("行情源触发 HTTP 429 限流，扫描已自动退避（持仓风控不受影响）")
-    if coverage_pct < 85.0:
-        degrade_reasons.append(f"本轮有效覆盖率仅 {coverage_pct:.1f}%（<85%），暂停新机会推送")
-    if mkt_live.get("level") in ("red", "unconfirmed"):
-        degrade_reasons.append(f"大盘处于 {mkt_live.get('light')}（{mkt_live.get('freshness_label')}），新入场提醒静默")
+        # Load persisted active discovery plans (survives restart, lunch, and red light!)
+        active_plans_map = {p["code"]: p for p in list_active_discovery_plans(today_str, status="active")}
 
-    base_poll = int(disc_cfg.get("tail_poll_seconds", 45) if mins_now >= 14 * 60 + 30 else disc_cfg.get("poll_seconds", 60))
-    eff_poll = min(180, base_poll * 2) if (rate_limited or coverage_pct < 85.0) else base_poll
-
-    # Stage 2 + Final Audit (capped at top 12 V1 candidates per round to respect free-API request budget)
-    stage1_v1.sort(key=lambda x: (x.get("v_ratio") if x.get("v_ratio") is not None else 99.0))
-    in_win, _, _ = _session_bucket_for_time(now_dt)
-    dispatched_results = []
-    if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_live.get("v1_eligible", False):
-        for cand in stage1_v1[:12]:
-            c = cand["code"]
-            if is_code_voided_today(today_str, c):
+        for c in codes:
+            q = quotes.get(c)
+            if not q:
+                miss_cnt += 1
                 continue
-            # Per-minute cache key so we never hammer m1 endpoint within the same minute
-            m_key = (today_str, c, cur_hhmm)
-            cached_m1 = _M1_CACHE.get(m_key)
-            if cached_m1 is None:
-                SCANNER_STATE["req_counts"]["m1_reqs"] += 1
-                m1_bars = fetch_intraday_m1_ohlc(c, count=260, target_date=today_str, route_group="scanner")
-                SCANNER_STATE["req_counts"]["minute_reqs"] += 1
-                min_series = fetch_intraday_series(c, allow_demo_fallback=False)
-                tracker = _STAGE1_TRACKERS.get((today_str, c)) or {}
-                m1_res = verify_m1_stabilization(
-                    m1_bars,
-                    min_series,
-                    now_dt,
-                    effective_at_hhmm=tracker.get("effective_at_hhmm"),
-                    invalid_price=tracker.get("invalid_price"),
+            if q.get("is_suspended"):
+                susp_cnt += 1
+                continue
+
+            # MANDATORY freshness gate BEFORE counting valid_cnt or writing daily_voids!
+            q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt, max_stale_seconds=60, require_afternoon_fresh=True)
+            if not q_ok:
+                stale_cnt += 1
+                continue
+            valid_cnt += 1
+
+            # Check persisted active plan invalidation even during red light / morning guard!
+            ap = active_plans_map.get(c)
+            if ap and float(ap.get("invalid_price") or 0) > 0:
+                live_p = float(q.get("price") or 0)
+                if 0 < live_p <= float(ap["invalid_price"]):
+                    record_daily_void(
+                        today_str,
+                        c,
+                        "dynamic_post_effective_breach",
+                        source="dynamic",
+                        invalid_price=float(ap["invalid_price"]),
+                        triggered_price=live_p,
+                        triggered_at=now_str,
+                    )
+                    update_active_discovery_plan_status(today_str, c, "voided")
+                    active_plans_map.pop(c, None)
+                    continue
+
+            s1 = evaluate_stage1_for_code(rmap[c], q, s_params, s_engines, today_str, now_str, now_bj=now_dt)
+            if s1.get("status") != "ok":
+                continue
+
+            if s1["matched_v1"]:
+                # Persist plan effective_at & structural invalid_price durably in SQLite (NEVER overwrite existing!)
+                plan_rec = active_plans_map.get(c) or get_active_discovery_plan(today_str, c)
+                if plan_rec is None:
+                    inv_base = min(float(s1.get("low") or s1["price"]), float(rmap[c]["prev_5d_low"]))
+                    inv_price = math.floor(inv_base * 0.99 * 100.0 + 1e-9) / 100.0
+                    plan_rec = upsert_active_discovery_plan(
+                        today_str,
+                        c,
+                        plan_id=f"{today_str}:{c}:{uuid.uuid4().hex[:6]}",
+                        strategy_id=s1.get("v1_strategy_id") or "v1_ultrashort",
+                        effective_at=now_str,
+                        effective_hhmm=cur_hhmm,
+                        invalid_price=inv_price,
+                        pattern_upper_bound=float(s1.get("v1_pattern_upper") or 0.0),
+                    )
+                    active_plans_map[c] = plan_rec
+                stage1_v1.append(
+                    {
+                        **s1,
+                        "plan_id": plan_rec["plan_id"],
+                        "effective_at": plan_rec["effective_at"],
+                        "effective_at_hhmm": plan_rec["effective_hhmm"],
+                        "invalid_price": float(plan_rec["invalid_price"]),
+                    }
                 )
-                _M1_CACHE[m_key] = m1_res
-            else:
-                m1_res = cached_m1
+            if s1["matched_v2_tail"] and is_tail_preview:
+                tail_v2.append(s1)
 
-            if m1_res.get("voided"):
-                record_daily_void(
-                    today_str,
-                    c,
-                    "dynamic_post_effective_breach",
-                    source="dynamic",
-                    invalid_price=float((_STAGE1_TRACKERS.get((today_str, c)) or {}).get("invalid_price") or 0.0),
-                    triggered_price=float(m1_res.get("triggered_price") or 0.0),
-                    triggered_at=now_str,
-                )
-                continue
-
-            if not m1_res.get("ok"):
-                cand["stage2_status"] = "waiting_stabilize"
-                cand["stage2_reason"] = m1_res.get("reason", "")
-                continue
-
-            cand["stage2_status"] = "stabilized"
-            cand["stage2_reason"] = m1_res.get("reason", "")
-            aud = audit_and_dispatch_candidate(
-                rmap[c],
-                cand,
-                m1_res,
-                now_dt,
-                strategy_id=cand.get("v1_strategy_id") or "v1_ultrashort",
-                effective_at_hhmm=cand.get("effective_at_hhmm"),
+        # Coverage & adaptive degradation (strictly based on fresh valid quotes!)
+        active_den = max(1, len(codes) - susp_cnt)
+        coverage_pct = round((valid_cnt / active_den) * 100.0, 1)
+        degrade_reasons = []
+        if rate_limited:
+            degrade_reasons.append("行情源触发 HTTP 429 限流，扫描已自动退避（持仓风控不受影响）")
+        if coverage_pct < 85.0:
+            degrade_reasons.append(
+                f"本轮新鲜报价覆盖率仅 {coverage_pct:.1f}%（有效 {valid_cnt}/{active_den}，过期 {stale_cnt}，缺失 {miss_cnt}），暂停新机会推送"
             )
-            cand["audit_status"] = aud.get("status", "")
-            cand["audit_reason"] = aud.get("reason", "")
-            dispatched_results.append({"code": c, **aud})
+        if mkt_live.get("level") in ("red", "unconfirmed"):
+            degrade_reasons.append(f"大盘处于 {mkt_live.get('light')}（{mkt_live.get('freshness_label')}），新入场提醒静默")
 
-    dur = round(time.perf_counter() - t0, 2)
-    SCANNER_STATE["last_round_at"] = now_dt.strftime("%H:%M:%S")
-    if valid_cnt > 0 and not rate_limited:
-        SCANNER_STATE["last_success_at"] = now_dt.strftime("%H:%M:%S")
-    SCANNER_STATE["last_duration_sec"] = dur
-    SCANNER_STATE["effective_poll_sec"] = eff_poll
-    SCANNER_STATE["coverage_pct"] = coverage_pct
-    SCANNER_STATE["valid_count"] = valid_cnt
-    SCANNER_STATE["suspended_count"] = susp_cnt
-    SCANNER_STATE["missing_count"] = miss_cnt
-    SCANNER_STATE["rate_limited"] = rate_limited
-    SCANNER_STATE["degrade_reason"] = "；".join(degrade_reasons)
-    SCANNER_STATE["stage1_candidates"] = stage1_v1[:30]
-    SCANNER_STATE["tail_v2_previews"] = tail_v2[:20]
-    mode_lbl = "正式推送已开启" if push_live else "工程观察模式(仅记录拟推送)"
-    SCANNER_STATE["last_summary"] = (
-        f"可达池 {len(codes)} 只｜有效 {valid_cnt} / 停牌 {susp_cnt} / 缺失 {miss_cnt}（覆盖 {coverage_pct:.1f}%，耗时 {dur:.2f}s）｜"
-        f"阶段一命中 {len(stage1_v1)} 只｜{mode_lbl}"
-    )
+        base_poll = int(disc_cfg.get("tail_poll_seconds", 45) if mins_now >= 14 * 60 + 30 else disc_cfg.get("poll_seconds", 60))
+        eff_poll = min(180, base_poll * 2) if (rate_limited or coverage_pct < 85.0) else base_poll
 
-    return {
-        **get_scanner_status(trade_date=today_str),
-        "dispatched": dispatched_results,
-    }
+        # Stage 2 + Final Audit with round-robin rotation & per-stock exception isolation!
+        stage1_v1.sort(key=lambda x: (x.get("v_ratio") if x.get("v_ratio") is not None else 99.0))
+        total_s1 = len(stage1_v1)
+        batch_n = max(1, int(stage2_batch_limit))
+        if total_s1 > batch_n:
+            off = _STAGE2_ROTATION_OFFSET % total_s1
+            rotated = stage1_v1[off:] + stage1_v1[:off]
+            stage2_slice = rotated[:batch_n]
+            _STAGE2_ROTATION_OFFSET = (off + batch_n) % total_s1
+            backlog_cnt = total_s1 - len(stage2_slice)
+        else:
+            stage2_slice = stage1_v1
+            _STAGE2_ROTATION_OFFSET = 0
+            backlog_cnt = 0
+
+        in_win, _, _ = _session_bucket_for_time(now_dt)
+        dispatched_results = []
+        stage2_checked = 0
+
+        if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_live.get("v1_eligible", False):
+            for cand in stage2_slice:
+                c = cand["code"]
+                stage2_checked += 1
+                try:
+                    if is_code_voided_today(today_str, c):
+                        continue
+                    m_key = (today_str, c, cur_hhmm)
+                    cached_m1 = _M1_CACHE.get(m_key)
+                    if cached_m1 is None:
+                        SCANNER_STATE["req_counts"]["m1_reqs"] += 1
+                        m1_payload = fetch_intraday_m1_ohlc(c, count=260, target_date=today_str, route_group="scanner")
+                        if isinstance(m1_payload, dict) and m1_payload.get("rate_limited"):
+                            SCANNER_STATE["req_counts"]["failures"] += 1
+                            cand["stage2_status"] = "rate_limited"
+                            cand["stage2_reason"] = "1分钟K线触发429限流"
+                            continue
+                        SCANNER_STATE["req_counts"]["minute_reqs"] += 1
+                        min_payload = fetch_intraday_series(c, route_group="scanner", allow_demo_fallback=False)
+                        if isinstance(min_payload, dict) and min_payload.get("rate_limited"):
+                            SCANNER_STATE["req_counts"]["failures"] += 1
+                            cand["stage2_status"] = "rate_limited"
+                            cand["stage2_reason"] = "分时接口触发429限流"
+                            continue
+                        m1_res = verify_m1_stabilization(
+                            m1_payload,
+                            min_payload,
+                            now_dt,
+                            code=c,
+                            effective_at=cand.get("effective_at"),
+                            effective_at_hhmm=cand.get("effective_at_hhmm"),
+                            invalid_price=cand.get("invalid_price"),
+                        )
+                        _M1_CACHE[m_key] = m1_res
+                    else:
+                        m1_res = cached_m1
+
+                    if m1_res.get("voided"):
+                        record_daily_void(
+                            today_str,
+                            c,
+                            "dynamic_post_effective_breach",
+                            source="dynamic",
+                            invalid_price=float(cand.get("invalid_price") or 0.0),
+                            triggered_price=float(m1_res.get("triggered_price") or 0.0),
+                            triggered_at=now_str,
+                        )
+                        update_active_discovery_plan_status(today_str, c, "voided")
+                        cand["stage2_status"] = "voided"
+                        cand["stage2_reason"] = m1_res.get("reason", "")
+                        continue
+
+                    if not m1_res.get("ok"):
+                        cand["stage2_status"] = "waiting_stabilize"
+                        cand["stage2_reason"] = m1_res.get("reason", "")
+                        continue
+
+                    cand["stage2_status"] = "stabilized"
+                    cand["stage2_reason"] = m1_res.get("reason", "")
+                    aud = audit_and_dispatch_candidate(
+                        rmap[c],
+                        cand,
+                        m1_res,
+                        now_dt,
+                        strategy_id=cand.get("v1_strategy_id") or "v1_ultrashort",
+                        effective_at_hhmm=cand.get("effective_at_hhmm"),
+                    )
+                    cand["audit_status"] = aud.get("status", "")
+                    cand["audit_reason"] = aud.get("reason", "")
+                    dispatched_results.append({"code": c, **aud})
+                except Exception as exc:
+                    # Single-stock exception isolation: NEVER abort remaining candidates!
+                    SCANNER_STATE["req_counts"]["failures"] += 1
+                    cand["stage2_status"] = "error"
+                    cand["stage2_reason"] = f"单股核验异常：{exc}"
+                    dispatched_results.append({"code": c, "ok": False, "status": "error", "reason": str(exc)})
+
+        dur = round(time.perf_counter() - t0, 2)
+        SCANNER_STATE["last_round_at"] = now_dt.strftime("%H:%M:%S")
+        if valid_cnt > 0 and not rate_limited:
+            SCANNER_STATE["last_success_at"] = now_dt.strftime("%H:%M:%S")
+        SCANNER_STATE["last_duration_sec"] = dur
+        SCANNER_STATE["effective_poll_sec"] = eff_poll
+        SCANNER_STATE["coverage_pct"] = coverage_pct
+        SCANNER_STATE["valid_count"] = valid_cnt
+        SCANNER_STATE["suspended_count"] = susp_cnt
+        SCANNER_STATE["stale_count"] = stale_cnt
+        SCANNER_STATE["missing_count"] = miss_cnt
+        SCANNER_STATE["stage1_total_count"] = total_s1
+        SCANNER_STATE["stage2_checked_count"] = stage2_checked
+        SCANNER_STATE["stage2_backlog_count"] = backlog_cnt
+        SCANNER_STATE["stage2_rotation_offset"] = _STAGE2_ROTATION_OFFSET
+        SCANNER_STATE["rate_limited"] = rate_limited
+        SCANNER_STATE["degrade_reason"] = "；".join(degrade_reasons)
+        SCANNER_STATE["stage1_candidates"] = stage1_v1[:30]
+        SCANNER_STATE["tail_v2_previews"] = tail_v2[:20]
+        mode_lbl = "正式推送已开启(仅动态发现)" if push_live else "工程观察模式(仅本地记录拟推送)"
+        backlog_note = f"，积压轮转 {backlog_cnt} 只" if backlog_cnt > 0 else ""
+        SCANNER_STATE["last_summary"] = (
+            f"全池完整 {SCANNER_STATE['kline_complete_count']}/{SCANNER_STATE['full_universe_count']} ({SCANNER_STATE['kline_complete_pct']}%) ｜ "
+            f"可达池 {len(codes)} 只：新鲜有效 {valid_cnt} / 停牌 {susp_cnt} / 过期 {stale_cnt} / 缺失 {miss_cnt}（覆盖 {coverage_pct:.1f}%，耗时 {dur:.2f}s）｜ "
+            f"阶段一 {total_s1} 只（本轮核验 {stage2_checked} 只{backlog_note}）｜ {mode_lbl}"
+        )
+
+        return {
+            **get_scanner_status(trade_date=today_str),
+            "dispatched": dispatched_results,
+        }
+    finally:
+        _ROUND_RUN_LOCK.release()
 
 
 def get_scanner_status(trade_date: str | None = None) -> dict:
     t_date = trade_date or now_beijing().date().isoformat()
-    disc_cfg = get_settings().get("discovery", {})
+    settings = get_settings()
+    disc_cfg = settings.get("discovery", {})
     is_shadow = not bool(disc_cfg.get("push_live_enabled", False))
     quota = get_quota_usage(t_date, include_shadow=is_shadow)
     reserved_cash, reserved_items = get_active_reserved_cash(t_date, include_shadow=is_shadow)
     events = list_opportunity_events(trade_date=t_date, limit=50)
+    ext_chs = _enabled_external_channels(settings)
     return {
         **SCANNER_STATE,
         "enabled": bool(disc_cfg.get("enabled", True)),
         "push_live_enabled": bool(disc_cfg.get("push_live_enabled", False)),
+        "external_channels_configured": ext_chs,
         "quota": {
             **quota,
             "daily_max": int(disc_cfg.get("daily_max_alerts", 3)),
@@ -1301,10 +1765,10 @@ def start_scanner() -> dict:
 
 
 def stop_scanner() -> dict:
-    """关闭发现模块：取消待发任务，但完整保留当日作废记录、已用额度与独立持仓风控"""
+    """关闭发现模块：取消待发任务，但完整保留当日作废记录、已用额度与独立实盘持仓风控"""
     _SCANNER_STOP_EVENT.set()
     SCANNER_STATE["running"] = False
-    SCANNER_STATE["last_summary"] = "全市场盘中发现已暂停（当日作废、额度及持仓风控保持有效）"
+    SCANNER_STATE["last_summary"] = "全市场盘中发现已暂停（当日作废、额度及实盘持仓风控照常有效）"
     return get_scanner_status()
 
 

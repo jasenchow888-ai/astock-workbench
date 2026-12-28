@@ -280,26 +280,29 @@ def get_shared_market_state(
     allow_live_fetch: bool = True,
 ) -> dict:
     """全端（顶部栏/首页/看图/计算器/推送）共享的单飞市场状态缓存。
-    多开网页只读内存缓存不重复拉接口；且刷新页面绝不延长旧报价本身的源时间戳寿命。
+    - allow_live_fetch=False（如 /api/live-status 只读轮询）：绝不发起任何外网请求，且绝不延长旧报价源时间戳寿命；
+      若缓存的盘中报价已过期，立即基于本地历史重算为未确认状态。
     """
     now_t = __import__("time").time()
+    check_dt = now_bj or now_beijing()
     with _SHARED_MKT_LOCK:
         cached = _SHARED_MKT_CACHE.get("data")
         age = now_t - float(_SHARED_MKT_CACHE.get("ts") or 0.0)
-        if (not force) and cached is not None and age <= max_age_sec and now_bj is None:
-            # Verify cached live_quote has not expired relative to wall clock
+        if (not force) and cached is not None and (age <= max_age_sec or not allow_live_fetch):
             lq = cached.get("live_quote")
             if cached.get("freshness") == "intraday_live" and lq:
-                from backend.market_data import is_quote_fresh_for_live
-
-                ok_q, _ = is_quote_fresh_for_live(lq, max_stale_seconds=300)
+                ok_q, _ = is_quote_fresh_for_live(lq, now_bj=check_dt, max_stale_seconds=300, require_afternoon_fresh=True)
                 if ok_q:
                     return dict(cached)
-            else:
+            elif not allow_live_fetch:
+                # Re-verify cached non-live state without network (in case trading session opened since cache write)
+                if age <= max_age_sec and now_bj is None:
+                    return dict(cached)
+            elif now_bj is None:
                 return dict(cached)
 
-    mkt = get_market_thermometer(now_bj=now_bj, allow_live_fetch=allow_live_fetch)
-    if now_bj is None:
+    mkt = get_market_thermometer(now_bj=now_bj, allow_live_fetch=allow_live_fetch, require_afternoon_fresh=True)
+    if now_bj is None and allow_live_fetch:
         update_shared_market_state(mkt)
     return mkt
 
@@ -1590,14 +1593,15 @@ def build_daily_reachable_universe(
     data_dir, has_real = resolve_data_dir()
     has_real_universe = os.path.exists(UNIVERSE_CSV) and len(u_map) > 0
 
-    if has_real:
+    if has_real_universe:
+        all_codes = sorted(c for c in u_map.keys() if c.isdigit() and len(c) == 6)
+    elif has_real:
         csv_files = sorted(glob.glob(os.path.join(data_dir, "*.csv")))
-        raw_codes = []
-        for f in csv_files:
-            stem = os.path.splitext(os.path.basename(f))[0]
-            if stem.isdigit() and len(stem) == 6:
-                raw_codes.append(stem)
-        all_codes = [c for c in raw_codes if (not has_real_universe or c in u_map)]
+        all_codes = sorted(
+            os.path.splitext(os.path.basename(f))[0]
+            for f in csv_files
+            if os.path.splitext(os.path.basename(f))[0].isdigit() and len(os.path.splitext(os.path.basename(f))[0]) == 6
+        )
     else:
         all_codes = []
 
@@ -1605,6 +1609,8 @@ def build_daily_reachable_universe(
     pending_review: list[dict] = []
     strategy_counts: dict[str, int] = {sid: 0 for sid in strat_objs}
     missing_fundamental_warnings: dict[str, str] = {}
+    kline_complete_count = 0
+    kline_missing_count = 0
 
     has_any_ocf = any(v.get("ocf") is not None for v in f_map.values())
     has_any_verified_deduct = any(v.get("deduct_verified") and v.get("deduct_yoy") is not None for v in f_map.values())
@@ -1616,14 +1622,23 @@ def build_daily_reachable_universe(
             missing_fundamental_warnings[sid] = "缺少经营现金流缓存"
 
     for c in all_codes:
+        csv_path = os.path.join(data_dir, f"{c}.csv") if has_real else ""
+        if not csv_path or not os.path.exists(csv_path):
+            kline_missing_count += 1
+            pending_review.append({"code": c, "reason": "本地缺少日线CSV文件"})
+            continue
         bars_raw, is_demo_bar = load_stock_bars(c, limit=120)
         if is_demo_bar:
+            kline_missing_count += 1
+            pending_review.append({"code": c, "reason": "日线读取降级为演示数据"})
             continue
         # Strictly exclude today's row so prior indicators only use completed prior trading days
         prior_bars = [b for b in bars_raw if str(b.get("date", "")) < t_date]
         if len(prior_bars) < 60:
+            kline_missing_count += 1
             pending_review.append({"code": c, "reason": f"完整日线不足60根({len(prior_bars)}根)"})
             continue
+        kline_complete_count += 1
 
         meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         fund = f_map.get(c, {})
@@ -1744,9 +1759,15 @@ def build_daily_reachable_universe(
                 "fund": fund,
             }
 
+    full_universe_count = len(all_codes)
+    kline_complete_pct = round((kline_complete_count / full_universe_count) * 100.0, 1) if full_universe_count > 0 else 0.0
     return {
         "trade_date": t_date,
-        "total_universe": len(all_codes),
+        "total_universe": full_universe_count,
+        "full_universe_count": full_universe_count,
+        "kline_complete_count": kline_complete_count,
+        "kline_missing_count": kline_missing_count,
+        "kline_complete_pct": kline_complete_pct,
         "reachable_count": len(reachable_map),
         "pending_review_count": len(pending_review),
         "reachable_map": reachable_map,

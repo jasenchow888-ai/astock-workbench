@@ -25,6 +25,8 @@ const state = {
   annModalCode: "",
   annModalName: "",
   updatePoller: null,
+  discovery: null,
+  discoveryConfirmed: false,
 };
 
 const PAGE_TITLES = {
@@ -221,14 +223,25 @@ async function api(url, opts = {}) {
   if (init.body && typeof init.body !== "string") {
     init.body = JSON.stringify(init.body);
   }
-  const resp = await fetch(url, init);
+  let resp;
+  try {
+    resp = await fetch(url, init);
+  } catch (netErr) {
+    const e = new Error("无法连接本地后端服务（断网或服务已停止）");
+    e.isNetwork = true;
+    e.status = 0;
+    throw e;
+  }
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
       const err = await resp.json();
       detail = err.detail || detail;
     } catch (_) {}
-    throw new Error(detail);
+    const e = new Error(detail);
+    e.status = resp.status;
+    e.isNetwork = false;
+    throw e;
   }
   return resp.json();
 }
@@ -324,35 +337,142 @@ function renderDashCandidates() {
   cBody.innerHTML = rowsHtml + footNote;
 }
 
+function renderMarketHeader(m) {
+  if (!m) return;
+  const lightCls = m.level === "green" ? "badge-green" : m.level === "yellow" ? "badge-yellow" : "badge-red";
+  const prev = m.prev_close || null;
+  const prevTxt = prev ? `昨收${prev.light}(${prev.date})` : "昨收未知";
+
+  if ($("topMarketBadge")) {
+    $("topMarketBadge").className = `badge ${lightCls}`;
+    $("topMarketBadge").textContent = `${m.light} · 上证 ${Number(m.close || 0).toFixed(2)} (${fmtSigned(m.chg_pct, "%")})`;
+    $("topMarketBadge").title = `${prevTxt} ｜ 今日：${m.light}(${m.ma_relation || ""}) ｜ 源时间：${m.quote_time || m.date || "--"}`;
+  }
+  if ($("dashMarketLight")) {
+    $("dashMarketLight").className = `badge ${lightCls}`;
+    $("dashMarketLight").textContent = `今日${m.light}${m.is_intraday ? "（盘中未确认收盘）" : ""}`;
+  }
+  if ($("dashPrevCloseBadge")) {
+    const pCls = !prev ? "badge-gray" : prev.level === "green" ? "badge-green" : prev.level === "yellow" ? "badge-yellow" : "badge-red";
+    $("dashPrevCloseBadge").className = `badge ${pCls}`;
+    $("dashPrevCloseBadge").textContent = prev
+      ? `上一交易日收盘(${prev.date}): ${prev.light} ${Number(prev.close || 0).toFixed(2)}`
+      : "上一交易日收盘: --";
+  }
+  if ($("dashMarketSuggest")) $("dashMarketSuggest").textContent = m.mode_suggest || "--";
+  if ($("dashShClose")) $("dashShClose").textContent = Number(m.close || 0).toFixed(2);
+  if ($("dashShChg")) {
+    $("dashShChg").textContent = fmtSigned(m.chg_pct, "%");
+    $("dashShChg").className = `num ${chgCls(m.chg_pct)}`;
+  }
+  if ($("dashShMa20")) $("dashShMa20").textContent = Number(m.ma20 || 0).toFixed(2);
+  if ($("dashShMa60")) $("dashShMa60").textContent = Number(m.ma60 || 0).toFixed(2);
+  if ($("dashShDate")) $("dashShDate").textContent = m.freshness_label ? `${m.date} · ${m.freshness_label}` : (m.date || "--");
+  if ($("dashQuoteTimeInfo")) {
+    const qt = m.quote_time || m.date || "--";
+    const ft = m.fetched_at ? ` · 核验 ${m.fetched_at}` : "";
+    const rel = m.ma_relation ? ` · ${m.ma_relation}` : "";
+    $("dashQuoteTimeInfo").textContent = `源时间: ${qt}${ft}${rel}`;
+  }
+  if ($("dashMarketAdvice")) $("dashMarketAdvice").textContent = m.advice || "--";
+  if ($("sideSessionText") && m.session) $("sideSessionText").textContent = m.session.status;
+  if ($("morningGuardBanner") && m.session) {
+    $("morningGuardBanner").style.display = m.session.morning_guard ? "flex" : "none";
+  }
+}
+
+function setDiscoveryUnknown(reasonText) {
+  state.discoveryConfirmed = false;
+  if ($("discModeBadge")) {
+    $("discModeBadge").className = "badge badge-red";
+    $("discModeBadge").textContent = "状态未确认";
+  }
+  if ($("chkDiscEnabled")) $("chkDiscEnabled").disabled = true;
+  if ($("chkDiscPushLive")) $("chkDiscPushLive").disabled = true;
+  if ($("btnDiscRunOnce")) $("btnDiscRunOnce").disabled = true;
+  if ($("discSubLine")) {
+    $("discSubLine").style.color = "#b91c1c";
+    $("discSubLine").textContent = reasonText || "未能从后端确认盘中发现状态，开关已暂时禁用以防误判。";
+  }
+}
+
+function renderDiscoveryStatusBar(disc) {
+  if (!disc || typeof disc !== "object") return;
+  state.discovery = disc;
+  state.discoveryConfirmed = true;
+
+  const enabled = Boolean(disc.enabled);
+  const pushLive = Boolean(disc.push_live_enabled);
+  const extChs = Array.isArray(disc.external_channels_configured) ? disc.external_channels_configured : [];
+
+  const modeBadge = $("discModeBadge");
+  if (modeBadge) {
+    if (!enabled) {
+      modeBadge.className = "badge badge-gray";
+      modeBadge.textContent = "发现已暂停（持仓风控照常）";
+    } else if (pushLive) {
+      modeBadge.className = extChs.length ? "badge badge-green" : "badge badge-yellow";
+      modeBadge.textContent = extChs.length ? `动态正式推手机已开(${extChs.join("/")})` : "正式推手机已开(无外部通道·仅本地)";
+    } else {
+      modeBadge.className = "badge badge-yellow";
+      modeBadge.textContent = "工程观察模式(仅本地记录·未推手机)";
+    }
+  }
+  if ($("discPoolStats")) {
+    const fullN = disc.full_universe_count ?? disc.total_universe ?? 0;
+    const kDone = disc.kline_complete_count ?? 0;
+    const kPct = disc.kline_complete_pct != null ? `${Number(disc.kline_complete_pct).toFixed(1)}%` : "--";
+    const cov = disc.coverage_pct != null ? `${Number(disc.coverage_pct).toFixed(1)}%` : "--";
+    const lastOk = disc.last_success_at || "--";
+    const backlogTxt = (disc.stage2_backlog_count || 0) > 0 ? ` ｜ 积压轮转 ${disc.stage2_backlog_count}` : "";
+    $("discPoolStats").textContent =
+      `全池日线 ${kDone}/${fullN}(${kPct}) ｜ 可达池 ${disc.reachable_count ?? 0}：新鲜 ${disc.valid_count ?? 0}/停牌 ${disc.suspended_count ?? 0}/过期 ${disc.stale_count ?? 0}/缺 ${disc.missing_count ?? 0}(覆盖 ${cov}) ｜ 最近成功 ${lastOk}${backlogTxt}`;
+  }
+  if ($("discQuotaBadge") && disc.quota) {
+    const q = disc.quota;
+    const cashTxt = disc.reserved_cash > 0 ? ` ｜ 占位 ${Number(disc.reserved_cash).toFixed(0)}元` : "";
+    $("discQuotaBadge").textContent = `额度 上${q.morning_used ?? 0}/${q.morning_max ?? 2} · 下${q.afternoon_used ?? 0}/${q.afternoon_max ?? 2} · 总${q.total_used ?? 0}/${q.daily_max ?? 3}${cashTxt}`;
+  }
+  if ($("chkDiscEnabled")) {
+    $("chkDiscEnabled").checked = enabled;
+    $("chkDiscEnabled").disabled = false;
+  }
+  if ($("chkDiscPushLive")) {
+    $("chkDiscPushLive").checked = pushLive;
+    $("chkDiscPushLive").disabled = false;
+  }
+  if ($("btnDiscRunOnce")) {
+    $("btnDiscRunOnce").disabled = false;
+  }
+  if ($("discSubLine")) {
+    if (disc.degrade_reason) {
+      $("discSubLine").style.color = "#b45309";
+      $("discSubLine").textContent = `⚠ ${disc.degrade_reason}（说明：动态发现开关不影响实盘持仓风控与星标提醒）`;
+    } else {
+      $("discSubLine").style.color = "var(--text-sub)";
+      $("discSubLine").textContent =
+        (disc.last_summary || "09:55–11:30 / 13:00–14:50 严控终审；绝不接入自动下单。") +
+        "（说明：动态推手机开关仅针对动态新机会，原有持仓风控与星标提醒独立运行）";
+    }
+  }
+  if (state.page === "chart" && state.watchTab === "dynamic") {
+    renderWatchlist();
+  }
+}
+
 async function loadOverview() {
   try {
     const data = await api("/api/overview");
     state.overview = data;
     const m = data.market;
-    const lightCls = m.level === "green" ? "badge-green" : m.level === "yellow" ? "badge-yellow" : "badge-red";
+    renderMarketHeader(m);
+    if (data.discovery) renderDiscoveryStatusBar(data.discovery);
 
-    $("topMarketBadge").className = `badge ${lightCls}`;
-    $("topMarketBadge").textContent = `${m.light} · 上证 ${m.close} (${fmtSigned(m.chg_pct, "%")})`;
     $("topDataBadge").style.display = data.data_info.is_demo ? "inline-flex" : "none";
     $("demoTipBanner").style.display = data.data_info.is_demo ? "flex" : "none";
 
-    $("dashMarketLight").className = `badge ${lightCls}`;
-    $("dashMarketLight").textContent = m.level === "unconfirmed" ? `大盘${m.light}` : `大盘${m.light}`;
-    $("dashMarketSuggest").textContent = m.mode_suggest;
-    $("dashShClose").textContent = Number(m.close || 0).toFixed(2);
-    $("dashShChg").textContent = fmtSigned(m.chg_pct, "%");
-    $("dashShChg").className = `num ${chgCls(m.chg_pct)}`;
-    $("dashShMa20").textContent = Number(m.ma20 || 0).toFixed(2);
-    $("dashShMa60").textContent = Number(m.ma60 || 0).toFixed(2);
-    $("dashShDate").textContent = m.freshness_label ? `${m.date} · ${m.freshness_label}` : m.date;
-    $("dashMarketAdvice").textContent = m.advice;
-
-    // Sidebar session & monitor state
-    $("sideSessionText").textContent = m.session.status;
+    // Sidebar monitor state
     updateMonitorUI(data.data_info.monitor_state);
-
-    // Morning guard visibility
-    $("morningGuardBanner").style.display = m.session.morning_guard ? "flex" : "none";
 
     // Unread alerts badge
     const unread = data.unread_alerts || 0;
@@ -699,10 +819,12 @@ function renderWatchlist() {
     }
     const statusMap = {
       shadow_ready: { cls: "badge-yellow", lbl: "拟推送(观察模式)" },
-      sent: { cls: "badge-green", lbl: "已推送复核" },
+      sent: { cls: "badge-green", lbl: "平台已接受" },
+      local_only: { cls: "badge-blue", lbl: "仅本地(无外发通道)" },
       pending: { cls: "badge-blue", lbl: "待发送" },
       cash_conflict_standby: { cls: "badge-yellow", lbl: "资金互斥备选" },
       observed: { cls: "badge-gray", lbl: "仅本地观察" },
+      cancelled: { cls: "badge-gray", lbl: "已取消" },
       failed: { cls: "badge-red", lbl: "发送失败" },
       unknown: { cls: "badge-yellow", lbl: "结果未知" },
     };
@@ -711,7 +833,7 @@ function renderWatchlist() {
       html += events
         .map((ev) => {
           const st = statusMap[ev.status] || { cls: "badge-gray", lbl: ev.status || "观察" };
-          const canDismiss = !ev.cash_released && Number(ev.reserved_cash || 0) > 0 && ["shadow_ready", "sent", "pending", "unknown"].includes(ev.status);
+          const canDismiss = !ev.cash_released && Number(ev.reserved_cash || 0) > 0 && ["shadow_ready", "sent", "local_only", "pending", "unknown"].includes(ev.status);
           return `
           <div class="watch-item ${ev.code === state.currentCode ? "active" : ""}" style="flex-direction:column;align-items:stretch;gap:4px" onclick="openStockChart('${ev.code}')">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:4px">
@@ -2682,42 +2804,77 @@ function bindEvents() {
     e.target.value = "";
   });
 
-  // v1.7.0 全市场盘中机会监控开关（绝不自动解锁正式推手机）
+  // v1.7.1 全市场盘中动态发现开关（严格按服务端回读同步，绝不因前端渲染异常反写开关）
+  async function resyncDiscoveryFromServer(errHint) {
+    try {
+      const latest = await api("/api/discovery/status");
+      renderDiscoveryStatusBar(latest);
+    } catch (_) {
+      setDiscoveryUnknown(errHint || "未能从后端回读开关状态，请刷新核对");
+    }
+  }
+
   if ($("chkDiscEnabled")) {
     $("chkDiscEnabled").addEventListener("change", async (e) => {
+      const targetVal = e.target.checked;
+      e.target.disabled = true;
+      let res = null;
       try {
-        const res = await api("/api/discovery/toggle", { method: "POST", body: { enabled: e.target.checked } });
-        renderDiscoveryStatusBar(res);
-        toast(e.target.checked ? "已开启全市场盘中机会发现" : "已暂停全市场盘中发现（持仓风控与当日作废/额度保持有效）");
+        res = await api("/api/discovery/toggle", { method: "POST", body: { enabled: targetVal } });
       } catch (err) {
-        e.target.checked = !e.target.checked;
         toast("切换失败：" + err.message);
+        await resyncDiscoveryFromServer("切换请求失败：" + err.message);
+        return;
+      }
+      // API succeeded: sync UI from server response; isolate any render exception from API success!
+      try {
+        e.target.checked = Boolean(res.enabled);
+        renderDiscoveryStatusBar(res);
+        toast(res.enabled ? "已开启全市场盘中动态发现" : "已暂停全市场盘中动态发现（实盘持仓风控与当日作废/额度照常有效）");
+      } catch (renderErr) {
+        e.target.checked = Boolean(res.enabled);
+        e.target.disabled = false;
+        toast("服务端已切换成功，但页面状态渲染异常：" + renderErr.message);
       }
     });
   }
+
   if ($("chkDiscPushLive")) {
     $("chkDiscPushLive").addEventListener("change", async (e) => {
-      if (e.target.checked) {
+      const targetVal = e.target.checked;
+      if (targetVal) {
         const ok = confirm(
-          "确认要手动开启【正式手机推送】吗？\n\n" +
-            "建议先在工程观察模式下完整运行至少 1 个交易日（09:20–15:10），核对覆盖率、时效与拟推送记录无误后再开启。\n" +
-            "开启后符合全套风控（硬止损≤预算、精确净比≥1.5、完整公告无高危、非红灯、09:55–11:30/13:00–14:50）的新机会将推送到您已开启的手机通道。"
+          "确认要手动开启【动态发现正式推手机】吗？\n\n" +
+            "• 范围说明：本开关仅控制盘中全市场动态新机会的手机推送；原有实盘持仓止损/止盈与手动星标提醒独立运行。\n" +
+            "• 验收要求：建议先在工程观察模式下完整运行至少 1 个交易日（09:20–15:10），核对覆盖率、时效与拟推送记录无误后再开启。\n" +
+            "• 前置条件：须已在「设置与 AI」开启至少一个手机通知通道（钉钉/飞书/QQ邮箱）。"
         );
         if (!ok) {
-          e.target.checked = false;
+          e.target.checked = Boolean(state.discovery?.push_live_enabled);
           return;
         }
       }
+      e.target.disabled = true;
+      let res = null;
       try {
-        const res = await api("/api/discovery/toggle", { method: "POST", body: { push_live_enabled: e.target.checked } });
-        renderDiscoveryStatusBar(res);
-        toast(e.target.checked ? "已手动开启正式手机推送" : "已切回工程观察模式（仅本地记录拟推送，不推手机）");
+        res = await api("/api/discovery/toggle", { method: "POST", body: { push_live_enabled: targetVal } });
       } catch (err) {
-        e.target.checked = !e.target.checked;
         toast("切换失败：" + err.message);
+        await resyncDiscoveryFromServer("切换请求失败：" + err.message);
+        return;
+      }
+      try {
+        e.target.checked = Boolean(res.push_live_enabled);
+        renderDiscoveryStatusBar(res);
+        toast(res.push_live_enabled ? "已手动开启【动态发现正式推手机】" : "已切回工程观察模式（动态机会仅本地记录拟推送，不推手机）");
+      } catch (renderErr) {
+        e.target.checked = Boolean(res.push_live_enabled);
+        e.target.disabled = false;
+        toast("服务端已更新开关，但页面状态渲染异常：" + renderErr.message);
       }
     });
   }
+
   if ($("btnDiscRunOnce")) {
     $("btnDiscRunOnce").addEventListener("click", async () => {
       const btn = $("btnDiscRunOnce");
@@ -2758,7 +2915,7 @@ window.dismissDiscoverySignal = async function (ev, signalId) {
   }
 };
 
-// ---------------- 启动 + 后台预警弹窗/TTS 语音与 15s 共享状态同步 ----------------
+// ---------------- 启动 + 后台预警弹窗/TTS 语音与 15s 只读共享状态同步 ----------------
 let _lastKnownAlertId = 0;
 let _liveFailCount = 0;
 
@@ -2777,39 +2934,73 @@ async function pollAlertsQuietly() {
   } catch (_) {}
 }
 
-async function pollLiveStatus() {
-  if (document.hidden) return;
+async function pollLiveStatus(forceVisible = false) {
+  if (!forceVisible && document.hidden) return;
+  let res = null;
   try {
-    const res = await api("/api/live-status");
-    _liveFailCount = 0;
+    res = await api("/api/live-status");
+  } catch (err) {
+    _liveFailCount += 1;
+    const badge = $("topMarketBadge");
+    if (err.isNetwork) {
+      if (_liveFailCount >= 2 && badge) {
+        badge.className = "badge badge-red";
+        badge.textContent = "⚠ 后端断网/未连接·请检查服务";
+      }
+      if (_liveFailCount >= 2) setDiscoveryUnknown("后端断网或服务已停止，盘中发现状态未确认");
+    } else if (err.status === 404) {
+      if (badge) {
+        badge.className = "badge badge-red";
+        badge.textContent = "⚠ 接口缺失(404)·请强刷/核对版本";
+      }
+      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.7.1");
+    } else if (err.status >= 500) {
+      if (badge) {
+        badge.className = "badge badge-red";
+        badge.textContent = `⚠ 后端服务异常(${err.status})`;
+      }
+      setDiscoveryUnknown(`后端返回 HTTP ${err.status}：${err.message}`);
+    } else {
+      setDiscoveryUnknown(`状态查询异常：${err.message}`);
+    }
+    return;
+  }
+
+  _liveFailCount = 0;
+  try {
     if (res.market) {
       if (state.overview) state.overview.market = res.market;
       renderMarketHeader(res.market);
     }
     if (res.monitor_state) updateMonitorUI(res.monitor_state);
     if (res.discovery) renderDiscoveryStatusBar(res.discovery);
-    if (res.unread_alerts != null) {
+    if (res.unread_alerts != null && $("alertUnreadDot")) {
       $("alertUnreadDot").style.display = res.unread_alerts > 0 ? "inline-flex" : "none";
       $("alertUnreadDot").textContent = res.unread_alerts;
     }
-  } catch (_) {
-    _liveFailCount += 1;
-    if (_liveFailCount >= 2 && $("topMarketBadge")) {
-      $("topMarketBadge").className = "badge badge-red";
-      $("topMarketBadge").textContent = "⚠ 后端连接中断·请核对服务";
+  } catch (renderErr) {
+    // Strictly separate JS render errors from backend disconnect!
+    if ($("discSubLine")) {
+      $("discSubLine").style.color = "#b91c1c";
+      $("discSubLine").textContent = `⚠ 页面渲染异常（后端正常在线）：${renderErr.message}`;
     }
   }
 }
 
 async function boot() {
   bindEvents();
-  const s = await api("/api/settings");
-  state.settings = s.settings;
-  syncNotifyQuickPanel();
+  try {
+    const s = await api("/api/settings");
+    state.settings = s.settings;
+    syncNotifyQuickPanel();
+  } catch (err) {
+    setDiscoveryUnknown("加载本地配置失败：" + err.message);
+  }
   await loadOverview();
+  await pollLiveStatus(true);
   await pollAlertsQuietly();
   setInterval(pollAlertsQuietly, 12000);
-  setInterval(pollLiveStatus, 15000);
+  setInterval(() => pollLiveStatus(false), 15000);
 }
 
 boot();
