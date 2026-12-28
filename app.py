@@ -11,7 +11,6 @@ import csv
 import datetime as dt
 import io
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -35,7 +34,6 @@ from backend.db import (
     get_latest_scan,
     get_settings,
     import_backup,
-    init_db,
     is_valid_cn_trading_date,
     list_alerts,
     list_strategies,
@@ -141,22 +139,7 @@ def _on_startup():
         if store.data["version"] != "1.7.3":
             store.problem = "需升级，请先将原账本迁移到新目录"
             return
-        from backend.storage import check, frozen
-        from backend.db import DB_PATH
-        import sqlite3
-        from contextlib import closing
-        from pathlib import Path
-        with closing(sqlite3.connect(Path(DB_PATH).as_uri()+"?mode=rw", uri=True)) as c:
-            check(c)
-            if c.execute("PRAGMA user_version").fetchone()[0] != 173:
-                raise ValueError("版本不一致")
-        with frozen(store.root):
-            pass
-        store.active = True
-        if not TEST:
-            with closing(connect(store.root/"workbench.db", "rw")) as c, c:
-                c.row_factory = sqlite3.Row
-                init_db(c, preserve=True)
+        store.activate()
         try:
             windows.validated_start()
         except Exception:
@@ -197,6 +180,13 @@ def serve_favicon():
 
 
 # ---------------- 1. 首页总览与市场温度计 ----------------
+def market_display(market, now):
+    day = now.date().isoformat()
+    pending = (is_valid_cn_trading_date(day) and now.hour >= 15 and
+               (market.get("freshness") != "confirmed_close" or market.get("date") != day))
+    return dict(market,close_pending=pending)
+
+
 @app.get("/api/overview")
 def api_overview():
     now_bj = now_beijing()
@@ -226,7 +216,7 @@ def api_overview():
         mv = round(price * t["shares"], 2)
         used_mv += mv
         cost_total = t["buy_price"] * t["shares"] + t["buy_fee"]
-        unrealized = round(mv - cost_total, 2) if q_ok else 0.0
+        unrealized = round(mv - cost_total, 2) if q_ok else None
         unrealized_pct = round((unrealized / cost_total) * 100.0, 2) if (q_ok and cost_total > 0) else 0.0
         try:
             hold_days = max(0, (today - dt.date.fromisoformat(t["buy_date"])).days)
@@ -248,13 +238,17 @@ def api_overview():
                 "current_price": price if q_ok else None,
                 "quote_valid": q_ok,
                 "quote_warning": "" if q_ok else q_reason,
-                "market_value": mv,
+                "market_value": mv if q_ok else None,
+                "net_if_sold": round(unrealized - db.calc_a_share_fee(mv,True,settings["account"]["commission_wan"],settings["account"]["min_commission_5"]),2) if q_ok else None,
                 "unrealized_pnl": unrealized,
                 "unrealized_pct": unrealized_pct,
                 "q4": q4,
             }
         )
 
+    cash = db.ledger_cash(settings["account"])
+    cash["valuation_ok"] = all(t["quote_valid"] for t in holdings_enriched)
+    cash["net_value"] = round(cash["cash"]+used_mv,2) if cash["valuation_ok"] and cash["verified"] else None
     # Real journal quick stats
     win_cnt = sum(1 for t in closed_trades if t["net_pnl"] > 0)
     total_net_pnl = round(sum(t["net_pnl"] for t in closed_trades), 2)
@@ -269,17 +263,18 @@ def api_overview():
     return {
         "version": "1.7.3",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
-        "market": market,
+        "market": market_display(market,now_bj),
         "account": settings["account"],
         "used_mv": round(used_mv, 2),
+        "ledger": cash,
         "holdings": holdings_enriched,
         "watchlist_counts": {
             "total": len(watchlist),
             "focus": sum(1 for w in watchlist if w["status"] == "focus"),
-            "holding": sum(1 for w in watchlist if w["status"] == "holding"),
+            "holding": len(open_trades),
             "watch": sum(1 for w in watchlist if w["status"] == "watch"),
         },
-        "unread_alerts": sum(1 for a in alerts if not a["is_read"]),
+        "unread_alerts": db.unread_count(),
         "recent_alerts": alerts[:8],
         "latest_scan": latest_scan,
         "journal_summary": {
@@ -311,14 +306,13 @@ def api_live_status():
     """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
-    alerts = list_alerts(10)
     return {
         "version": "1.7.3",
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
-        "market": market,
+        "market": market_display(market,now_bj),
         "monitor_state": get_monitor_state(),
         "discovery": get_scanner_status(trade_date=now_bj.date().isoformat()),
-        "unread_alerts": sum(1 for a in alerts if not a["is_read"]),
+        "unread_alerts": db.unread_count(),
     }
 
 
@@ -455,6 +449,8 @@ def api_calc_eval(payload: dict):
 @app.get("/api/watchlist")
 def api_get_watchlist(status: str | None = None):
     items = list_watchlist(status)
+    if status is None:
+        items = [w for w in items if w["status"]!="holding"] + db.holding_rows()
     codes = [it["code"] for it in items]
     quotes = fetch_realtime_quotes(codes) if codes else {}
     enriched = []
@@ -478,7 +474,10 @@ def api_get_watchlist(status: str | None = None):
 def api_upsert_watchlist(payload: dict):
     if not payload.get("code"):
         raise HTTPException(status_code=400, detail="缺少股票代码")
-    return {"item": upsert_watchlist(payload)}
+    try:
+        return {"item": upsert_watchlist(payload)}
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
 
 
 @app.delete("/api/watchlist/{code}")
@@ -526,7 +525,7 @@ def api_list_trades(account_type: str = Query("real")):
             q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_bj, allow_post_close=True)
             cp = float(q["price"]) if (q_ok and q) else float(t["buy_price"])
             cost = t["buy_price"] * t["shares"] + t["buy_fee"]
-            upnl = round(cp * t["shares"] - cost, 2) if q_ok else 0.0
+            upnl = round(cp * t["shares"] - cost, 2) if q_ok else None
             upct = round((upnl / cost) * 100.0, 2) if (q_ok and cost > 0) else 0.0
             try:
                 hdays = max(0, (today - dt.date.fromisoformat(t["buy_date"])).days)
@@ -630,6 +629,11 @@ def api_list_trades(account_type: str = Query("real")):
     }
 
 
+@app.get("/api/trade-requests/{key}")
+def trade_request(key: str):
+    return {"trade": db.find_request(key)}
+
+
 @app.post("/api/trades")
 def api_create_trade(payload: dict):
     try:
@@ -661,7 +665,10 @@ def api_close_trade(trade_id: int, payload: dict):
 
 @app.put("/api/trades/{trade_id}")
 def api_update_trade(trade_id: int, payload: dict):
-    tr = update_trade_note(trade_id, payload)
+    try:
+        tr = update_trade_note(trade_id, payload)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
     if not tr:
         raise HTTPException(status_code=404, detail="未找到该笔交易")
     return {"trade": tr}
@@ -773,13 +780,35 @@ def api_telemetry_daily(trade_date: str | None = Query(default=None)):
 
 
 @app.get("/api/alerts")
-def api_list_alerts():
-    return {"alerts": list_alerts(60)}
+def api_list_alerts(after: int | None = None, history: bool = False):
+    alerts = list_alerts(-1 if history else 100, after)
+    if history:
+        with db.get_conn() as c:
+            by_id = {}
+            for row in c.execute("SELECT * FROM alert_delivery"):
+                by_id.setdefault(row["alert_id"],{})[row["channel"]]=row["outcome"]
+            receipts = dict(c.execute("SELECT alert_id,confirmed_at FROM alert_receipts"))
+            for a in alerts:
+                a["confirmed"] = receipts.get(a["id"])
+                a["delivery"] = by_id.get(a["id"],{})
+    return {
+        "alerts": alerts, "unread": db.unread_count(),
+        "ledger": store.data.get("id", "test"), "instance": store.data.get("revision", ""),
+    }
+
+
+@app.post("/api/alerts/{alert_id}/received")
+def confirm_receipt(alert_id: int):
+    with db.get_conn() as c:
+        c.execute("""INSERT OR IGNORE INTO alert_receipts
+                     SELECT id,? FROM alerts WHERE id=?""",
+                  (now_beijing().strftime("%Y-%m-%d %H:%M:%S"),alert_id))
+    return {"ok":True}
 
 
 @app.post("/api/alerts/read-all")
-def api_read_all_alerts():
-    mark_alerts_read()
+def api_read_all_alerts(payload: dict):
+    mark_alerts_read(payload.get("ids",[]))
     return {"ok": True}
 
 
@@ -853,27 +882,99 @@ def api_ai_journal_review(payload: dict | None = Body(default=None)):
 
 
 # ---------------- 8. 系统设置、通知测试、备份恢复与 Windows 定时任务 ----------------
+SECRET_FIELDS = ("ai.api_key","ai.gemini_api_key","notify.feishu_webhook","notify.feishu_secret",
+                 "notify.dingtalk_webhook","notify.dingtalk_secret","notify.email.sender",
+                 "notify.email.receiver","notify.email.auth_code")
+
+
+def _field(obj,key):
+    *parts, field = key.split(".")
+    for part in parts:
+        obj = obj[part]
+    return obj,field
+
+
+def masked(cfg):
+    result = db._redact_settings_secrets(cfg)
+    for key in SECRET_FIELDS:
+        obj,k = _field(cfg,key)
+        if obj.get(k):
+            _field(result,key)[0][k] = db.REDACTED_PLACEHOLDER
+    return result
+
+
+def prepare_config(payload, channel=None):
+    import math
+    import re
+    from urllib.parse import urlsplit, parse_qs
+    cfg = db._preserve_local_secrets(get_settings(),payload)
+    for key in payload.get("clear_fields",[]):
+        if key not in SECRET_FIELDS:
+            raise HTTPException(400,"未知清除字段")
+        obj,k = _field(cfg,key)
+        obj[k] = ""
+    cfg.pop("clear_fields",None)
+    if "account" in payload:
+        a = cfg["account"]
+        for k in ("total_asset","commission_wan","net_transfers","max_risk_yuan","min_rr"):
+            v = a.get(k,0)
+            if not isinstance(v,(int,float)) or not math.isfinite(v) or (k!="net_transfers" and v<0):
+                raise HTTPException(400,"资金或费率输入无效")
+        if a["total_asset"] <= 0 or a["commission_wan"]>100 or not isinstance(a["ledger_complete"],bool):
+            raise HTTPException(400,"本金、费率或流水确认无效")
+    if "notify" not in payload and channel is None:
+        return cfg
+    n = cfg["notify"]
+    for ch in ("feishu","dingtalk"):
+        if channel not in (None,"all",ch):
+            continue
+        value = n[ch+"_webhook"].strip()
+        if channel=="all" and not n[ch+"_enabled"]:
+            continue
+        if value or channel==ch or n[ch+"_enabled"]:
+            try:
+                u = urlsplit(value)
+                good = (u.netloc=="open.feishu.cn" and re.fullmatch("/open-apis/bot/v2/hook/[a-zA-Z0-9-]+",u.path)
+                        if ch=="feishu" else u.netloc=="oapi.dingtalk.com" and u.path=="/robot/send"
+                        and parse_qs(u.query).get("access_token"))
+                if not good or u.scheme!="https" or re.search(r"\s",value):
+                    raise ValueError()
+            except ValueError:
+                raise HTTPException(400,("飞书" if ch=="feishu" else "钉钉")+" Webhook 地址无效")
+    em = n["email"]
+    if channel in (None,"email") or channel=="all" and em["enabled"]:
+        for k in ("sender","receiver"):
+            if (em.get(k) or em["enabled"] or channel=="email") and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",em[k]):
+                raise HTTPException(400,"发件或收件邮箱格式无效")
+        if (em["enabled"] or channel=="email") and not em["auth_code"]:
+            raise HTTPException(400,"请填写邮箱授权码")
+    return cfg
+
+
 @app.get("/api/settings")
 def api_get_settings():
-    return {"settings": get_settings()}
+    return {"settings": masked(get_settings())}
 
 
 @app.put("/api/settings")
 def api_save_settings(payload: dict):
-    return {"settings": save_settings(payload)}
+    prepared = prepare_config(payload)
+    sections = {k:prepared[k] for k in payload if k in db.DEFAULT_SETTINGS}
+    for key in payload.get("clear_fields",[]):
+        section = key.split(".")[0]
+        sections[section] = prepared[section]
+    return {"settings":masked(save_settings(sections))}
 
 
 @app.post("/api/notify/test")
-def api_notify_test(payload: dict | None = Body(default=None)):
-    channel = (payload or {}).get("channel") or "all"
-    if channel not in ("all", "feishu", "dingtalk", "email"):
-        channel = "all"
-    return dispatch_external_notification(
-        "测试提醒",
-        "你的 A 股一体化工作台推送通道配置成功！当前预警监控正常待命中。",
-        return_detail=True,
-        only_channel=channel,
-    )
+def api_notify_test(payload: dict):
+    ch = payload.get("channel")
+    if ch not in ("all","email","feishu","dingtalk"):
+        raise HTTPException(400,"请选择通道")
+    temporary = prepare_config({"notify":payload.get("notify",{})},ch)["notify"]
+    return dispatch_external_notification("测试提醒","这是工作台通道测试，请手动确认收到。",
+                                          return_detail=True,only_channel=ch,temporary=temporary)
+
 
 
 @app.get("/api/storage")
@@ -928,7 +1029,9 @@ def storage_action(action: str, payload: dict):
 @app.get("/api/backup/export")
 def api_export_backup(include_secrets: bool = Query(False)):
     """默认导出脱敏备份（排除所有密钥/Webhook/授权码），绝不默认泄露敏感凭据"""
-    data = export_backup(include_secrets=bool(include_secrets))
+    if include_secrets is True:
+        raise HTTPException(400,"含凭据数据仅允许使用本机完整备份")
+    data = export_backup(include_secrets=False)
     tag = "with_secrets" if include_secrets else "redacted"
     filename = f"astock_workbench_backup_{tag}_{dt.date.today().strftime('%Y%m%d')}.json"
     return JSONResponse(
@@ -940,7 +1043,11 @@ def api_export_backup(include_secrets: bool = Query(False)):
 @app.post("/api/backup/import")
 def api_import_backup(payload: dict, legacy_account_type: str | None = Query(None)):
     try:
-        lat = legacy_account_type or payload.get("_legacy_account_type")
+        if payload.get("trades")==[] and payload.get("_confirm_empty") is not True:
+            raise ValueError("空 trades 会清空实盘和模拟账本，必须单独确认")
+        if not TEST:
+            store.backup()
+        lat = payload.get("_legacy_account_type") or payload.get("legacy_account_type") or (legacy_account_type if isinstance(legacy_account_type,str) else None)
         clean_payload = {k: v for k, v in payload.items() if k != "_legacy_account_type"}
         return import_backup(clean_payload, legacy_account_type=lat)
     except ValueError as e:
@@ -951,7 +1058,10 @@ def api_import_backup(payload: dict, legacy_account_type: str | None = Query(Non
 def api_windows_schedule(payload: dict):
     enabled = bool(payload.get("enabled", False))
     scan_time = str(payload.get("time") or "16:30")
-    dt.datetime.strptime(scan_time, "%H:%M")
+    try:
+        dt.datetime.strptime(scan_time, "%H:%M")
+    except ValueError:
+        raise HTTPException(400,"时间无效")
     if TEST or not sys.platform.startswith("win"):
         save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
         return {

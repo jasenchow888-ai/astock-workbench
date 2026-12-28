@@ -136,7 +136,7 @@
 
           <div class="grid-4" style="margin-bottom:16px">
             <div class="stat-card">
-              <div class="stat-label">账户总资金 / 已用仓位</div>
+              <div class="stat-label">本金 / 持仓与估算现金</div>
               <div id="kpiAsset" class="stat-val num">--</div>
               <div id="kpiPosSub" class="stat-sub">--</div>
             </div>
@@ -533,6 +533,11 @@
                 <span>⏱ 早盘 9:30~9:55 假突破较多，建议观察 15~30 分钟企稳后再决定是否出手。</span>
               </div>
 
+              <div id="planOrigin" class="muted" style="font-size:12px;line-height:1.6"></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">
+                <button class="btn btn-sm" id="saveStarPlan">保存为星标计划</button>
+                <button class="btn btn-sm" id="updatePosition" hidden>更新该笔持仓风控</button>
+              </div>
               <div id="calcVerdictBox" class="verdict-box ok">
                 <div>
                   <div style="font-size:11px;color:var(--text-muted)">风控判定</div>
@@ -699,7 +704,7 @@
             <div class="card">
               <div class="card-head"><h2 class="card-title">1. 账户资金与默认风控</h2></div>
               <div class="grid-2" style="gap:10px">
-                <div class="field"><label>账户总资金 (元)</label><input id="s_total_asset" type="number" step="100" /></div>
+                <div class="field"><label>起始本金 (元)</label><input id="s_total_asset" type="number" step="100" /></div>
                 <div class="field"><label>单笔最大亏损上限 (元)</label><input id="s_max_risk_yuan" type="number" step="10" /></div>
                 <div class="field"><label>最低扣费盈亏比门槛</label><input id="s_min_rr" type="number" step="0.1" /></div>
                 <div class="field"><label>佣金率 (万分之)</label><input id="s_commission_wan" type="number" step="0.5" /></div>
@@ -713,6 +718,8 @@
                 <span>单边最低 5 元佣金 <span class="tip" data-tip="大部分券商默认单笔佣金不足 5 元按 5 元收；如果你已开通免5请取消勾选。">?</span></span>
               </label>
               <div style="margin-top:14px">
+                <label>累计净入金（入金减出金，元）<input type="number" step=".01" id="s_net_transfers"></label>
+                <label><input type="checkbox" id="s_complete">已核实实盘流水完整（未确认时有交易的账本暂停资金放行）</label>
                 <button id="btnSaveAccountSettings" class="btn btn-primary">保存账户设置</button>
               </div>
             </div>
@@ -877,7 +884,7 @@
                 </div>
                 <label class="checkbox-row" style="padding-top:4px;margin-bottom:8px">
                   <input id="s_auto_start_monitor" type="checkbox" />
-                  <span>启动工作台即自动开启盘中盯盘（锁屏/熄屏照常后台跑，只需在 Windows 电源设置里把「睡眠」设为从不）</span>
+                  <span>启动工作台即自动开启盘中盯盘（休眠、断网或退出时无法保证提醒）</span>
                 </label>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -887,6 +894,7 @@
                   </div>
                   <div style="display:flex;gap:8px">
                     <button id="btnApplySchedule" class="btn btn-sm">写入定时任务</button>
+                    <button class="btn btn-sm" id="clearSecrets">清除指定通道凭据</button>
                     <button id="btnSaveNotifySettings" class="btn btn-primary btn-sm">保存推送与盯盘配置</button>
                   </div>
                 </div>
@@ -1038,7 +1046,7 @@
       </div>
       <div class="modal-foot">
         <button class="btn" onclick="closeModal('editTradeModalBackdrop')">取消</button>
-        <button id="btnConfirmEditTrade" class="btn btn-primary">保存并立刻按新价位盯盘</button>
+        <button id="btnConfirmEditTrade" class="btn btn-primary">更新该笔持仓风控</button>
       </div>
     </div>
   </div>

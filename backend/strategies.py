@@ -10,8 +10,8 @@ from decimal import Decimal
 from backend.db import (
     BUILTIN_STRATEGY_IDS,
     CURRENT_PLAN_SCHEMA_VERSION,
-    calc_a_share_fee,
-    get_settings,
+    calc_a_share_fee, real_cash_limit,
+    get_settings, get_meta,
     get_strategy,
     is_valid_cn_trading_date,
     list_trades,
@@ -397,7 +397,7 @@ def calculate_position_plan(
     max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
 
     cash_is_estimated = available_cash is None
-    eff_cash = max(0.0, round(total_asset - used_mv, 2)) if cash_is_estimated else max(0.0, float(available_cash))
+    eff_cash = real_cash_limit(acct_cfg) if cash_is_estimated else max(0.0, float(available_cash))
     single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv, 2))
     total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv, 2))
     mv_cap = min(single_mv_cap, total_mv_cap)
@@ -494,7 +494,15 @@ def calculate_position_plan(
     buy_amt = metrics["buy_amt"]
     buy_fee = metrics["buy_fee"]
     total_cash_needed = round(buy_amt + buy_fee, 2)
-    breakeven = round((buy_amt + buy_fee + metrics["sell_fee_soft"]) / trial_shares, 3) if (trial_shares > 0 and buy_amt > 0) else buy_price
+    breakeven = buy_price
+    if trial_shares > 0 and buy_amt > 0 and 0 <= comm_wan < 1000:
+        cents = math.ceil(total_cash_needed * 100 / trial_shares - 1e-8)
+        while True:
+            proceeds = round(cents * trial_shares / 100, 2)
+            if proceeds - calc_a_share_fee(proceeds, True, comm_wan, min5) >= total_cash_needed - 1e-8:
+                breakeven = cents / 100
+                break
+            cents += 1
     fee_pct = round((metrics["total_fee"] / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
     pos_pct = round(((same_code_mv + buy_amt) / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
     total_pos_pct = round(((used_mv + buy_amt) / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
@@ -615,7 +623,7 @@ def calculate_position_plan(
             verdict = f"硬止损扣费盈亏比偏低（精确 {metrics['exact_rr']:.4f}:1）"
 
     budget_disclaimer = "注：80元等单笔预算仅按硬止损计划价估算，实际遇到隔夜跳空、跌停或流动性不足时亏损可能超出预算。"
-    cash_note = "可用资金按本地账户净值与持仓市值估算（未接入券商真实余额，请以券商 App 为准）。" if cash_is_estimated else ""
+    cash_note = "现金根据本地已核对流水估算，未接入券商。未确认账本完整时可用现金待核，不放行。" if cash_is_estimated else ""
 
     return {
         "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
@@ -927,6 +935,11 @@ def get_real_portfolio_exposure(exclude_code: str | None = None, code_for_same: 
     return round(used_mv, 2), round(same_mv, 2)
 
 
+def confirmed_bar(bar_date, market, finalized_date, demo):
+    return bool(not demo and market.get("freshness")=="confirmed_close"
+                and finalized_date==bar_date==market.get("date"))
+
+
 def get_stock_detail(code: str, with_announcements: bool = False, period: str = "day") -> dict:
     from backend.market_data import load_stock_period_bars
 
@@ -1039,6 +1052,9 @@ def get_stock_detail(code: str, with_announcements: bool = False, period: str = 
         "period": p_mode,
         "is_demo": is_demo,
         "quote_fresh": q_fresh,
+        "quote_time": live_q.get("time") if q_fresh else None,
+        "confirmed_close_date": (get_meta("kline_finalized_dates",{}) or {}).get(c) if not is_demo else None,
+        "holdings": [t for t in list_trades("open","real") if t["code"] == c],
         "indicators": ind,
         "fundamentals": fund,
         "plan": plan,
@@ -1224,6 +1240,8 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     # Compute current real portfolio MV once for accurate candidate risk-plan evaluation
     used_mv, _ = get_real_portfolio_exposure()
     open_real = list_trades("open", account_type="real")
+    finalized = get_meta("kline_finalized_dates", {}) or {}
+    scan_cash = real_cash_limit(acct)
     same_mv_by_code: dict[str, float] = {}
     for t in open_real:
         same_mv_by_code[t["code"]] = same_mv_by_code.get(t["code"], 0.0) + round(float(t["buy_price"]) * int(t["shares"]), 2)
@@ -1254,6 +1272,7 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             acct,
             used_mv=used_mv,
             same_code_mv=same_mv_by_code.get(c, 0.0),
+            available_cash=scan_cash,
             market=market,
             is_demo_data=demo_flag,
         )
@@ -1265,6 +1284,8 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
                 "name": meta.get("name", c),
                 "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
                 "close": close,
+                "bar_date": ind["date"],
+                "confirmed_close": confirmed_bar(ind["date"],market,finalized.get(c),demo_flag),
                 "chg_pct": ind["chg_pct"],
                 "turnover": real_turnover,
                 "amt20_yi": ind["amt20_yi"],
@@ -1310,13 +1331,17 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         for item in top_candidates:
             item["risk"] = ann_map.get(item["code"])
 
-    save_scan_history(strategy_id, st["name"], market["date"], market["light"], top_candidates)
+    stamp = now_beijing()
+    for item in top_candidates:
+        item["saved_at"] = stamp.strftime("%Y-%m-%d %H:%M:%S")
+    save_scan_history(strategy_id, st["name"], stamp.date().isoformat(), market["light"], top_candidates)
     return {
         "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "strategy_id": strategy_id,
         "engine_type": engine_type,
         "strategy_name": st["name"],
-        "scan_date": market["date"],
+        "scan_date": stamp.date().isoformat(),
+        "index_date": market["date"],
         "market_light": market["light"],
         "market_level": market["level"],
         "market_freshness": market.get("freshness", ""),
@@ -1363,7 +1388,7 @@ def compute_max_buy_price_ceiling(
     max_single_pct = float(acct_cfg.get("max_single_pos_pct", 40.0)) / 100.0
     max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
 
-    eff_cash = max(0.0, round(total_asset - used_mv, 2)) if available_cash is None else max(0.0, float(available_cash))
+    eff_cash = real_cash_limit(acct_cfg) if available_cash is None else max(0.0, float(available_cash))
     single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv, 2))
     total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv, 2))
     mv_cap = min(single_mv_cap, total_mv_cap)

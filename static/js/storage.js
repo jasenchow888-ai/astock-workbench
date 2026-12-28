@@ -22,7 +22,7 @@
   function describe(x) {
     return x.path + " ｜ " + (x.error || ("实盘未平 " + x.real + " 笔 / " + x.codes +
       " 股种，历史已平 " + x.history + "，模拟 " + x.paper + "，星标 " + x.stars +
-      "，最近成交 " + (x.last || "无") + "，日线文件 " + x.daily + "，ID " + (x.id || "旧库") +
+      "，最近成交 " + (x.last || "无") + "，日线文件 " + x.daily + "（最新 " + (x.latest_daily || "未知") + "，待核 " + x.unchecked_csv + "） ，ID " + (x.id || "旧库") +
       (x.external ? "，外部行情（须单独确认）" + x.external : "")));
   }
   const status = await request();

@@ -1,5 +1,5 @@
 """行情、财报缓存与公告数据引擎
-优先复用本地日线 CSV（支持自动读取同级 astock-monitor-v2/data/）；
+优先复用绑定数据目录中的本地日线 CSV；
 盘中实时行情和分时直连腾讯免费接口（qt.gtimg.cn / web.ifzq.gtimg.cn），无需复杂依赖；
 在尚未下载全市场日线前，提供清晰的内置演示行情，确保首次打开即可体验完整 K 线、选股与计算器。
 """
@@ -26,6 +26,7 @@ from backend.db import (
     set_meta,
 )
 from backend.net import RateLimitError, smart_get
+from backend.storage import TEST, store
 
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -1057,7 +1058,10 @@ def _save_float_shares_updates(updates: dict[str, float]) -> None:
                 changed = True
         if not changed and os.path.exists(FLOAT_SHARES_CSV):
             return
-        os.makedirs(STORAGE_DIR, exist_ok=True)
+        if not TEST:
+            store.verify()
+        else:
+            os.makedirs(STORAGE_DIR, exist_ok=True)
         with open(FLOAT_SHARES_CSV, "w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=["code", "float_shares"])
             w.writeheader()
@@ -1138,6 +1142,12 @@ def fetch_batch_real_turnovers(codes: list[str], progress_cb=None) -> dict[str, 
             pass
     return out
 
+
+
+def local_holding_bars(code, limit=45):
+    """Risk evaluation must not wait for remote fallback or synthetic chart data."""
+    path = os.path.join(LOCAL_DATA_DIR, f"{code}.csv")
+    return _read_csv_bars(path)[-limit:] if os.path.isfile(path) else []
 
 
 def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
@@ -2263,6 +2273,8 @@ def fetch_recent_announcements(
 
 
 def _save_bars_csv(path: str, bars: list[dict]):
+    if not TEST:
+        store.verify()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     existing = {}
     if os.path.exists(path):
@@ -2833,7 +2845,10 @@ def _persist_fundamentals_and_universe(sync_res: dict) -> None:
     merged = sync_res.get("merged") or {}
     if not merged:
         return
-    os.makedirs(STORAGE_DIR, exist_ok=True)
+    if not TEST:
+        store.verify()
+    else:
+        os.makedirs(STORAGE_DIR, exist_ok=True)
     tmp_fund = FUNDAMENTALS_CSV + ".tmp"
     cols = ["code", "ocf", "deduct_yoy", "deduct_profit", "deduct_prev_profit", "net_profit_yoy", "roe", "report_date", "deduct_verified", "sector"]
     with open(tmp_fund, "w", encoding="utf-8", newline="") as f:

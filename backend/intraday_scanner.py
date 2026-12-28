@@ -17,7 +17,7 @@ import uuid
 from typing import Callable
 
 from backend.db import (
-    add_alert,
+    add_alert, void_plan, real_cash_limit,
     get_active_discovery_plan,
     get_active_reserved_cash,
     get_quota_usage,
@@ -28,7 +28,6 @@ from backend.db import (
     list_strategies,
     record_daily_void,
     reserve_opportunity_event,
-    update_active_discovery_plan_status,
     update_active_discovery_plan_verified,
     update_opportunity_delivery,
     upsert_active_discovery_plan,
@@ -62,7 +61,6 @@ _SCANNER_THREAD: threading.Thread | None = None
 
 # Cache keyed by (trade_date, cache_fingerprint) so strategy or data updates auto-rebuild!
 _UNIVERSE_CACHE: dict = {"key": "", "data": None}
-_M1_CACHE: dict[tuple[str, str, str], dict] = {}
 _STAGE2_ROTATION_OFFSET: int = 0
 
 SCANNER_STATE: dict = {
@@ -146,7 +144,6 @@ def reset_scanner_runtime_state() -> None:
     with _SCANNER_LOCK:
         _UNIVERSE_CACHE["key"] = ""
         _UNIVERSE_CACHE["data"] = None
-        _M1_CACHE.clear()
         _STAGE2_ROTATION_OFFSET = 0
         SCANNER_STATE["stage1_candidates"] = []
         SCANNER_STATE["tail_v2_previews"] = []
@@ -445,6 +442,9 @@ def verify_m1_stabilization(
 
     # 5) Separate check A: Since-effective continuous minute coverage (NO silent leading/internal/cross-lunch gaps!)
     exp_latest_min = _expected_latest_completed_bar_min(now_bj, settle_delay_sec)
+    if amb_hhmm and amb_hhmm not in present_all_set and exp_latest_min is not None and _hhmm_to_min(amb_hhmm) <= exp_latest_min:
+        return dict(ok=False, voided=False, ambiguous_mid_minute=True, status_code="history_gap_unverified",
+                    reason=f"生效所在分钟 {amb_hhmm} 缺失，不能排除破位", m1_gap_count=1)
     new_verified_through = ""
     if post_start_hhmm and exp_latest_min is not None:
         exp_latest_hhmm = _min_to_hhmm(exp_latest_min)
@@ -858,6 +858,7 @@ def evaluate_stage1_for_code(
         "dist_to_high_pct": dist_to_high_pct,
         "matched_v1": matched_v1,
         "v1_strategy_id": v1_strategy_id,
+        "ratio_limit": (strategy_params.get(v1_strategy_id) or {}).get("max_vol_ratio"),
         "v1_pattern_upper": v1_pattern_upper,
         "matched_v2_tail": matched_v2_tail,
         "v2_strategy_id": v2_strategy_id,
@@ -965,6 +966,55 @@ def _classify_dispatch_result(raw_res) -> tuple[str, list[str], str]:
     return "failed", [], "外部通知返回格式未知"
 
 
+_paused_plans = set()
+
+
+def _invalidate(day, code, cand, price, stamp):
+    key = (day, code, cand["plan_id"])
+    _paused_plans.add(key)
+    if not void_plan(*key, price, stamp):
+        raise ValueError("计划版本已变化，停止核验")
+    _paused_plans.discard(key)
+
+
+def _quote_active(q, plan):
+    raw = "".join(x for x in str(q.get("time") or "") if x.isdigit())
+    start = "".join(x for x in str(plan.get("effective_at") or "") if x.isdigit())
+    return len(raw) >= 14 and raw[:14] >= start[:14]
+
+
+def _verify_current(day, code, cand, when, errors):
+    SCANNER_STATE["req_counts"]["m1_reqs"] += 1
+    bars = fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="scanner", cache_ttl=0)
+    SCANNER_STATE["req_counts"]["minute_reqs"] += 1
+    points = fetch_intraday_series(code, route_group="scanner", allow_demo_fallback=False)
+    for k, data, rows in (("m1", bars, "bars"), ("minute", points, "points")):
+        if not data.get("is_live") or data.get("error") or not data.get(rows) or data.get("rate_limited"):
+            errors[k] = errors.get(k, 0) + 1
+            SCANNER_STATE["req_counts"]["failures"] += 1
+    result = verify_m1_stabilization(
+        bars, points, when, code=code, effective_at=cand["effective_at"],
+        effective_at_hhmm=cand["effective_at_hhmm"], invalid_price=cand["invalid_price"],
+        verified_through_hhmm=cand.get("verified_through_hhmm") or None)
+    if result.get("voided"):
+        _invalidate(day, code, cand, result.get("triggered_price"), when.strftime("%Y-%m-%d %H:%M:%S"))
+    elif result.get("m1_gap_count") or "VWAP" in result.get("reason","") and not result.get("ok") and "缺" in result["reason"]:
+        errors["minute_gap"] = errors.get("minute_gap",0) + 1
+    return result
+
+
+def _current_plan(day, code, cand, m1, when):
+    if is_code_voided_today(day,code) or day != when.date().isoformat():
+        return False
+    if not cand.get("plan_id"):
+        return True
+    active = get_active_discovery_plan(day,code)
+    return bool(active and active["plan_id"] == cand["plan_id"] and active["status"] == "active"
+                and (day,code,cand["plan_id"]) not in _paused_plans
+                and _expected_latest_completed_bar_min(when,15) == _hhmm_to_min(m1.get("last_bar_time","")))
+
+
+
 def audit_and_dispatch_candidate(
     pre: dict,
     stage1_res: dict,
@@ -974,6 +1024,7 @@ def audit_and_dispatch_candidate(
     strategy_id: str = "v1_ultrashort",
     effective_at_hhmm: str | None = None,
     clock_fn: Callable[[], dt.datetime] | None = None,
+    round_errors: dict | None = None,
 ) -> dict:
     """单次同源终审 + 方案 A 精确核算 + 耗时后二次时钟/双开关/报价复核 + SQLite 原子资金互斥 + 准确投递状态机。"""
     t_entry_mono = time.monotonic()
@@ -1057,9 +1108,28 @@ def audit_and_dispatch_candidate(
 
     # 4) Dual freshness gate on the fresh final snapshot (strict gates push; wide logged for comparison; rejects future clock skew > 15s)
     dual = evaluate_dual_freshness(idx_q, stk_q, now_bj=now_final)
+    stage1_res["audit_dual"] = dual
     if not dual["strict_ok"]:
         _record_freshness_metrics(dual, code, now_final, "rejected_freshness")
         return {"ok": False, "status": "stale_quote", "reason": f"终审时效未过严组门槛：{dual['strict_reason']}", "dual": dual}
+
+    if stage1_res.get("plan_id"):
+        if not _quote_active(stk_q, stage1_res):
+            return dict(ok=False,status="observed",reason="终审报价早于计划生效时间")
+        price = float(stk_q.get("price") or 0)
+        if (not stk_q.get("is_suspended") and float(stk_q.get("open") or 0) > 0
+                and float(stk_q.get("volume") or 0) > 0 and 0 < price <= stage1_res["invalid_price"]):
+            _invalidate(today_str,code,stage1_res,price,now_str)
+            return dict(ok=False,status="voided",reason="可信终审价跌破计划失效线，当日作废")
+        if _expected_latest_completed_bar_min(now_final,15) != _hhmm_to_min(m1_res["last_bar_time"]):
+            m1_res = _verify_current(today_str, code, stage1_res, now_final,
+                                     round_errors if round_errors is not None else {})
+            if not m1_res["ok"]:
+                return dict(ok=False,status="voided" if m1_res.get("voided") else "observed",reason=m1_res["reason"])
+        if not _current_plan(today_str,code,stage1_res,m1_res,_current_time()):
+            return dict(ok=False,status="observed",reason="计划或结算分钟变化，等待重新核验")
+        if stage1_res.get("ratio_limit") and float(stk_q.get("v_ratio") or 0) > float(stage1_res["ratio_limit"]):
+            stage1_res["comparison"] = "量比已超限（仅对照，未改变模板）"
 
     # 5) Live market light re-verification using this exact fresh index quote
     mkt = get_market_thermometer(
@@ -1132,8 +1202,7 @@ def audit_and_dispatch_candidate(
     ref_buy_price = round(ask1, 2)
 
     # 8) Structural Plan A evaluation (base cash check first, then atomic mutex inside SQLite BEGIN IMMEDIATE!)
-    total_asset = float(acct_cfg.get("total_asset", 7700.0))
-    base_cash = max(0.0, round(total_asset - used_mv, 2))
+    base_cash = real_cash_limit(acct_cfg)
     reserved_cash, _ = get_active_reserved_cash(today_str, include_shadow=is_shadow)
 
     base_struct = build_structural_opportunity_plan(
@@ -1256,6 +1325,8 @@ def audit_and_dispatch_candidate(
     # 9.5) Pre-reservation freshness & window re-check against CURRENT clock (prevents post-quote stall from leaking!)
     now_pre_res = _current_time()
     in_win_res, _, win_res_reason = _session_bucket_for_time(now_pre_res)
+    if not _current_plan(today_str,code,stage1_res,m1_res,now_pre_res):
+        return dict(ok=False,status="observed",reason="占位前计划或结算分钟已变化")
     if not in_win_res:
         return {"ok": False, "status": "outside_window", "reason": f"占位前复核已过窗：{win_res_reason}"}
     dual_res = evaluate_dual_freshness(idx_q, stk_q, now_bj=now_pre_res)
@@ -1269,6 +1340,7 @@ def audit_and_dispatch_candidate(
 
     sig_id = f"{today_str}:{code}:{strategy_id}:{uuid.uuid4().hex[:8]}"
     ev_payload = {
+        "plan_id": stage1_res.get("plan_id"),
         "signal_id": sig_id,
         "trade_date": today_str,
         "code": code,
@@ -1327,6 +1399,10 @@ def audit_and_dispatch_candidate(
         _record_freshness_metrics(dual_res, code, now_pre_res, f"quota_blocked_{reason_code}")
         return {"ok": False, "status": "quota_blocked", "reason": resv.get("message", "额度已满")}
 
+    if not _current_plan(today_str,code,stage1_res,m1_res,_current_time()):
+        update_opportunity_delivery(sig_id,status="cancelled",delivery_status="cancelled",
+                                    reject_reason="占位期间计划或分钟变化",release_cash=True)
+        return dict(ok=False,status="cancelled",reason="占位期间计划或分钟变化")
     _record_freshness_metrics(dual_res, code, now_pre_res, "shadow_ready" if is_shadow else ("local_only" if local_only_live else "live_dispatch"))
 
     # Shadow / Engineering-Observe mode: NEVER push externally!
@@ -1364,7 +1440,7 @@ def audit_and_dispatch_candidate(
         or (not dual_send["strict_ok"])
         or (not bool(latest_disc.get("enabled", True)))
         or (not bool(latest_disc.get("push_live_enabled", False)))
-        or is_code_voided_today(today_str, code)
+        or not _current_plan(today_str, code, stage1_res, m1_res, now_pre_send)
     ):
         if not in_win_send:
             cancel_reason = f"发送前复核拦截：已过窗({win_send_reason})"
@@ -1624,6 +1700,7 @@ def run_discovery_round(
 
         if not codes:
             dur_empty = round(time.perf_counter() - t0, 2)
+            SCANNER_STATE["last_round_date"] = today_str
             SCANNER_STATE["last_round_at"] = now_dt.strftime("%H:%M:%S")
             SCANNER_STATE["last_round_source"] = round_source
             if round_source == "auto":
@@ -1710,17 +1787,8 @@ def run_discovery_round(
             ap = active_plans_map.get(c)
             if ap and float(ap.get("invalid_price") or 0) > 0:
                 live_p = float(q.get("price") or 0)
-                if 0 < live_p <= float(ap["invalid_price"]):
-                    record_daily_void(
-                        today_str,
-                        c,
-                        "dynamic_post_effective_breach",
-                        source="dynamic",
-                        invalid_price=float(ap["invalid_price"]),
-                        triggered_price=live_p,
-                        triggered_at=now_str,
-                    )
-                    update_active_discovery_plan_status(today_str, c, "voided")
+                if _quote_active(q,ap) and 0 < live_p <= float(ap["invalid_price"]):
+                    _invalidate(today_str,c,ap,live_p,now_str)
                     active_plans_map.pop(c, None)
                     continue
 
@@ -1745,6 +1813,8 @@ def run_discovery_round(
                         pattern_upper_bound=float(s1.get("v1_pattern_upper") or 0.0),
                     )
                     active_plans_map[c] = plan_rec
+                if plan_rec["status"] != "active" or (today_str,c,plan_rec["plan_id"]) in _paused_plans:
+                    continue
                 stage1_v1.append(
                     {
                         **s1,
@@ -1795,6 +1865,7 @@ def run_discovery_round(
         in_win, _, _ = _session_bucket_for_time(now_dt)
         dispatched_results = []
         stage2_checked = 0
+        samples = 0
         strict_ok_round = 0
         wide_ok_round = 0
 
@@ -1805,39 +1876,7 @@ def run_discovery_round(
                 try:
                     if is_code_voided_today(today_str, c):
                         continue
-                    m_key = (today_str, c, cur_hhmm)
-                    cached_m1 = _M1_CACHE.get(m_key)
-                    if cached_m1 is None:
-                        SCANNER_STATE["req_counts"]["m1_reqs"] += 1
-                        m1_payload = fetch_intraday_m1_ohlc(c, count=260, target_date=today_str, route_group="scanner")
-                        if isinstance(m1_payload, dict) and m1_payload.get("rate_limited"):
-                            SCANNER_STATE["req_counts"]["failures"] += 1
-                            round_source_errors["m1"] = round_source_errors.get("m1", 0) + 1
-                            cand["stage2_status"] = "rate_limited"
-                            cand["stage2_reason"] = "1分钟K线触发429限流"
-                            continue
-                        SCANNER_STATE["req_counts"]["minute_reqs"] += 1
-                        min_payload = fetch_intraday_series(c, route_group="scanner", allow_demo_fallback=False)
-                        if isinstance(min_payload, dict) and min_payload.get("rate_limited"):
-                            SCANNER_STATE["req_counts"]["failures"] += 1
-                            round_source_errors["minute"] = round_source_errors.get("minute", 0) + 1
-                            cand["stage2_status"] = "rate_limited"
-                            cand["stage2_reason"] = "分时接口触发429限流"
-                            continue
-                        m1_res = verify_m1_stabilization(
-                            m1_payload,
-                            min_payload,
-                            now_dt,
-                            code=c,
-                            effective_at=cand.get("effective_at"),
-                            effective_at_hhmm=cand.get("effective_at_hhmm"),
-                            invalid_price=cand.get("invalid_price"),
-                            verified_through_hhmm=cand.get("verified_through_hhmm") or None,
-                        )
-                        _M1_CACHE[m_key] = m1_res
-                    else:
-                        m1_res = cached_m1
-
+                    m1_res = _verify_current(today_str, c, cand, now_dt, round_source_errors)
                     if m1_res.get("verified_through_hhmm") and (not m1_res.get("voided")):
                         try:
                             update_active_discovery_plan_verified(today_str, c, str(m1_res["verified_through_hhmm"]))
@@ -1845,16 +1884,6 @@ def run_discovery_round(
                             pass
 
                     if m1_res.get("voided"):
-                        record_daily_void(
-                            today_str,
-                            c,
-                            "dynamic_post_effective_breach",
-                            source="dynamic",
-                            invalid_price=float(cand.get("invalid_price") or 0.0),
-                            triggered_price=float(m1_res.get("triggered_price") or 0.0),
-                            triggered_at=now_str,
-                        )
-                        update_active_discovery_plan_status(today_str, c, "voided")
                         cand["stage2_status"] = "voided"
                         cand["stage2_reason"] = m1_res.get("reason", "")
                         continue
@@ -1873,8 +1902,10 @@ def run_discovery_round(
                         now_dt,
                         strategy_id=cand.get("v1_strategy_id") or "v1_ultrashort",
                         effective_at_hhmm=cand.get("effective_at_hhmm"),
+                        round_errors=round_source_errors,
                     )
-                    dual_info = aud.get("dual") or {}
+                    dual_info = aud.get("dual") or cand.pop("audit_dual", {})
+                    samples += int(bool(dual_info))
                     if dual_info.get("strict_ok"):
                         strict_ok_round += 1
                     if dual_info.get("wide_ok"):
@@ -1891,8 +1922,12 @@ def run_discovery_round(
                     dispatched_results.append({"code": c, "ok": False, "status": "error", "reason": str(exc)})
 
         dur = round(time.perf_counter() - t0, 2)
-        round_ok = (valid_cnt > 0) and (not rate_limited)
+        minute_failed = any(round_source_errors.get(k) for k in ("m1","minute","minute_gap","stage2_exception"))
+        if minute_failed:
+            degrade_reasons.append("分钟核验失败或数据不完整")
+        round_ok = (valid_cnt > 0) and (not rate_limited) and not minute_failed
         now_hms = now_dt.strftime("%H:%M:%S")
+        SCANNER_STATE["last_round_date"] = today_str
         SCANNER_STATE["last_round_at"] = now_hms
         SCANNER_STATE["last_round_source"] = round_source
         if round_ok:
@@ -1964,6 +1999,7 @@ def run_discovery_round(
             stage2_backlog=backlog_cnt,
             rate_limited=rate_limited,
             source_errors=round_source_errors,
+            dual_samples=samples,
             strict_ok_cnt=strict_ok_round,
             wide_ok_cnt=wide_ok_round,
             degrade_reason=SCANNER_STATE["degrade_reason"],

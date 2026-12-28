@@ -3,6 +3,8 @@ import datetime as dt
 import json
 import os
 import sqlite3
+import re
+import math
 from pathlib import Path
 from contextlib import nullcontext
 from .storage import store, TEST, HOME, identity
@@ -15,6 +17,8 @@ DB_PATH = os.path.join(STORAGE_DIR, "workbench.db")
 DEFAULT_SETTINGS = {
     "account": {
         "total_asset": 7700.0,
+        "ledger_complete": False,
+        "net_transfers": 0,
         "max_risk_yuan": 80.0,
         "min_rr": 1.5,
         "commission_wan": 2.5,
@@ -258,9 +262,9 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 @contextmanager
 def get_conn():
-    if TEST:
-        if not Path(DB_PATH).resolve().is_relative_to(HOME):
-            raise RuntimeError("测试库越界")
+    if TEST and not Path(DB_PATH).resolve().is_relative_to(HOME):
+        raise RuntimeError("测试库越界")
+    if TEST and not store.active:
         os.makedirs(STORAGE_DIR, exist_ok=True)
         conn = sqlite3.connect(DB_PATH, timeout=15)
     else:
@@ -300,6 +304,15 @@ def init_db(connection=None, *, preserve=False):
     with (nullcontext(connection) if connection is not None else get_conn()) as conn:
         conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS alert_receipts (
+                alert_id INTEGER PRIMARY KEY REFERENCES alerts(id), confirmed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS alert_delivery (
+                alert_id INTEGER, channel TEXT, outcome TEXT NOT NULL, PRIMARY KEY(alert_id,channel)
+            );
+            CREATE TABLE IF NOT EXISTS trade_requests (
+                request_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, trade_id INTEGER NOT NULL, warning TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value_json TEXT NOT NULL,
@@ -710,7 +723,71 @@ def reset_builtin_strategy(strategy_id: str) -> dict | None:
     return None
 
 
+def ledger_cash(cfg, conn=None):
+    """Real cash is independent of mark-to-market changes. Never mix paper trades."""
+    with (nullcontext(conn) if conn is not None else get_conn()) as c:
+        rows = c.execute("SELECT * FROM trades WHERE account_type='real'").fetchall()
+        flows = float(cfg.get("net_transfers") or 0)
+        verified = not rows or bool(cfg.get("ledger_complete"))
+        cost = realized = 0.0
+        for r in rows:
+            if not r["buy_price"] or not r["shares"] or r["buy_fee"] is None:
+                verified = False
+                continue
+            spent = r["buy_price"] * r["shares"] + r["buy_fee"]
+            if r["status"] == "open":
+                cost += spent
+            elif r["status"] == "closed" and r["sell_price"] and r["sell_fee"] is not None:
+                realized += r["sell_price"] * r["shares"] - r["sell_fee"] - spent
+            else:
+                verified = False
+        balance = round(float(cfg["total_asset"]) + flows + realized - cost, 2)
+        return dict(verified=verified, cash=balance if verified else None,
+                    realized=round(realized,2), open_cost=round(cost,2), net_transfers=flows)
+
+
+def real_cash_limit(cfg, conn=None):
+    return max(0, ledger_cash(cfg, conn)["cash"] or 0)
+
+
+def valid_code(raw):
+    value = str(raw or "").strip()
+    if not re.fullmatch("[0-9]{1,6}", value) or not int(value):
+        raise ValueError("请输入有效的股票代码")
+    return value.zfill(6)
+
+
+def valid_price(value, allow_zero=False):
+    if value is None or isinstance(value, bool):
+        raise ValueError("金额无效")
+    amount = float(value)
+    if not math.isfinite(amount) or amount > 1e8 or amount < 0 or (not allow_zero and not amount):
+        raise ValueError("金额无效或超出范围")
+    return amount
+
+
+def holding_rows():
+    return [dict(t, status="holding", trade_id=t["id"], buy_plan_price=t["buy_price"],
+                 soft_stop_price=t["soft_stop"], hard_stop_price=t["hard_stop"])
+            for t in list_trades("open","real")]
+
+
+def find_request(key, conn=None, fingerprint=None):
+    with (nullcontext(conn) if conn is not None else get_conn()) as c:
+        row = c.execute("SELECT * FROM trade_requests WHERE request_id=?", (key,)).fetchone()
+        if row:
+            if fingerprint and row["fingerprint"] != fingerprint:
+                raise ValueError("请求号已使用，交易内容不同，请先核对日记")
+            trade = c.execute("SELECT * FROM trades WHERE id=?", (row["trade_id"],)).fetchone()
+            if not trade:
+                raise ValueError("原请求已处理，交易已删除")
+            return dict(trade, budget_warning=row["warning"])
+
+
+
 def list_watchlist(status: str | None = None) -> list:
+    if status == "holding":
+        return holding_rows()
     with get_conn() as conn:
         if status:
             rows = conn.execute(
@@ -725,7 +802,7 @@ def list_watchlist(status: str | None = None) -> list:
 
 def upsert_watchlist(item: dict) -> dict:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    code = str(item["code"]).zfill(6)
+    code = valid_code(item["code"])
     with get_conn() as conn:
         old = conn.execute("SELECT * FROM watchlist WHERE code = ?", (code,)).fetchone()
         if old:
@@ -823,17 +900,26 @@ def list_trades(status: str | None = None, account_type: str | None = None) -> l
 def create_trade(payload: dict) -> dict:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cfg = get_settings()["account"]
-    code = str(payload.get("code") or "").strip().zfill(6)
-    if not code or not code.isdigit():
-        raise ValueError("请输入有效的 6 位股票代码")
+    code = valid_code(payload.get("code"))
     name = payload.get("name", code)
-    account_type = "paper" if str(payload.get("account_type") or "real").strip().lower() == "paper" else "real"
-    buy_price = float(payload.get("buy_price") or 0)
-    shares = int(payload.get("shares") or 0)
-    if buy_price <= 0:
-        raise ValueError("买入价格必须大于 0")
-    if shares <= 0:
-        raise ValueError("买入股数必须大于 0")
+    account_type = str(payload.get("account_type", "real")).lower()
+    if account_type not in ("real","paper"):
+        raise ValueError("账本类型无效")
+    buy_price = valid_price(payload.get("buy_price"))
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", str(payload.get("shares"))):
+        raise ValueError("股数须为正整数且小于十亿")
+    shares = int(payload["shares"])
+    for field in ("soft_stop","hard_stop","target_price"):
+        if field in payload:
+            valid_price(payload[field])
+    key = str(payload.get("request_id") or "")
+    fingerprint = json.dumps({k:v for k,v in payload.items() if k!="market_level"},sort_keys=True)
+    if key:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,100}",key):
+            raise ValueError("请求号无效")
+        existing = find_request(key,fingerprint=fingerprint)
+        if existing:
+            return existing
 
     buy_date = str(payload.get("buy_date") or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
     try:
@@ -852,6 +938,7 @@ def create_trade(payload: dict) -> dict:
     if buy_fee is None:
         buy_fee = calc_a_share_fee(buy_amt, False, cfg["commission_wan"], cfg["min_commission_5"])
 
+    buy_fee = valid_price(buy_fee, True)
     # Paper account independent cash verification (do not let paper trades exceed simulated cash)
     if account_type == "paper" and not payload.get("skip_cash_check"):
         paper_open = list_trades("open", account_type="paper")
@@ -870,7 +957,17 @@ def create_trade(payload: dict) -> dict:
     if account_type == "paper" and not validation_batch and strategy_id == "v1_ultrashort":
         validation_batch = "v1_100_b1"
 
+    warning = ""
+    hard = float(payload.get("hard_stop") or round(buy_price * (1 - cfg["hard_stop_pct"]/100),2))
+    loss = buy_amt + buy_fee - hard * shares + calc_a_share_fee(hard*shares,True,cfg["commission_wan"],cfg["min_commission_5"])
+    if account_type == "real" and loss > cfg["max_risk_yuan"] + 0.005:
+        warning = f"手工记录已成交，按硬止损估算风险超预算 {loss-cfg['max_risk_yuan']:.2f} 元"
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if key:
+            existing = find_request(key,conn,fingerprint)
+            if existing:
+                return existing
         cur = conn.execute(
             """
             INSERT INTO trades (
@@ -906,22 +1003,15 @@ def create_trade(payload: dict) -> dict:
         )
         tid = cur.lastrowid
         row = conn.execute("SELECT * FROM trades WHERE id = ?", (tid,)).fetchone()
-    # Only sync watchlist status to holding for real trades; paper trades stay isolated
-    if account_type == "real":
-        upsert_watchlist(
-            {
-                "code": code,
-                "name": name,
-                "status": "holding",
-                "strategy_id": strategy_id,
-                "buy_plan_price": buy_price,
-                "soft_stop_price": row["soft_stop"],
-                "hard_stop_price": row["hard_stop"],
-                "target_price": row["target_price"],
-                "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
-            }
-        )
-    return dict(row)
+        if key:
+            conn.execute("INSERT INTO trade_requests VALUES(?,?,?,?)",(key,fingerprint,tid,warning))
+        if account_type == "real":
+            conn.execute("""INSERT OR IGNORE INTO watchlist(code,name,status,added_at,updated_at)
+                            VALUES (?,?,'holding',?,?)""", (code,name,now,now))
+            if warning:
+                conn.execute("UPDATE trades SET buy_reason=? WHERE id=?",(warning+" "+str(row["buy_reason"]),tid))
+                row = conn.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
+    return dict(row,budget_warning=warning)
 
 
 def update_trade_peak_price(trade_id: int, observed_price: float) -> float:
@@ -951,7 +1041,7 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
         if row["status"] != "open":
             raise ValueError("该笔交易已平仓，不可重复平仓")
 
-        sell_price = float(payload.get("sell_price") or 0)
+        sell_price = valid_price(payload.get("sell_price"))
         if sell_price <= 0:
             raise ValueError("卖出价格必须大于 0")
 
@@ -976,6 +1066,7 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
         sell_fee = payload.get("sell_fee")
         if sell_fee is None:
             sell_fee = calc_a_share_fee(sell_amt, True, cfg["commission_wan"], cfg["min_commission_5"])
+        sell_fee = valid_price(sell_fee,True)
         buy_cost = float(row["buy_price"]) * shares + float(row["buy_fee"])
         net_pnl = round(sell_amt - float(sell_fee) - buy_cost, 2)
         net_pnl_pct = round((net_pnl / buy_cost) * 100.0, 2) if buy_cost > 0 else 0.0
@@ -1009,10 +1100,15 @@ def close_trade(trade_id: int, payload: dict) -> dict | None:
 
 def update_trade_note(trade_id: int, payload: dict) -> dict | None:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    for k in ("soft_stop","hard_stop","target_price"):
+        if k in payload:
+            valid_price(payload[k])
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
         if not row:
             return None
+        if any(k in payload for k in ("soft_stop","hard_stop","target_price")) and row["status"] != "open":
+            raise ValueError("已平仓，无法修改风控")
         conn.execute(
             """
             UPDATE trades SET soft_stop=?, hard_stop=?, target_price=?,
@@ -1059,15 +1155,23 @@ def add_alert(code: str, name: str, alert_type: str, title: str, message: str, t
         return dict(row)
 
 
-def list_alerts(limit: int = 50) -> list:
+def list_alerts(limit=50, after=None):
     with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        if after is None:
+            rows = conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM alerts WHERE id>? ORDER BY id LIMIT ?", (after,limit)).fetchall()
         return [dict(r) for r in rows]
 
 
-def mark_alerts_read() -> None:
+def unread_count():
     with get_conn() as conn:
-        conn.execute("UPDATE alerts SET is_read = 1 WHERE is_read = 0")
+        return conn.execute("SELECT count(*) FROM alerts WHERE is_read=0").fetchone()[0]
+
+
+def mark_alerts_read(ids):
+    with get_conn() as conn:
+        conn.executemany("UPDATE alerts SET is_read=1 WHERE id=?", [(int(i),) for i in ids])
 
 
 def save_scan_history(strategy_id: str, strategy_name: str, scan_date: str, market_light: str, results: list):
@@ -1183,7 +1287,7 @@ def export_backup(include_secrets: bool = False) -> dict:
     settings_out = raw_settings if include_secrets else _redact_settings_secrets(raw_settings)
     return {
         "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.7.2",
+        "version": "1.7.3",
         "secrets_redacted": not include_secrets,
         "settings": settings_out,
         "strategies": list_strategies(),
@@ -1224,6 +1328,7 @@ def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
         for idx, w in enumerate(data["watchlist"]):
             if not isinstance(w, dict) or not str(w.get("code") or "").strip():
                 raise ValueError(f"watchlist[{idx}] 缺少有效股票代码")
+            valid_code(w.get("code"))
             validated_watchlist.append(w)
 
     validated_trades = None
@@ -1233,12 +1338,11 @@ def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
             if not isinstance(t, dict):
                 raise ValueError(f"trades[{idx}] 格式无效")
             raw_code = str(t.get("code") or "").strip()
-            if not raw_code or not raw_code.isdigit():
-                raise ValueError(f"trades[{idx}] 缺少有效股票代码")
-            bp = float(t.get("buy_price", 0))
-            sh = int(t.get("shares", 0))
-            if bp <= 0 or sh <= 0:
-                raise ValueError(f"trades[{idx}] 买入价或股数必须大于 0")
+            valid_code(raw_code)
+            bp = valid_price(t.get("buy_price"))
+            if not re.fullmatch(r"[1-9][0-9]{0,8}", str(t.get("shares"))):
+                raise ValueError("备份内股数无效")
+            sh = int(t["shares"])
             raw_acct = str(t.get("account_type") or "").strip().lower()
             if raw_acct in ("real", "paper"):
                 acct_type = raw_acct
@@ -1326,6 +1430,12 @@ def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
                 )
 
         if validated_trades is not None:
+            # A partial JSON export cannot establish whether cash flows are complete.
+            row = conn.execute("SELECT value_json FROM settings WHERE key='app_settings'").fetchone()
+            restored = json.loads(row["value_json"])
+            restored.setdefault("account",{})["ledger_complete"] = False
+            conn.execute("UPDATE settings SET value_json=? WHERE key='app_settings'",
+                         (json.dumps(restored,ensure_ascii=False),))
             conn.execute("DELETE FROM trades")
             for t, c, acct_type, bp, sh in validated_trades:
                 conn.execute(
@@ -1535,7 +1645,6 @@ def reserve_opportunity_event(
 
     trade_date = str(event["trade_date"])
     code = str(event["code"]).zfill(6)
-    source = str(event.get("source") or "dynamic")
     bucket = str(event.get("session_bucket") or "morning")
     now = event.get("created_at") or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     need_cash = float(event.get("reserved_cash") or 0.0)
@@ -1544,6 +1653,13 @@ def reserve_opportunity_event(
 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if event.get("plan_id"):
+            active = conn.execute("""SELECT 1 FROM active_discovery_plans WHERE trade_date=? AND code=?
+                        AND plan_id=? AND status='active' AND NOT EXISTS
+                        (SELECT 1 FROM daily_voids WHERE trade_date=? AND code=?)""",
+                        (trade_date, code, event["plan_id"], trade_date, code)).fetchone()
+            if not active:
+                return {"ok":False, "reason":"voided", "message":"计划已作废或被替换"}
         if enforced_dedup or consume_quota:
             if shadow_mode:
                 rows = conn.execute(
@@ -1630,7 +1746,7 @@ def reserve_opportunity_event(
                     2,
                 )
 
-                base_cash = max(0.0, round(total_asset - used_mv, 2))
+                base_cash = real_cash_limit(acct_cfg, conn)
                 eff_cash = max(0.0, round(base_cash - already_reserved, 2))
                 single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv - reserved_mv_same, 2))
                 total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv - reserved_mv_total, 2))
@@ -1918,4 +2034,21 @@ def update_active_discovery_plan_verified(trade_date: str, code: str, verified_t
             (verified_through_hhmm, verified_through_hhmm, now, trade_date, str(code).zfill(6)),
         )
 
+
+
+def void_plan(day, code, plan_id, price, stamp):
+    """Close only the version that actually saw the breach, atomically with its daily veto."""
+    with get_conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        plan = c.execute("SELECT * FROM active_discovery_plans WHERE trade_date=? AND code=? AND plan_id=?",
+                         (day,code,plan_id)).fetchone()
+        if not plan or stamp < plan["effective_at"]:
+            return False
+        c.execute("""INSERT OR IGNORE INTO daily_voids
+                     (trade_date, code, source, reason, invalid_price, triggered_price, triggered_at)
+                     VALUES (?, ?, 'dynamic', 'dynamic_post_effective_breach', ?, ?, ?)""",
+                  (day, code, plan["invalid_price"], price, stamp))
+        c.execute("UPDATE active_discovery_plans SET status='voided', updated_at=? WHERE trade_date=? AND code=? AND plan_id=?",
+                  (stamp,day,code,plan_id))
+        return True
 

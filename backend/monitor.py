@@ -1,5 +1,6 @@
 """盘中实时盯盘监控与多渠道提醒（桌面/应用内弹窗 + QQ邮箱推微信 + 飞书 + 钉钉）"""
 import base64
+from concurrent.futures import ThreadPoolExecutor, wait
 import datetime as dt
 import hashlib
 import hmac
@@ -14,7 +15,7 @@ import urllib.request
 from email.mime.text import MIMEText
 
 from backend.db import (
-    add_alert,
+    add_alert, get_conn,
     get_meta,
     get_quota_usage,
     get_settings,
@@ -31,7 +32,7 @@ from backend.market_data import (
     fetch_intraday_series,
     fetch_realtime_quotes,
     is_quote_fresh_for_live,
-    load_stock_bars,
+    local_holding_bars,
     now_beijing,
 )
 from backend.net import AmbiguousDeliveryError, smart_post_json
@@ -87,7 +88,7 @@ def _normalize_channel_list(raw_channels) -> list[str]:
         return []
     out = []
     for item in raw_channels:
-        s = str(item or "").strip()
+        s = str(item or "").split("(",1)[0].strip()
         mapped = _CHANNEL_NAME_MAP.get(s) or _CHANNEL_NAME_MAP.get(s.lower())
         if mapped and mapped not in out:
             out.append(mapped)
@@ -109,11 +110,8 @@ def _load_delivery_state(today_str: str) -> dict[str, dict]:
 
 
 def _save_delivery_state(today_str: str) -> None:
-    try:
-        pruned = {k: v for k, v in _RECENT_ALERT_KEYS.items() if k.startswith(today_str + ":")}
-        set_meta("alert_delivery_state", pruned)
-    except Exception:
-        pass
+    pruned = {k: v for k, v in _RECENT_ALERT_KEYS.items() if k.startswith(today_str + ":")}
+    set_meta("alert_delivery_state", pruned)
 
 
 def _is_voided_today(today_str: str, code: str, reason: str) -> bool:
@@ -208,7 +206,7 @@ def _explain_feishu_error(resp: dict) -> str:
         return f"飞书拒收(code={code})：签名校验失败，请检查「飞书加签密钥」是否完整复制"
     if code == 19022 or "ip" in msg.lower():
         return f"飞书拒收(code={code})：开启了 IP 白名单（开梯子会变 IP），建议在飞书机器人设置改用「自定义关键词」或「签名校验」"
-    return f"飞书返回失败(code={code})：{msg}"
+    return f"飞书返回失败(code={code})"
 
 
 def _explain_dingtalk_error(resp: dict) -> str:
@@ -221,7 +219,7 @@ def _explain_dingtalk_error(resp: dict) -> str:
         return "钉钉拒收(310000)：开启了【加签】，请把钉钉机器人的 SEC... 密钥复制到上方「钉钉加签密钥」框中"
     if errcode == 310000 and "ip" in low:
         return "钉钉拒收(310000)：开启了【IP白名单】（开梯子后 IP 会变化），建议在钉钉机器人设置改用「自定义关键词」或「加签」"
-    return f"钉钉返回失败(errcode={errcode})：{errmsg}"
+    return f"钉钉返回失败(errcode={errcode})"
 
 
 def _is_ambiguous_transport_error(exc: Exception) -> bool:
@@ -239,8 +237,9 @@ def dispatch_external_notification(
     body: str,
     return_detail: bool = False,
     only_channel: str | None = None,
+    temporary: dict | None = None,
 ):
-    cfg = get_settings().get("notify", {})
+    cfg = temporary if temporary is not None else get_settings().get("notify", {})
     sent = []
     errors = []
     details = []
@@ -273,7 +272,7 @@ def dispatch_external_notification(
                     details.append({"channel": "feishu", "ok": False, "outcome": "failed", "route": route, "message": err_txt})
             except Exception as e:
                 outcome = "unknown" if _is_ambiguous_transport_error(e) else "failed"
-                err_txt = f"飞书网络{'超时/结果未知' if outcome == 'unknown' else '发送失败'}：{e}"
+                err_txt = f"飞书网络{'超时/结果未知' if outcome == 'unknown' else '发送失败'}"
                 errors.append(err_txt)
                 details.append({"channel": "feishu", "ok": False, "outcome": outcome, "route": "", "message": err_txt})
 
@@ -300,7 +299,7 @@ def dispatch_external_notification(
                     details.append({"channel": "dingtalk", "ok": False, "outcome": "failed", "route": route, "message": err_txt})
             except Exception as e:
                 outcome = "unknown" if _is_ambiguous_transport_error(e) else "failed"
-                err_txt = f"钉钉网络{'超时/结果未知' if outcome == 'unknown' else '发送失败'}：{e}"
+                err_txt = f"钉钉网络{'超时/结果未知' if outcome == 'unknown' else '发送失败'}"
                 errors.append(err_txt)
                 details.append({"channel": "dingtalk", "ok": False, "outcome": outcome, "route": "", "message": err_txt})
 
@@ -325,11 +324,13 @@ def dispatch_external_notification(
             methods = [("starttls", 587), ("ssl", 465)] if port == 587 else [("ssl", port), ("starttls", 587)]
             last_err = None
             ok_email = False
+            submitted = False
             for mode, p in methods:
                 try:
                     if mode == "ssl":
                         with smtplib.SMTP_SSL(host, p, timeout=12) as s:
                             s.login(sender, auth_code)
+                            submitted = True
                             s.sendmail(sender, [receiver], msg.as_string())
                     else:
                         with smtplib.SMTP(host, p, timeout=12) as s:
@@ -337,6 +338,7 @@ def dispatch_external_notification(
                             s.starttls()
                             s.ehlo()
                             s.login(sender, auth_code)
+                            submitted = True
                             s.sendmail(sender, [receiver], msg.as_string())
                     sent.append("QQ邮箱")
                     details.append({"channel": "email", "ok": True, "outcome": "platform_accepted", "route": f"SMTP:{p}", "message": f"平台已接受（SMTP {p}）"})
@@ -344,9 +346,11 @@ def dispatch_external_notification(
                     break
                 except Exception as e:
                     last_err = e
+                    if submitted:
+                        break
             if not ok_email and last_err is not None:
-                outcome = "unknown" if _is_ambiguous_transport_error(last_err) else "failed"
-                err_txt = f"邮箱{'超时/结果未知' if outcome == 'unknown' else '发送失败'}：{last_err}"
+                outcome = "unknown" if submitted or _is_ambiguous_transport_error(last_err) else "failed"
+                err_txt = f"邮箱{'超时/结果未知' if outcome == 'unknown' else '发送失败'}"
                 errors.append(err_txt)
                 details.append({"channel": "email", "ok": False, "outcome": outcome, "route": "", "message": err_txt})
 
@@ -391,8 +395,8 @@ def _calc_holding_trail_metrics(
 
     max_high = observed
     try:
-        bars, is_demo_bar = load_stock_bars(code, limit=45)
-        if not bars or is_demo_bar:
+        bars = local_holding_bars(code)
+        if not bars:
             return 0.0, max_high
         hist_before_today = [b for b in bars if str(b.get("date", "")) < today_str]
         if buy_date:
@@ -442,7 +446,6 @@ def _check_market_light_transition(mkt: dict, emit_fn) -> None:
         to_lvl = target_switch["to"]
         label_map = {"green": "绿灯", "yellow": "黄灯", "red": "红灯"}
         prev_lbl = label_map.get(from_lvl, from_lvl)
-        cur_lbl = label_map.get(to_lvl, to_lvl)
         fresh_tag = "（盘中观察，最终以15:00收盘确认为准）" if freshness == "intraday_live" else "（收盘已确认）"
 
         if to_lvl == "green":
@@ -459,7 +462,7 @@ def _check_market_light_transition(mkt: dict, emit_fn) -> None:
             msg = f"上证指数 {mkt['close']:.2f} 位于60日线上方但低于20日线({mkt['ma20']:.2f}){fresh_tag}，V2.1 不具备绿灯开仓资格，严控追高。"
 
         res_state = emit_fn("000001", "上证指数", "mkt_000001", f"mkt_switch_{from_lvl}_to_{to_lvl}", to_lvl, "info", title, msg, float(mkt["close"]))
-        if res_state in ("delivered", "local_only", "exhausted"):
+        if res_state in ("delivered", "local_only", "exhausted","cooled","unknown"):
             set_meta("last_market_light", to_lvl)
             set_meta("pending_market_switch", None)
     except Exception:
@@ -475,6 +478,64 @@ def _is_high_open_gt_3pct(open_p: float, prev_c: float) -> bool:
     open_cents = int(round(open_p * 100))
     prev_cents = int(round(prev_c * 100))
     return open_cents * 100 > prev_cents * 103
+
+
+# Each channel has its own bounded capacity. A slow SMTP connection cannot starve webhooks.
+_POOLS = {ch: ThreadPoolExecutor(max_workers=2, thread_name_prefix=ch)
+          for ch in ("feishu","dingtalk","email")}
+_SLOTS = {ch: threading.BoundedSemaphore(32) for ch in _POOLS}
+
+
+def _deliver(alert_id, ch, title, msg):
+    outcome = "unknown"
+    try:
+        if ch not in _enabled_external_channels():
+            outcome = "failed"
+        else:
+            result = dispatch_external_notification(title, msg, return_detail=True, only_channel=ch)
+            if isinstance(result, dict):
+                detail = next((d for d in result.get("details",[]) if d.get("channel")==ch),{})
+                channels = _normalize_channel_list(result.get("channels"))
+                if detail.get("outcome") == "unknown" or result.get("has_unknown"):
+                    outcome = "unknown"
+                elif detail.get("ok") or ch in channels:
+                    outcome = "platform_accepted"
+                else:
+                    outcome = "failed"
+            elif isinstance(result,list):
+                outcome = "platform_accepted" if ch in _normalize_channel_list(result) else "failed"
+    except Exception:
+        outcome = "unknown"
+    finally:
+        _SLOTS[ch].release()
+    with get_conn() as c:
+        c.execute("UPDATE alert_delivery SET outcome=? WHERE alert_id=? AND channel=?", (outcome,alert_id,ch))
+    return outcome
+
+
+def _enqueue(alert_id, channel, title, msg):
+    # Reserve before network I/O. An interrupted request must stay unknown, even after restart.
+    got = _SLOTS[channel].acquire(False)
+    try:
+        with get_conn() as c:
+            changed = c.execute("""INSERT INTO alert_delivery(alert_id,channel,outcome) VALUES(?,?,?)
+                ON CONFLICT(alert_id,channel) DO UPDATE SET outcome=excluded.outcome
+                WHERE alert_delivery.outcome='failed'""",
+                (alert_id,channel,"unknown" if got else "failed")).rowcount
+        if got and changed:
+            return _POOLS[channel].submit(_deliver, alert_id,channel,title,msg)
+    except Exception:
+        if got:
+            _SLOTS[channel].release()
+        raise
+    if got:
+        _SLOTS[channel].release()
+
+
+def delivery_results(alert_id):
+    with get_conn() as c:
+        return dict(c.execute("SELECT channel,outcome FROM alert_delivery WHERE alert_id=?", (alert_id,)).fetchall())
+
 
 
 def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = None) -> dict:
@@ -506,6 +567,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         new_alerts: list[dict] = []
         quote_warnings: dict[str, str] = {}
         state_dirty = False
+        holding_jobs = []
 
         def _emit(
             code: str,
@@ -525,6 +587,8 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             rec = _RECENT_ALERT_KEYS.get(full_key)
 
             # Determine if a previous completed cycle has cooled down (only in 30m mode)
+            if rec and rec.get("alert_id") and "unknown" in delivery_results(rec["alert_id"]).values() and rec.get("completed"):
+                return "unknown"
             if rec and rec.get("completed"):
                 if cooldown_mode == "daily":
                     return "cooled"
@@ -547,7 +611,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if not rec["local_logged"]:
                 al = add_alert(code, name, alert_type, title, msg, live_price)
                 new_alerts.append(al)
-                rec["local_logged"] = True
+                rec.update(local_logged=True,alert_id=al["id"])
                 state_dirty = True
 
             # If all external channels are intentionally disabled by user -> no retry loop!
@@ -558,88 +622,46 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 state_dirty = True
                 return "local_only"
 
-            pending_channels = [ch for ch in enabled_channels if ch not in rec["sent_channels"]]
-            if not pending_channels:
-                rec["completed"] = True
-                rec["completed_at"] = now_ts
-                _RECENT_ALERT_KEYS[full_key] = rec
+            outcomes = delivery_results(rec.get("alert_id"))
+            rec["sent_channels"] = list(set(rec["sent_channels"]) |
+                                        {ch for ch,v in outcomes.items() if v=="platform_accepted"})
+            pending = [ch for ch in enabled_channels if ch not in rec["sent_channels"]
+                       and outcomes.get(ch) != "unknown"]
+            if not pending or rec["attempts"] >= _MAX_PUSH_RETRIES:
+                rec.update(completed=True,completed_at=now_ts)
                 state_dirty = True
-                return "delivered"
-
-            if rec["attempts"] >= _MAX_PUSH_RETRIES:
-                rec["completed"] = True
-                rec["completed_at"] = now_ts
-                _RECENT_ALERT_KEYS[full_key] = rec
-                state_dirty = True
-                return "exhausted"
-
-            if rec["attempts"] > 0 and (now_ts - float(rec["last_attempt_at"])) < _RETRY_BACKOFF_SEC:
-                _RECENT_ALERT_KEYS[full_key] = rec
+                if "unknown" in outcomes.values():
+                    return "unknown"
+                return "exhausted" if pending else "delivered"
+            if rec["attempts"] and now_ts - rec["last_attempt_at"] < _RETRY_BACKOFF_SEC:
                 return "retrying"
 
             rec["attempts"] += 1
             rec["last_attempt_at"] = now_ts
-            state_dirty = True
-
-            has_unknown = False
-            for ch in pending_channels:
-                try:
-                    try:
-                        accepted_raw = dispatch_external_notification(title, msg, return_detail=True, only_channel=ch)
-                    except TypeError:
-                        accepted_raw = dispatch_external_notification(title, msg, only_channel=ch)
-                    if isinstance(accepted_raw, dict):
-                        if accepted_raw.get("has_unknown") or any(
-                            d.get("outcome") == "unknown" for d in (accepted_raw.get("details") or []) if isinstance(d, dict)
-                        ):
-                            has_unknown = True
-                        accepted = _normalize_channel_list(accepted_raw.get("channels") or [])
-                    else:
-                        accepted = _normalize_channel_list(accepted_raw)
-                    if ch in accepted or (len(pending_channels) == 1 and accepted):
-                        for a_ch in (accepted if accepted else [ch]):
-                            if a_ch not in rec["sent_channels"]:
-                                rec["sent_channels"].append(a_ch)
-                except Exception as exc:
-                    if _is_ambiguous_transport_error(exc):
-                        has_unknown = True
-
-            still_pending = [ch for ch in enabled_channels if ch not in rec["sent_channels"]]
-            if not still_pending:
-                rec["completed"] = True
-                rec["completed_at"] = now_ts
-                _RECENT_ALERT_KEYS[full_key] = rec
-                return "delivered"
-
-            if has_unknown:
-                # Non-idempotent timeout/reset: mark completed to prevent blind double-send retries!
-                rec["completed"] = True
-                rec["completed_at"] = now_ts
-                _RECENT_ALERT_KEYS[full_key] = rec
-                return "unknown"
-
-            if rec["attempts"] >= _MAX_PUSH_RETRIES:
-                rec["completed"] = True
-                rec["completed_at"] = now_ts
-                _RECENT_ALERT_KEYS[full_key] = rec
-                return "exhausted"
-
             _RECENT_ALERT_KEYS[full_key] = rec
+            state_dirty = True
+            if not rec.get("alert_id"):
+                # Legacy partial delivery without a durable event ID.
+                return "unknown"
+            jobs = [(rec["alert_id"], ch,title,msg) for ch in pending]
+            if entity_key.startswith("trade_"):
+                holding_jobs.extend(jobs)
+                return "queued"
+            _save_delivery_state(today_str)
+            futures = [_enqueue(*job) for job in jobs]
+            wait([f for f in futures if f],timeout=0.10)
+            outcomes = delivery_results(rec["alert_id"])
+            if "unknown" in outcomes.values():
+                return "unknown"
+            if all(outcomes.get(ch)=="platform_accepted" for ch in pending):
+                rec.update(completed=True,completed_at=now_ts,sent_channels=enabled_channels)
+                return "delivered"
+            if "platform_accepted" in outcomes.values():
+                return "partial"
             return "retrying"
 
-        t_start = time.perf_counter()
-        # 1. Check market thermometer & light transition (index failure NEVER stops holding risk checks!)
-        mkt = {}
-        try:
-            mkt = get_market_thermometer(now_bj=now_dt, require_afternoon_fresh=True)
-            if now_bj is None:
-                update_shared_market_state(mkt)
-            _check_market_light_transition(mkt, _emit)
-        except Exception as e:
-            mkt = {"level": "unconfirmed", "entry_blocked": True, "freshness": "stale", "is_demo": False}
-            quote_warnings["000001"] = f"大盘指数状态异常：{e}"
 
-        market_entry_blocked = bool(mkt.get("entry_blocked", True)) or mkt.get("level") in ("red", "unconfirmed")
+        t_start = time.perf_counter()
         morning_guard_enabled = bool(settings.get("schedule", {}).get("morning_guard_enabled", True))
         in_morning_guard = bool(session.get("morning_guard", False)) and morning_guard_enabled
         mins_now = now_dt.hour * 60 + now_dt.minute
@@ -648,22 +670,16 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         wl = list_watchlist()
         focus_items = [w for w in wl if w["status"] == "focus"]
         open_trades = list_trades("open", account_type="real")
-        codes = list(dict.fromkeys([w["code"] for w in focus_items] + [t["code"] for t in open_trades]))
+        codes = list(dict.fromkeys([t["code"] for t in open_trades] + [w["code"] for w in focus_items]))
 
-        if not codes:
-            if state_dirty:
-                _save_delivery_state(today_str)
-            MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
-            MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
-            MONITOR_STATE["checked_count"] = 0
-            MONITOR_STATE["quote_warnings"] = quote_warnings
-            MONITOR_STATE["holding_protection_degraded"] = False
-            MONITOR_STATE["last_summary"] = "当前暂无重点盯盘或实盘持仓标的（已同步监测大盘红绿灯）"
-            return {**MONITOR_STATE, "new_alerts": new_alerts}
-
-        quotes = fetch_realtime_quotes(codes)
+        holding_codes = list(dict.fromkeys(t["code"] for t in open_trades))
+        try:
+            quotes = fetch_realtime_quotes(holding_codes) if holding_codes else {}
+        except Exception:
+            quotes = {}
         streak_map: dict[str, int] = dict(MONITOR_STATE.get("holding_quote_fail_streak") or {})
         holding_degraded = False
+        counted = set()
 
         # A. 实盘持仓股：硬止损全天生效，软止损与破MA5仅尾盘 14:40-14:57 确认；风险严格优先于止盈；不受早盘保护与额度限制
         for t in open_trades:
@@ -674,7 +690,9 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if not q_ok:
                 quote_warnings[c] = q_reason
                 holding_degraded = True
-                streak_map[c] = int(streak_map.get(c, 0)) + 1
+                if c not in counted:
+                    streak_map[c] = int(streak_map.get(c, 0)) + 1
+                    counted.add(c)
                 # 连续 3 轮以上持仓行情失联时主动提示监控失联（单次抖动仅记入 quote_warnings 不误报）
                 if streak_map[c] >= 3:
                     msg = f"持仓监控失联：{name}({c}) 连续 {streak_map[c]} 轮未获有效实时报价（{q_reason}），请直接在券商App核对持仓与条件单。"
@@ -739,6 +757,44 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                         msg = f"注意，{name}已到达+6%移动止盈启动价 {trail6:.2f} 元（现价 {price:.2f} 元），后续改按尾盘跌破5日线止盈。"
                         _emit(c, name, entity, "tp_trail6", f"{trail6:.2f}", "take_profit", "触及+6%移动止盈", msg, price)
 
+        if holding_jobs:
+            _save_delivery_state(today_str)
+            jobs = [_enqueue(*job) for job in holding_jobs]
+            if force:
+                wait([f for f in jobs if f], timeout=0.10)
+
+        # 1. Check market thermometer & light transition (index failure NEVER stops holding risk checks!)
+        mkt = {}
+        try:
+            mkt = get_market_thermometer(now_bj=now_dt, require_afternoon_fresh=True)
+            if now_bj is None:
+                update_shared_market_state(mkt)
+            _check_market_light_transition(mkt, _emit)
+        except Exception:
+            mkt = {"level": "unconfirmed", "entry_blocked": True, "freshness": "stale", "is_demo": False}
+            quote_warnings["000001"] = f"大盘指数状态异常"
+
+        market_entry_blocked = bool(mkt.get("entry_blocked", True)) or mkt.get("level") in ("red", "unconfirmed")
+        if not codes:
+            if state_dirty:
+                _save_delivery_state(today_str)
+            MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+            MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
+            MONITOR_STATE["checked_count"] = 0
+            MONITOR_STATE["quote_warnings"] = quote_warnings
+            MONITOR_STATE["holding_protection_degraded"] = False
+            MONITOR_STATE["last_summary"] = "当前暂无重点盯盘或实盘持仓标的（已同步监测大盘红绿灯）"
+            return {**MONITOR_STATE, "new_alerts": new_alerts}
+
+        missing_focus = [w["code"] for w in focus_items if w["code"] not in quotes]
+        if missing_focus:
+            try:
+                quotes.update(fetch_realtime_quotes(missing_focus))
+            except Exception:
+                pass
+        if now_bj is None:
+            now_dt = now_beijing()
+            after_buy_cutoff = now_dt.hour * 60 + now_dt.minute >= 890 or now_dt.date().isoformat() != today_str
         occupied_dynamic_codes = set(get_quota_usage(today_str).get("occupied_codes") or [])
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         wl_bucket = "afternoon" if mins_now >= 13 * 60 else "morning"
@@ -846,7 +902,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元），请人工核对大盘、分时与仓位纪律后再决定。"
                 em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
                 try:
-                    if em_res == "delivered":
+                    if em_res in ("delivered","partial"):
                         update_opportunity_delivery(
                             wl_sig_id,
                             status="watchlist_notified",
@@ -938,8 +994,8 @@ def start_monitor() -> dict:
         while not _STOP_EVENT.is_set():
             try:
                 evaluate_intraday_once(force=False)
-            except Exception as e:
-                MONITOR_STATE["last_summary"] = f"巡检异常：{e}"
+            except Exception:
+                MONITOR_STATE["last_summary"] = "巡检异常，请检查账本和行情"
             poll_sec = max(15, int(get_settings().get("schedule", {}).get("intraday_poll_seconds", 30)))
             _STOP_EVENT.wait(poll_sec)
         MONITOR_STATE["running"] = False
@@ -963,4 +1019,5 @@ def stop_monitor() -> dict:
 
 
 def get_monitor_state() -> dict:
-    return dict(MONITOR_STATE)
+    return dict(MONITOR_STATE, thread_alive=bool(_MONITOR_THREAD and _MONITOR_THREAD.is_alive()),
+                phone_confirmed=False)
