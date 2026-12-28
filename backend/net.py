@@ -3,7 +3,9 @@
 - 海外/AI通道（ChatGPT/Gemini）：默认系统代理优先，不通自动回退直连（DeepSeek/通义千问/Kimi等国内AI自动走国内通道）；
 - 自动记忆当前可用通路（有效期 5 分钟），一旦用户开关梯子导致当前通路失效，立即无感切回另一条通路。
 """
+import http.client
 import json
+import socket
 import threading
 import time
 import urllib.error
@@ -240,6 +242,29 @@ def smart_get(
     raise last_err or RuntimeError("网络请求失败")
 
 
+class AmbiguousDeliveryError(RuntimeError):
+    """非幂等通知 POST 可能已提交至远端（如读超时/连接中断/502-504），严禁换路重发，须记为 unknown 并保留防重"""
+
+
+def _is_provably_pre_send_error(exc: Exception) -> bool:
+    """仅当异常可证明发生在请求报文发出之前（如 DNS 失败、TCP 连接被拒绝、本地代理未监听），才允许切换备用通路。
+    读超时、连接重置、EOF、SSL 中断等均视为可能已提交，严禁自动换路重发非幂等通知！
+    """
+    if isinstance(exc, (socket.gaierror, ConnectionRefusedError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+            return True
+        if isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, http.client.HTTPException)):
+            return False
+        low = str(reason or exc).lower()
+        if any(tok in low for tok in ("connection refused", "10061", "name or service not known", "nodename nor servname", "getaddrinfo failed", "cannot connect to proxy", "proxyerror")):
+            return True
+        return False
+    return False
+
+
 def smart_post_json(
     url: str,
     payload: dict,
@@ -248,12 +273,18 @@ def smart_post_json(
     timeout: float = 10.0,
     route_group: str = "domestic",
     return_route: bool = False,
+    idempotent: bool = False,
 ):
-    """智能双通路 POST JSON：自动兼容开/关梯子，且正确读取 HTTP 错误体 JSON"""
+    """智能双通路 POST JSON：自动兼容开/关梯子，且正确读取 HTTP 错误体 JSON。
+    安全原则（v1.7.2）：
+    - 当 idempotent=False（默认，所有通知 Webhook）：仅在可证明「尚未发出请求」（DNS 失败 / TCP 拒连 / 本地代理不可达）时允许换路重试；
+      一旦进入响应读取阶段出现超时、连接重置、EOF 或 502/503/504，立即抛出 AmbiguousDeliveryError，绝不换路二次提交！
+    - 当 idempotent=True（如只读 AI 推理/查库接口）：允许跨路由自动回退。
+    """
     raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     hdrs = {
         "Content-Type": "application/json; charset=utf-8",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AStockWorkbench/1.4",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AStockWorkbench/1.7",
         **(headers or {}),
     }
     routes = _get_ordered_routes(route_group)
@@ -279,14 +310,21 @@ def smart_post_json(
                 body = e.read().decode("utf-8", errors="ignore")
             except Exception:
                 pass
-            if e.code in (502, 503, 504) and idx + 1 < len(routes):
-                last_err = RuntimeError(f"HTTP {e.code} {e.reason}: {body[:160]}")
-                continue
+            if e.code in (502, 503, 504):
+                if not idempotent:
+                    raise AmbiguousDeliveryError(f"非幂等通知返回 HTTP {e.code}（结果未知，禁止换路重发）：{body[:160]}") from e
+                if idx + 1 < len(routes):
+                    last_err = RuntimeError(f"HTTP {e.code} {e.reason}: {body[:160]}")
+                    continue
             try:
                 parsed = json.loads(body)
                 return (parsed, rname) if return_route else parsed
             except Exception:
                 raise RuntimeError(f"HTTP {e.code} {e.reason}: {body[:200]}")
         except Exception as e:
+            if (not idempotent) and (not _is_provably_pre_send_error(e)):
+                raise AmbiguousDeliveryError(f"非幂等通知发送后读响应异常/超时（结果未知，禁止换路重发）：{e}") from e
             last_err = e
+            if idx + 1 < len(routes):
+                continue
     raise last_err or RuntimeError("网络请求失败")

@@ -92,10 +92,11 @@ from backend.strategies import (
     get_stock_detail,
     run_strategy_scan,
 )
+from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_event
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.1")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.2")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -112,6 +113,10 @@ async def _no_store_api_cache(request: Request, call_next):
 @app.on_event("startup")
 def _on_startup():
     init_db()
+    try:
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.7.2 started")
+    except Exception:
+        pass
     if not get_latest_scan():
         try:
             run_strategy_scan("v2_slowbull")
@@ -208,7 +213,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.7.1",
+        "version": "1.7.2",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market,
         "account": settings["account"],
@@ -254,7 +259,7 @@ def api_live_status():
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     alerts = list_alerts(10)
     return {
-        "version": "1.7.1",
+        "version": "1.7.2",
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market,
         "monitor_state": get_monitor_state(),
@@ -690,7 +695,7 @@ def api_discovery_toggle(payload: dict):
 
 @app.post("/api/discovery/run-once")
 def api_discovery_run_once():
-    return run_discovery_round(force=True)
+    return run_discovery_round(force=True, source="manual")
 
 
 @app.post("/api/discovery/rebuild-universe")
@@ -705,6 +710,12 @@ def api_discovery_dismiss(signal_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="未找到该候选事件")
     return {"ok": True, "discovery": get_scanner_status()}
+
+
+@app.get("/api/telemetry/daily")
+def api_telemetry_daily(trade_date: str | None = Query(default=None)):
+    """只读脱敏全天工程遥测汇总（零密钥、零账本、零持仓明细），收盘可直接核验全天轮次/覆盖率/严宽组/持仓P95"""
+    return get_daily_telemetry_summary(trade_date=trade_date, write_snapshot=True)
 
 
 @app.get("/api/alerts")

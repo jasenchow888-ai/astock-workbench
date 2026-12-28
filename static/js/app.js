@@ -405,11 +405,18 @@ function renderDiscoveryStatusBar(disc) {
   const pushLive = Boolean(disc.push_live_enabled);
   const extChs = Array.isArray(disc.external_channels_configured) ? disc.external_channels_configured : [];
 
+  const autoHealth = disc.auto_health || (enabled ? "starting" : "paused");
   const modeBadge = $("discModeBadge");
   if (modeBadge) {
     if (!enabled) {
       modeBadge.className = "badge badge-gray";
       modeBadge.textContent = "发现已暂停（持仓风控照常）";
+    } else if (autoHealth === "error") {
+      modeBadge.className = "badge badge-red";
+      modeBadge.textContent = `⚠ 自动扫描异常(${disc.consecutive_auto_failures || 0}次)`;
+    } else if (autoHealth === "idle_closed") {
+      modeBadge.className = "badge badge-gray";
+      modeBadge.textContent = pushLive ? "休市待机·正式推手机已开" : "休市待机·工程观察模式";
     } else if (pushLive) {
       modeBadge.className = extChs.length ? "badge badge-green" : "badge badge-yellow";
       modeBadge.textContent = extChs.length ? `动态正式推手机已开(${extChs.join("/")})` : "正式推手机已开(无外部通道·仅本地)";
@@ -423,10 +430,11 @@ function renderDiscoveryStatusBar(disc) {
     const kDone = disc.kline_complete_count ?? 0;
     const kPct = disc.kline_complete_pct != null ? `${Number(disc.kline_complete_pct).toFixed(1)}%` : "--";
     const cov = disc.coverage_pct != null ? `${Number(disc.coverage_pct).toFixed(1)}%` : "--";
-    const lastOk = disc.last_success_at || "--";
+    const autoOk = disc.last_auto_success_at || "--";
+    const manOk = disc.last_manual_success_at ? ` / 手动 ${disc.last_manual_success_at}` : "";
     const backlogTxt = (disc.stage2_backlog_count || 0) > 0 ? ` ｜ 积压轮转 ${disc.stage2_backlog_count}` : "";
     $("discPoolStats").textContent =
-      `全池日线 ${kDone}/${fullN}(${kPct}) ｜ 可达池 ${disc.reachable_count ?? 0}：新鲜 ${disc.valid_count ?? 0}/停牌 ${disc.suspended_count ?? 0}/过期 ${disc.stale_count ?? 0}/缺 ${disc.missing_count ?? 0}(覆盖 ${cov}) ｜ 最近成功 ${lastOk}${backlogTxt}`;
+      `全池日线 ${kDone}/${fullN}(${kPct}) ｜ 可达池 ${disc.reachable_count ?? 0}：新鲜 ${disc.valid_count ?? 0}/停牌 ${disc.suspended_count ?? 0}/过期 ${disc.stale_count ?? 0}/缺 ${disc.missing_count ?? 0}(覆盖 ${cov}) ｜ 自动成功 ${autoOk}${manOk}${backlogTxt}`;
   }
   if ($("discQuotaBadge") && disc.quota) {
     const q = disc.quota;
@@ -445,13 +453,16 @@ function renderDiscoveryStatusBar(disc) {
     $("btnDiscRunOnce").disabled = false;
   }
   if ($("discSubLine")) {
-    if (disc.degrade_reason) {
+    if (autoHealth === "error") {
+      $("discSubLine").style.color = "#dc2626";
+      $("discSubLine").textContent = `${disc.auto_health_message || "⚠ 自动扫描连续异常"}（手动扫一轮不能替代自动巡检；实盘持仓风控独立运行）`;
+    } else if (disc.degrade_reason) {
       $("discSubLine").style.color = "#b45309";
       $("discSubLine").textContent = `⚠ ${disc.degrade_reason}（说明：动态发现开关不影响实盘持仓风控与星标提醒）`;
     } else {
       $("discSubLine").style.color = "var(--text-sub)";
       $("discSubLine").textContent =
-        (disc.last_summary || "09:55–11:30 / 13:00–14:50 严控终审；绝不接入自动下单。") +
+        (disc.last_summary || disc.auto_health_message || "09:55–11:30 / 13:00–14:50 严控终审；绝不接入自动下单。") +
         "（说明：动态推手机开关仅针对动态新机会，原有持仓风控与星标提醒独立运行）";
     }
   }
@@ -2953,7 +2964,7 @@ async function pollLiveStatus(forceVisible = false) {
         badge.className = "badge badge-red";
         badge.textContent = "⚠ 接口缺失(404)·请强刷/核对版本";
       }
-      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.7.1");
+      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.7.2");
     } else if (err.status >= 500) {
       if (badge) {
         badge.className = "badge badge-red";

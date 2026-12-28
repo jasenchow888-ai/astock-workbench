@@ -24,15 +24,16 @@ def _asgi_request(asgi_app, method: str, path: str, json_body: dict | None = Non
     headers = [(b"host", b"127.0.0.1:8765")]
     if json_body is not None:
         headers.append((b"content-type", b"application/json"))
+    req_path, _, req_qs = path.partition("?")
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
         "method": method.upper(),
         "scheme": "http",
-        "path": path,
-        "raw_path": path.encode("utf-8"),
-        "query_string": b"",
+        "path": req_path,
+        "raw_path": req_path.encode("utf-8"),
+        "query_string": req_qs.encode("utf-8"),
         "headers": headers,
         "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", 8765),
@@ -258,12 +259,12 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         # /openapi.json version == 1.7.1
         oa_st, oa_body = _asgi_request(main_app.app, "GET", "/openapi.json")
         self.assertEqual(oa_st, 200)
-        self.assertEqual(oa_body["info"]["version"], "1.7.1")
+        self.assertEqual(oa_body["info"]["version"], "1.7.2")
 
         # /api/live-status MUST return 200 with ZERO outbound HTTP calls!
         ls_st, body = _asgi_request(main_app.app, "GET", "/api/live-status")
         self.assertEqual(ls_st, 200)
-        self.assertEqual(body["version"], "1.7.1")
+        self.assertEqual(body["version"], "1.7.2")
         self.assertIn("market", body)
         self.assertIn("discovery", body)
         self.assertFalse(body["discovery"]["push_live_enabled"])

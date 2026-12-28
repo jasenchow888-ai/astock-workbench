@@ -434,6 +434,7 @@ def init_db():
                 effective_hhmm TEXT NOT NULL,
                 invalid_price REAL NOT NULL DEFAULT 0,
                 pattern_upper_bound REAL DEFAULT 0,
+                verified_through_hhmm TEXT DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'active',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -461,6 +462,10 @@ def init_db():
         wl_cols = [r["name"] for r in conn.execute("PRAGMA table_info(watchlist)").fetchall()]
         if "plan_schema_version" not in wl_cols:
             conn.execute("ALTER TABLE watchlist ADD COLUMN plan_schema_version TEXT DEFAULT ''")
+
+        adp_cols = [r["name"] for r in conn.execute("PRAGMA table_info(active_discovery_plans)").fetchall()]
+        if "verified_through_hhmm" not in adp_cols:
+            conn.execute("ALTER TABLE active_discovery_plans ADD COLUMN verified_through_hhmm TEXT DEFAULT ''")
 
         now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -1164,7 +1169,7 @@ def export_backup(include_secrets: bool = False) -> dict:
     settings_out = raw_settings if include_secrets else _redact_settings_secrets(raw_settings)
     return {
         "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.7.1",
+        "version": "1.7.2",
         "secrets_redacted": not include_secrets,
         "settings": settings_out,
         "strategies": list_strategies(),
@@ -1413,31 +1418,46 @@ def is_code_voided_today(trade_date: str, code: str, reasons: tuple[str, ...] | 
 
 def get_quota_usage(trade_date: str, *, include_shadow: bool = False) -> dict:
     """统计当日新机会额度：
-    - 默认仅计实盘推送占位（pending / sent / unknown 且 delivery_status 为 pending/platform_accepted/unknown）；
-    - include_shadow=True 时另统计工程观察模式拟推送（shadow_ready）额度，便于 1 日实网演练验证 2+1/1+2/0+2，且不污染实盘额度。
+    - 默认仅计实盘动态推送占位（pending / sent / unknown 且 delivery_status 为 pending/platform_accepted/unknown）；
+    - include_shadow=True 时另统计工程观察模式拟推送（shadow_ready）额度，便于 1 日实网演练验证 2+1/1+2/0+2，且不污染实盘额度；
+    - occupied_codes 额外包含手动星标已进入发送或已提醒（watchlist_sending / watchlist_notified / source='watchlist' & unknown）的代码，但绝不占用动态额度。
     """
     with get_conn() as conn:
         live_rows = conn.execute(
             """
-            SELECT code, session_bucket, status, delivery_status
+            SELECT code, session_bucket, status, delivery_status, source
             FROM opportunity_events
-            WHERE trade_date = ? AND status IN ('pending', 'sent', 'unknown')
+            WHERE trade_date = ?
+              AND COALESCE(source, 'dynamic') != 'watchlist'
+              AND status IN ('pending', 'sent', 'unknown')
               AND delivery_status IN ('pending', 'platform_accepted', 'unknown')
             """,
             (trade_date,),
         ).fetchall()
         shadow_rows = conn.execute(
             """
-            SELECT code, session_bucket, status, delivery_status
+            SELECT code, session_bucket, status, delivery_status, source
             FROM opportunity_events
-            WHERE trade_date = ? AND status = 'shadow_ready'
+            WHERE trade_date = ?
+              AND COALESCE(source, 'dynamic') != 'watchlist'
+              AND status = 'shadow_ready'
+            """,
+            (trade_date,),
+        ).fetchall()
+        wl_rows = conn.execute(
+            """
+            SELECT code
+            FROM opportunity_events
+            WHERE trade_date = ?
+              AND source = 'watchlist'
+              AND status IN ('watchlist_sending', 'watchlist_notified', 'unknown', 'local_only')
             """,
             (trade_date,),
         ).fetchall()
     rows = list(live_rows) + (list(shadow_rows) if include_shadow else [])
     morning = sum(1 for r in rows if r["session_bucket"] == "morning")
     afternoon = sum(1 for r in rows if r["session_bucket"] == "afternoon")
-    codes = sorted({r["code"] for r in rows})
+    codes = sorted({r["code"] for r in rows} | {r["code"] for r in wl_rows})
     return {
         "trade_date": trade_date,
         "total_used": len(rows),
@@ -1483,13 +1503,14 @@ def reserve_opportunity_event(
     consume_quota: bool = True,
     shadow_mode: bool = False,
     check_cash_mutex: bool = True,
+    check_per_code_dedup: bool | None = None,
 ) -> dict:
     """在单一短写事务（BEGIN IMMEDIATE）中原子校验并落盘机会事件（绝不把网络调用放入事务）。
-    当 consume_quota=True（实盘推送或工程观察拟推送）时，在同一写事务内原子核验：
-    1. 同代码当日去重（覆盖动态发现与手动星标已触达）；
-    2. 上午 ≤ morning_max_alerts (默认2)、下午 ≤ afternoon_max_alerts (默认2)、全天 ≤ daily_max_alerts (默认3)；
-    3. 当 check_cash_mutex=True 且 reserved_cash > 0 时，原子核对实时持仓市值、单股/总仓上限与未释放共享资金占位，
-       彻底杜绝并发双线程把同一笔钱同时分配给两只股票。
+    1. 当 consume_quota=True 或 check_per_code_dedup=True（含手动星标发送前原子占位）时，在同一写事务内原子核验同交易日、同代码唯一占位，
+       彻底消除「星标发送中 vs 动态终审」并发双发窗口；
+    2. 当 consume_quota=True（仅动态机会，手动星标 consume_quota=False 不消耗动态额度）时，原子核验：
+       - 上午 ≤ morning_max_alerts (默认2)、下午 ≤ afternoon_max_alerts (默认2)、全天 ≤ daily_max_alerts (默认3)；
+       - 当 check_cash_mutex=True 且 reserved_cash > 0 时，原子核对实时持仓市值、单股/总仓上限与未释放共享资金占位。
     """
     settings = get_settings()
     cfg = settings.get("discovery", {})
@@ -1500,18 +1521,20 @@ def reserve_opportunity_event(
 
     trade_date = str(event["trade_date"])
     code = str(event["code"]).zfill(6)
+    source = str(event.get("source") or "dynamic")
     bucket = str(event.get("session_bucket") or "morning")
     now = event.get("created_at") or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     need_cash = float(event.get("reserved_cash") or 0.0)
     buy_amt = float(event.get("buy_amt") or 0.0)
+    enforced_dedup = consume_quota if check_per_code_dedup is None else bool(check_per_code_dedup)
 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if consume_quota:
+        if enforced_dedup or consume_quota:
             if shadow_mode:
                 rows = conn.execute(
                     """
-                    SELECT code, session_bucket, source
+                    SELECT code, session_bucket, source, status
                     FROM opportunity_events
                     WHERE trade_date = ?
                       AND (
@@ -1524,7 +1547,7 @@ def reserve_opportunity_event(
             else:
                 rows = conn.execute(
                     """
-                    SELECT code, session_bucket, source
+                    SELECT code, session_bucket, source, status
                     FROM opportunity_events
                     WHERE trade_date = ?
                       AND status IN ('pending', 'sent', 'unknown')
@@ -1533,22 +1556,23 @@ def reserve_opportunity_event(
                     (trade_date,),
                 ).fetchall()
 
-            # Per-code daily dedup includes BOTH dynamic opportunities and watchlist buy_hit events
+            # Atomic per-code daily dedup across BOTH dynamic opportunities AND watchlist sending/notified/unknown!
             if any(r["code"] == code for r in rows):
-                return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已占用过 1 次提醒额度"}
+                return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已占用过 1 次提醒占位（动态/星标原子互斥）"}
 
-            # Check also if watchlist focus already emitted buy_hit today (without consuming dynamic quota)
             wl_dup = conn.execute(
                 """
-                SELECT 1 FROM opportunity_events
-                WHERE trade_date = ? AND code = ? AND source = 'watchlist' AND status = 'watchlist_notified'
+                SELECT status FROM opportunity_events
+                WHERE trade_date = ? AND code = ? AND source = 'watchlist'
+                  AND status IN ('watchlist_sending', 'watchlist_notified', 'unknown', 'local_only')
                 LIMIT 1
                 """,
                 (trade_date, code),
             ).fetchone()
             if wl_dup:
-                return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已由手动星标触发过买点提醒，去重跳过"}
+                return {"ok": False, "reason": "per_code_daily_limit", "message": f"{code} 今日已由手动星标占用或触发买点提醒({wl_dup['status']})，原子去重跳过"}
 
+        if consume_quota:
             dyn_rows = [r for r in rows if (r["source"] or "dynamic") != "watchlist"]
             if len(dyn_rows) >= max_daily:
                 return {"ok": False, "reason": "daily_quota_full", "message": f"今日全天新机会额度({max_daily}只)已用满"}
@@ -1858,6 +1882,26 @@ def update_active_discovery_plan_status(trade_date: str, code: str, status: str)
         conn.execute(
             "UPDATE active_discovery_plans SET status = ?, updated_at = ? WHERE trade_date = ? AND code = ?",
             (status, now, trade_date, str(code).zfill(6)),
+        )
+
+
+def update_active_discovery_plan_verified(trade_date: str, code: str, verified_through_hhmm: str) -> None:
+    """仅向后推进已连续核验无破位的分钟水位（绝不倒退）"""
+    if not verified_through_hhmm:
+        return
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE active_discovery_plans
+            SET verified_through_hhmm = CASE
+                    WHEN COALESCE(verified_through_hhmm, '') = '' OR verified_through_hhmm < ? THEN ?
+                    ELSE verified_through_hhmm
+                END,
+                updated_at = ?
+            WHERE trade_date = ? AND code = ? AND status = 'active'
+            """,
+            (verified_through_hhmm, verified_through_hhmm, now, trade_date, str(code).zfill(6)),
         )
 
 

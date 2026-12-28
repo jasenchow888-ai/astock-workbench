@@ -78,9 +78,10 @@ def is_quote_fresh_for_live(
     max_stale_seconds: int = 300,
     allow_post_close: bool = False,
     require_afternoon_fresh: bool = True,
+    max_future_skew_seconds: int = 15,
 ) -> tuple[bool, str]:
     """严格核验实时报价是否可用于实盘/盘中风控判断。
-    核查：is_live=True、is_demo!=True、价格>0、完整北京时间时间戳、交易日一致、非未来时间、盘中非冻结过期。
+    核查：is_live=True、is_demo!=True、价格>0、完整北京时间时间戳、交易日一致、非未来时间（领先超过 15 秒判时钟异常）、盘中非冻结过期。
     默认 require_afternoon_fresh=True：13:00–15:00 强制要求报价时间戳 >= 13:00:00（严禁 13:02 沿用 11:29 上午价）。
     """
     if not isinstance(q, dict):
@@ -100,9 +101,10 @@ def is_quote_fresh_for_live(
     if q_dt is None:
         return False, "报价缺少完整时间戳"
 
-    # Reject timestamps in the future (> 2 minutes clock skew)
-    if (q_dt - now_dt).total_seconds() > 120:
-        return False, f"报价时间戳晚于当前北京时间（{q_dt.strftime('%H:%M:%S')}）"
+    # Reject timestamps ahead of local clock beyond max_future_skew_seconds (default 15s -> clock anomaly!)
+    future_skew = (q_dt - now_dt).total_seconds()
+    if future_skew > max_future_skew_seconds:
+        return False, f"时钟异常：报价时间戳晚于当前北京时间（{q_dt.strftime('%H:%M:%S')}，领先本机 {int(round(future_skew))} 秒，超 {max_future_skew_seconds} 秒上限）"
 
     today_d = now_dt.date()
     if not is_valid_cn_trading_date(today_d.isoformat()):
@@ -158,23 +160,36 @@ def evaluate_dual_freshness(
     idx_q: dict | None,
     stk_q: dict | None,
     now_bj: dt.datetime | None = None,
+    max_future_skew_seconds: int = 15,
 ) -> dict:
-    """并行评估新入场终审的两套时效阈值（GPT v0.4 第 3③ 节）：
-    - 严组（默认推送门槛）：指数 ≤ 30s、个股 ≤ 30s、两者源时间差 ≤ 15s，且午后均须 ≥ 13:00。
-    - 宽组（本地对照统计）：指数 ≤ 30s、个股 ≤ 60s、两者源时间差 ≤ 45s，且午后均须 ≥ 13:00。
+    """并行评估新入场终审的两套时效阈值（GPT v0.4 第 3③ 节 + v1.7.2 未来时钟偏差防线）：
+    - 严组（默认推送门槛）：指数与个股年龄均须在 [-15s, 30s]、两者源时间差 ≤ 15s，且午后均须 ≥ 13:00。
+    - 宽组（本地对照统计）：指数 [-15s, 30s]、个股 [-15s, 60s]、两者源时间差 ≤ 45s，且午后均须 ≥ 13:00。
     """
     now_dt = now_bj or now_beijing()
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=BJ_TZ)
 
     idx_strict_ok, idx_strict_msg = is_quote_fresh_for_live(
-        idx_q, now_bj=now_dt, max_stale_seconds=30, require_afternoon_fresh=True
+        idx_q,
+        now_bj=now_dt,
+        max_stale_seconds=30,
+        require_afternoon_fresh=True,
+        max_future_skew_seconds=max_future_skew_seconds,
     )
     stk_strict_ok, stk_strict_msg = is_quote_fresh_for_live(
-        stk_q, now_bj=now_dt, max_stale_seconds=30, require_afternoon_fresh=True
+        stk_q,
+        now_bj=now_dt,
+        max_stale_seconds=30,
+        require_afternoon_fresh=True,
+        max_future_skew_seconds=max_future_skew_seconds,
     )
     stk_wide_ok, stk_wide_msg = is_quote_fresh_for_live(
-        stk_q, now_bj=now_dt, max_stale_seconds=60, require_afternoon_fresh=True
+        stk_q,
+        now_bj=now_dt,
+        max_stale_seconds=60,
+        require_afternoon_fresh=True,
+        max_future_skew_seconds=max_future_skew_seconds,
     )
 
     idx_dt = parse_quote_timestamp_bj((idx_q or {}).get("time", ""))
@@ -182,6 +197,10 @@ def evaluate_dual_freshness(
     idx_age = round((now_dt - idx_dt).total_seconds(), 1) if idx_dt else None
     stk_age = round((now_dt - stk_dt).total_seconds(), 1) if stk_dt else None
     skew_sec = round(abs((idx_dt - stk_dt).total_seconds()), 1) if (idx_dt and stk_dt) else None
+    clock_anomaly = bool(
+        (idx_age is not None and idx_age < -float(max_future_skew_seconds))
+        or (stk_age is not None and stk_age < -float(max_future_skew_seconds))
+    )
 
     strict_reasons = []
     if not idx_strict_ok:
@@ -208,6 +227,7 @@ def evaluate_dual_freshness(
         "strict_reason": "；".join(strict_reasons) if strict_reasons else "ok",
         "wide_ok": len(wide_reasons) == 0,
         "wide_reason": "；".join(wide_reasons) if wide_reasons else "ok",
+        "clock_anomaly": clock_anomaly,
         "idx_age_sec": idx_age,
         "stk_age_sec": stk_age,
         "skew_sec": skew_sec,

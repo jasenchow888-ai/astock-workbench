@@ -27,6 +27,7 @@ def _call_openai_compat(base_url: str, api_key: str, model: str, system_prompt: 
         headers={"Authorization": f"Bearer {api_key}"},
         timeout=45.0,
         route_group=detect_ai_route_group(url),
+        idempotent=True,
     )
     if "choices" not in data:
         err_msg = (data.get("error") or {}).get("message") if isinstance(data.get("error"), dict) else str(data)[:240]
@@ -46,6 +47,7 @@ def _call_gemini_native(api_key: str, model: str, system_prompt: str, user_promp
         payload,
         timeout=45.0,
         route_group="overseas",
+        idempotent=True,
     )
     if "error" in data and isinstance(data["error"], dict):
         raise RuntimeError(data["error"].get("message") or str(data["error"])[:240])

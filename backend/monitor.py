@@ -24,6 +24,7 @@ from backend.db import (
     record_daily_void,
     reserve_opportunity_event,
     set_meta,
+    update_opportunity_delivery,
     update_trade_peak_price,
 )
 from backend.market_data import (
@@ -33,8 +34,9 @@ from backend.market_data import (
     load_stock_bars,
     now_beijing,
 )
-from backend.net import smart_post_json
+from backend.net import AmbiguousDeliveryError, smart_post_json
 from backend.strategies import get_market_session_info, get_market_thermometer, update_shared_market_state
+from backend.telemetry import record_monitor_patrol
 
 MONITOR_STATE = {
     "running": False,
@@ -51,6 +53,7 @@ _STOP_EVENT = threading.Event()
 _MONITOR_THREAD: threading.Thread | None = None
 _EVAL_LOCK = threading.Lock()
 _RECENT_ALERT_KEYS: dict[str, dict] = {}
+_LAST_PATROL_TS: float | None = None
 _MAX_PUSH_RETRIES = 3
 _RETRY_BACKOFF_SEC = 60.0
 
@@ -159,8 +162,8 @@ def _mark_voided_today(
 
 
 def _post_json_smart(url: str, payload: dict) -> tuple[dict, str]:
-    """智能发送 Webhook JSON：通过全软件统一双通路引擎（直连优先 -> 不通自动切换系统代理）"""
-    return smart_post_json(url, payload, timeout=5.0, route_group="domestic", return_route=True)
+    """智能发送非幂等 Webhook JSON（idempotent=False：仅可证明发前失败时允许换路，读超时/中断绝不换路二次提交）"""
+    return smart_post_json(url, payload, timeout=5.0, route_group="domestic", return_route=True, idempotent=False)
 
 
 def _build_feishu_payload(title: str, body: str, secret: str = "", keyword: str = "") -> dict:
@@ -223,12 +226,12 @@ def _explain_dingtalk_error(resp: dict) -> str:
 
 def _is_ambiguous_transport_error(exc: Exception) -> bool:
     """区分「响应超时/连接中断（服务端可能已收，结果未知）」与「明确拒绝/配置缺失」"""
-    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+    if isinstance(exc, (AmbiguousDeliveryError, TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return True
     if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
         return True
     low = str(exc or "").lower()
-    return any(tok in low for tok in ("timed out", "timeout", "read timed out", "connection reset", "remote end closed"))
+    return any(tok in low for tok in ("timed out", "timeout", "read timed out", "connection reset", "remote end closed", "结果未知"))
 
 
 def dispatch_external_notification(
@@ -578,16 +581,28 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             rec["last_attempt_at"] = now_ts
             state_dirty = True
 
+            has_unknown = False
             for ch in pending_channels:
                 try:
-                    accepted_raw = dispatch_external_notification(title, msg, only_channel=ch)
-                    accepted = _normalize_channel_list(accepted_raw)
+                    try:
+                        accepted_raw = dispatch_external_notification(title, msg, return_detail=True, only_channel=ch)
+                    except TypeError:
+                        accepted_raw = dispatch_external_notification(title, msg, only_channel=ch)
+                    if isinstance(accepted_raw, dict):
+                        if accepted_raw.get("has_unknown") or any(
+                            d.get("outcome") == "unknown" for d in (accepted_raw.get("details") or []) if isinstance(d, dict)
+                        ):
+                            has_unknown = True
+                        accepted = _normalize_channel_list(accepted_raw.get("channels") or [])
+                    else:
+                        accepted = _normalize_channel_list(accepted_raw)
                     if ch in accepted or (len(pending_channels) == 1 and accepted):
                         for a_ch in (accepted if accepted else [ch]):
                             if a_ch not in rec["sent_channels"]:
                                 rec["sent_channels"].append(a_ch)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    if _is_ambiguous_transport_error(exc):
+                        has_unknown = True
 
             still_pending = [ch for ch in enabled_channels if ch not in rec["sent_channels"]]
             if not still_pending:
@@ -595,6 +610,13 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 rec["completed_at"] = now_ts
                 _RECENT_ALERT_KEYS[full_key] = rec
                 return "delivered"
+
+            if has_unknown:
+                # Non-idempotent timeout/reset: mark completed to prevent blind double-send retries!
+                rec["completed"] = True
+                rec["completed_at"] = now_ts
+                _RECENT_ALERT_KEYS[full_key] = rec
+                return "unknown"
 
             if rec["attempts"] >= _MAX_PUSH_RETRIES:
                 rec["completed"] = True
@@ -790,36 +812,72 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if in_morning_guard or after_buy_cutoff:
                 continue
 
-            # 5) 同代码当日去重：若动态扫描当日已对该股发过实盘终审提醒，不再重复轰炸买点（不混用止损目标）
+            # 5) 同代码当日去重：若动态扫描或星标当日已占位/触发，先快速跳过（最终由下方 BEGIN IMMEDIATE 原子锁裁决）
             if c in occupied_dynamic_codes:
                 continue
 
             if price <= buy_plan:
+                wl_sig_id = f"{today_str}:{c}:wl_buy_hit"
+                is_shadow_mode = not bool(settings.get("discovery", {}).get("push_live_enabled", False))
+                resv = reserve_opportunity_event(
+                    {
+                        "signal_id": wl_sig_id,
+                        "trade_date": today_str,
+                        "code": c,
+                        "name": name,
+                        "strategy_id": w.get("strategy_id") or "watchlist",
+                        "source": "watchlist",
+                        "session_bucket": wl_bucket,
+                        "status": "watchlist_sending",
+                        "delivery_status": "pending",
+                        "buy_price": buy_plan,
+                        "soft_stop": soft_stop,
+                        "hard_stop": hard_stop,
+                        "target_price": float(w.get("target_price") or 0.0),
+                        "created_at": now_str,
+                    },
+                    consume_quota=False,
+                    shadow_mode=is_shadow_mode,
+                    check_cash_mutex=False,
+                    check_per_code_dedup=True,
+                )
+                if not resv.get("ok"):
+                    continue
                 msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元），请人工核对大盘、分时与仓位纪律后再决定。"
                 em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
-                if em_res in ("delivered", "local_only"):
-                    try:
-                        reserve_opportunity_event(
-                            {
-                                "signal_id": f"{today_str}:{c}:wl_buy_hit",
-                                "trade_date": today_str,
-                                "code": c,
-                                "name": name,
-                                "strategy_id": w.get("strategy_id") or "watchlist",
-                                "source": "watchlist",
-                                "session_bucket": wl_bucket,
-                                "status": "watchlist_notified",
-                                "delivery_status": "none",
-                                "buy_price": buy_plan,
-                                "soft_stop": soft_stop,
-                                "hard_stop": hard_stop,
-                                "target_price": float(w.get("target_price") or 0.0),
-                                "created_at": now_str,
-                            },
-                            consume_quota=False,
+                try:
+                    if em_res == "delivered":
+                        update_opportunity_delivery(
+                            wl_sig_id,
+                            status="watchlist_notified",
+                            delivery_status="platform_accepted",
                         )
-                    except Exception:
-                        pass
+                    elif em_res == "local_only":
+                        update_opportunity_delivery(
+                            wl_sig_id,
+                            status="watchlist_notified",
+                            delivery_status="local_only",
+                        )
+                    elif em_res == "unknown":
+                        # 超时/结果未知：保留防重占位，重启不重发
+                        update_opportunity_delivery(
+                            wl_sig_id,
+                            status="unknown",
+                            delivery_status="unknown",
+                            reject_reason="手动星标到价提醒发送超时/结果未知，保留防重占位",
+                            release_cash=False,
+                        )
+                    else:
+                        # 明确失败或重试中：释放占位以便按规则重试或交由其他路径
+                        update_opportunity_delivery(
+                            wl_sig_id,
+                            status="failed",
+                            delivery_status="failed",
+                            reject_reason=f"手动星标到价提醒未送达({em_res})，释放占位",
+                            release_cash=True,
+                        )
+                except Exception:
+                    pass
             elif near_pct > 0 and buy_plan < price <= buy_plan * (1.0 + near_pct):
                 msg = f"价格接近：{name}接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。"
                 _emit(c, name, entity, "buy_near", f"{buy_plan:.2f}", "buy_near", "接近计划买价", msg, price)
@@ -827,9 +885,15 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         if state_dirty:
             _save_delivery_state(today_str)
 
+        dur_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        prev_ts = globals().get("_LAST_PATROL_TS")
+        cur_ts = now_dt.timestamp()
+        interval_sec = round(cur_ts - prev_ts, 2) if (prev_ts is not None and cur_ts >= prev_ts) else None
+        globals()["_LAST_PATROL_TS"] = cur_ts
+
         MONITOR_STATE["snapshots"] = quotes
         MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
-        MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
+        MONITOR_STATE["last_duration_ms"] = dur_ms
         MONITOR_STATE["checked_count"] = len(codes)
         MONITOR_STATE["quote_warnings"] = quote_warnings
         MONITOR_STATE["holding_protection_degraded"] = holding_degraded
@@ -837,6 +901,29 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         win_tag = "尾盘确认窗口" if is_tail_window else "盘中防洗盘模式(软止损静默)"
         warn_suffix = f"，{len(quote_warnings)} 只行情异常已跳过" if quote_warnings else ""
         MONITOR_STATE["last_summary"] = f"已巡检 {len(codes)} 只标的（{win_tag}{warn_suffix}），本次新增预警 {len(new_alerts)} 条"
+
+        try:
+            from backend import intraday_scanner as _isc
+            sc_running = bool(_isc.SCANNER_STATE.get("running", False))
+            sc_enabled = bool(settings.get("discovery", {}).get("enabled", True))
+        except Exception:
+            sc_running = False
+            sc_enabled = False
+        try:
+            record_monitor_patrol(
+                now_bj=now_dt,
+                duration_ms=dur_ms,
+                interval_sec=interval_sec,
+                checked_count=len(codes),
+                holding_degraded=holding_degraded,
+                scanner_running=sc_running,
+                scanner_enabled=sc_enabled,
+                quote_warning_count=len(quote_warnings),
+                new_alert_count=len(new_alerts),
+            )
+        except Exception:
+            pass
+
         return {**MONITOR_STATE, "new_alerts": new_alerts}
 
 
