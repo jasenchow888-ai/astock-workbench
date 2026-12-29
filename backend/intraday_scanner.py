@@ -54,6 +54,9 @@ from backend.strategies import (
 )
 from backend.telemetry import record_lifecycle_event, record_scanner_round
 
+from .operations import event
+_WORKER_LOCK=threading.Lock()
+_ROUND_CONTEXT=threading.local()
 _SCANNER_LOCK = threading.Lock()
 _ROUND_RUN_LOCK = threading.Lock()
 _SCANNER_STOP_EVENT = threading.Event()
@@ -1004,6 +1007,10 @@ def _verify_current(day, code, cand, when, errors):
 
 
 def _current_plan(day, code, cand, m1, when):
+    if threading.current_thread() is _SCANNER_THREAD and _SCANNER_STOP_EVENT.is_set():
+        return False
+    if time.monotonic()>getattr(_ROUND_CONTEXT,"deadline",float("inf")):
+        return False
     if is_code_voided_today(day,code) or day != when.date().isoformat():
         return False
     if not cand.get("plan_id"):
@@ -1689,6 +1696,9 @@ def run_discovery_round(
             SCANNER_STATE["last_summary"] = f"{session['status']}，全市场机会扫描待机中"
             return get_scanner_status(trade_date=today_str)
 
+        _ROUND_CONTEXT.deadline=time.monotonic()+55
+        SCANNER_STATE["started_at"]=now_str
+        SCANNER_STATE["in_progress"]=True
         univ = universe_override if universe_override is not None else ensure_daily_universe(today_str)
         rmap = univ.get("reachable_map") or {}
         codes = list(rmap.keys())
@@ -1704,6 +1714,8 @@ def run_discovery_round(
             SCANNER_STATE["last_round_at"] = now_dt.strftime("%H:%M:%S")
             SCANNER_STATE["last_round_source"] = round_source
             if round_source == "auto":
+                SCANNER_STATE["consecutive_auto_failures"]+=1
+                event("dynamic","UNIVERSE_DATA_MISSING",at=now_dt)
                 SCANNER_STATE["last_auto_round_at"] = now_dt.strftime("%H:%M:%S")
                 SCANNER_STATE["auto_rounds_total"] = int(SCANNER_STATE.get("auto_rounds_total") or 0) + 1
             else:
@@ -1872,6 +1884,10 @@ def run_discovery_round(
         if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_live.get("v1_eligible", False):
             for cand in stage2_slice:
                 c = cand["code"]
+                if time.monotonic()>_ROUND_CONTEXT.deadline or (threading.current_thread() is _SCANNER_THREAD and _SCANNER_STOP_EVENT.is_set()):
+                    round_source_errors["stage2_exception"]=1
+                    break
+                SCANNER_STATE["progress_at"]=now_beijing().isoformat(timespec="seconds")
                 stage2_checked += 1
                 try:
                     if is_code_voided_today(today_str, c):
@@ -1899,7 +1915,7 @@ def run_discovery_round(
                         rmap[c],
                         cand,
                         m1_res,
-                        now_dt,
+                        now_dt if now_bj is not None else None,
                         strategy_id=cand.get("v1_strategy_id") or "v1_ultrashort",
                         effective_at_hhmm=cand.get("effective_at_hhmm"),
                         round_errors=round_source_errors,
@@ -1925,8 +1941,10 @@ def run_discovery_round(
         minute_failed = any(round_source_errors.get(k) for k in ("m1","minute","minute_gap","stage2_exception"))
         if minute_failed:
             degrade_reasons.append("分钟核验失败或数据不完整")
-        round_ok = (valid_cnt > 0) and (not rate_limited) and not minute_failed
-        now_hms = now_dt.strftime("%H:%M:%S")
+        round_ok = valid_cnt>0 and coverage_pct>=85 and not rate_limited and not minute_failed and time.monotonic()<=_ROUND_CONTEXT.deadline
+        completed=now_bj or now_beijing()
+        SCANNER_STATE["completed_at"]=completed.isoformat(timespec="seconds")
+        now_hms = completed.strftime("%H:%M:%S")
         SCANNER_STATE["last_round_date"] = today_str
         SCANNER_STATE["last_round_at"] = now_hms
         SCANNER_STATE["last_round_source"] = round_source
@@ -1938,6 +1956,7 @@ def run_discovery_round(
             SCANNER_STATE["auto_rounds_total"] = int(SCANNER_STATE.get("auto_rounds_total") or 0) + 1
             if round_ok:
                 prev_fail = int(SCANNER_STATE.get("consecutive_auto_failures") or 0)
+                SCANNER_STATE["auto_success_time"]=completed.isoformat(timespec="seconds")
                 SCANNER_STATE["last_auto_success_at"] = now_hms
                 SCANNER_STATE["auto_success_total"] = int(SCANNER_STATE.get("auto_success_total") or 0) + 1
                 SCANNER_STATE["consecutive_auto_failures"] = 0
@@ -1980,7 +1999,36 @@ def run_discovery_round(
             f"阶段一 {total_s1} 只（本轮核验 {stage2_checked} 只{backlog_note}）｜ {mode_lbl}"
         )
 
+        blocks=[]
+        if not push_live: blocks.append("SHADOW_ONLY")
+        if not _enabled_external_channels(settings): blocks.append("CHANNEL_NOT_CONFIGURED")
+        if rate_limited: blocks.append("RATE_LIMIT")
+        if coverage_pct<85: blocks.append("LOW_COVERAGE")
+        if not in_win: blocks.append("WINDOW_CLOSED")
+        if not mkt_live.get("v1_eligible"): blocks.append("MARKET_RED" if mkt_live.get("level")=="red" else "MARKET_UNCONFIRMED")
+        if minute_failed: blocks.append("M1_MISSING")
+        if backlog_cnt: blocks.append("BACKLOG")
+        evaluated=in_win and mkt_live.get("v1_eligible",False) and round_ok
+        if in_win and not evaluated: blocks.append("STAGE_SKIPPED")
+        if not total_s1 and evaluated: blocks.append("NOT_IN_ENTRY_ZONE")
+        distinct=dict(stage1=[x["code"] for x in stage1_v1],stabilized=[],passed=[])
+        for x in stage2_slice:
+            status=x.get("audit_status")
+            if x.get("stage2_status")=="stabilized":
+                distinct["stabilized"].append(x["code"])
+            if status in ("sent","unknown","failed","local_only","shadow_ready"):
+                distinct["passed"].append(x["code"])
+            reason={"sent":"PLATFORM_ACCEPTED","shadow_ready":"SHADOW_ONLY","local_only":"LOCAL_ONLY","unknown":"DELIVERY_UNKNOWN","failed":"DELIVERY_FAILED","cash_conflict_standby":"CASH_OR_POSITION","quota_blocked":"QUOTA","observed":"ANN_INCOMPLETE","market_blocked":"MARKET_UNCONFIRMED","outside_window":"WINDOW_CLOSED","voided":"VOIDED","price_broken":"VOIDED","stale_quote":"QUOTE_STALE"}.get(status)
+            if not reason and x.get("stage2_status"):
+                reason="VOIDED" if x["stage2_status"]=="voided" else "WAIT_STABILIZE" if not status else "UNVERIFIED"
+            if reason:
+                blocks.append(reason)
+                event("dynamic",reason,x["code"],manual=round_source=="manual",at=completed)
+        for reason in set(blocks) or {"ROUND"}:
+            event("dynamic",reason,manual=round_source=="manual",elapsed=dur*1000,at=completed)
         record_scanner_round(
+            evaluation=dict(reasons=sorted(set(blocks)),evaluated=evaluated,distinct=distinct,
+                            stabilized=len(distinct["stabilized"]),passed=len(distinct["passed"])),
             now_bj=now_dt,
             source=round_source,
             ok=round_ok,
@@ -2013,6 +2061,8 @@ def run_discovery_round(
             "round_source": round_source,
         }
     finally:
+        SCANNER_STATE["in_progress"]=False
+        _ROUND_CONTEXT.deadline=float("inf")
         _ROUND_RUN_LOCK.release()
 
 
@@ -2034,7 +2084,13 @@ def _compute_auto_health(enabled: bool, thread_alive: bool, now_dt: dt.datetime)
         return "error", f"⚠ 自动扫描连续异常 {consec_fail} 轮：{last_auto_err or '请排查网络/数据源'}", phase
     if consec_fail == 1:
         return "degraded", f"自动扫描最近 1 轮异常（等待下轮自动恢复）：{last_auto_err}", phase
-    if SCANNER_STATE.get("last_auto_success_at"):
+    stamp=SCANNER_STATE.get("auto_success_time")
+    if stamp and SCANNER_STATE.get("last_auto_success_at"):
+        last=dt.datetime.fromisoformat(stamp)
+        if last.date()!=now_dt.date() or (last.hour<12<=now_dt.hour):
+            return "starting","本交易段尚无自动成功记录",phase
+        if (now_dt-last).total_seconds()>max(90,2*int(SCANNER_STATE.get("effective_poll_sec") or 60)):
+            return "error","WORKER_STALLED 自动扫描超期，请检查进度",phase
         return "healthy", f"自动扫描正常（最近自动成功 {SCANNER_STATE['last_auto_success_at']}）", phase
     return "starting", "交易时段自动扫描线程已存活，等待首轮自动完成...", phase
 
@@ -2076,21 +2132,28 @@ def get_scanner_status(trade_date: str | None = None, *, now_bj: dt.datetime | N
     }
 
 
-def start_scanner(*, poll_wait_override: float | None = None) -> dict:
+def start_scanner(*,poll_wait_override=None):
+    with _WORKER_LOCK:
+        return _start_scanner(poll_wait_override=poll_wait_override)
+
+def _start_scanner(*,poll_wait_override=None):
     global _SCANNER_THREAD
-    if SCANNER_STATE["running"] and _SCANNER_THREAD is not None and _SCANNER_THREAD.is_alive():
+    if _SCANNER_THREAD is not None and _SCANNER_THREAD.is_alive():
         return get_scanner_status()
     _SCANNER_STOP_EVENT.clear()
+    SCANNER_STATE["generation"]=SCANNER_STATE.get("generation",0)+1
     SCANNER_STATE["running"] = True
 
     def _loop():
         while not _SCANNER_STOP_EVENT.is_set():
+            SCANNER_STATE["heartbeat"]=now_beijing().isoformat(timespec="seconds")
+            started=time.monotonic()
             try:
                 if bool(get_settings().get("discovery", {}).get("enabled", True)):
                     run_discovery_round(force=False, source="auto")
             except Exception as e:
                 now_err = now_beijing()
-                err_txt = f"自动扫描异常：{e}"
+                err_txt = f"自动扫描异常：{type(e).__name__}"
                 SCANNER_STATE["consecutive_auto_failures"] = int(SCANNER_STATE.get("consecutive_auto_failures") or 0) + 1
                 SCANNER_STATE["last_auto_error_at"] = now_err.strftime("%H:%M:%S")
                 SCANNER_STATE["last_auto_error"] = err_txt
@@ -2111,7 +2174,9 @@ def start_scanner(*, poll_wait_override: float | None = None) -> dict:
                 wait_sec = max(0.05, float(poll_wait_override))
             else:
                 wait_sec = max(30, int(SCANNER_STATE.get("effective_poll_sec") or 60))
-            _SCANNER_STOP_EVENT.wait(wait_sec)
+            delay=max(.05,wait_sec-(time.monotonic()-started))
+            SCANNER_STATE["next_at"]=(now_beijing()+dt.timedelta(seconds=delay)).isoformat(timespec="seconds")
+            _SCANNER_STOP_EVENT.wait(delay)
         SCANNER_STATE["running"] = False
 
     _SCANNER_THREAD = threading.Thread(target=_loop, daemon=True, name="intraday-discovery-scanner")

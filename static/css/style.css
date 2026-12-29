@@ -1336,3 +1336,13 @@ tbody tr:hover {
   .grid-4, .grid-3, .grid-2, .form-grid, .lights-strip { grid-template-columns: 1fr; }
   .chart-workspace { grid-template-columns: 1fr; }
 }
+
+.activity-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
+.activity-grid>div {border:1px solid #dae3ed;border-radius:10px;padding:10px 13px;line-height:1.65;font-size:13px;overflow-wrap:anywhere}
+.activity-grid small {color:#617389;font-size:12px}
+.ops-controls {display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:12px 0}
+.ops-controls input,.ops-controls select,#logDate {border:1px solid #d2dee9;border-radius:7px;padding:7px;background:white}
+#page-operations .card {padding:18px;margin-bottom:14px;font-size:13px;line-height:1.7}
+#page-operations summary {cursor:pointer;color:#2257bf}
+#backendPulse {order:2}
+

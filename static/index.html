@@ -36,6 +36,7 @@
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span>操盘日记</span>
         </button>
+        <button id="nav-operations" class="nav-item" data-page="operations"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行与操作日志</button>
         <button id="nav-settings" class="nav-item" data-page="settings">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>设置与 AI</span>
@@ -55,6 +56,7 @@
     <div class="main-col">
       <header class="topbar">
         <div class="topbar-left">
+          <span class="muted" style="font-size:11px" id="backendPulse" title="本机服务"></span>
           <h1 id="topPageTitle" class="page-title">今日作战台</h1>
           <span id="topMarketBadge" class="badge badge-gray">大盘加载中</span>
           <span id="topDataBadge" class="badge badge-blue" style="display:none">精选样例池 (16只)</span>
@@ -699,6 +701,27 @@
         </section>
 
         <!-- ==================== 5. 设置与 AI 中心 ==================== -->
+        <section id="page-operations" class="page-view">
+          <div class="card">
+            <div class="card-head"><h2 class="card-title">运行状态</h2><a id="downloadDiagnostics" class="btn btn-primary" href="/api/diagnostics">导出当天脱敏诊断</a></div>
+            <div class="activity-grid" id="runtimeTiles"></div>
+            <div class="ops-controls"><label><input type="checkbox" id="observeRed"> 红灯时仍接收星标到价观察</label><button class="btn btn-sm" id="checkBackend">检查本地连接</button><span id="backendDetail"></span></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2 class="card-title">今日未提醒解释</h2><input type="date" id="logDate"></div>
+            <div id="dailyExplanation" aria-live="polite"></div>
+          </div>
+          <div class="card">
+            <div class="ops-controls">
+              <select id="logSource"><option value="">全部来源</option><option value="auto">系统自动</option><option value="manual">我的操作</option></select>
+              <select id="logLevel"><option value="">全部级别</option><option value="error">错误</option><option value="alert">提醒</option><option value="info">状态</option></select>
+              <select id="logEvent"><option value="">全部事件</option></select>
+              <input id="logSymbol" maxlength="6" placeholder="股票代码" size="8">
+              <button class="btn" id="logRefresh">查询</button><button class="btn" id="logPrevious">上一页</button><button class="btn" id="logNext">下一页</button>
+            </div>
+            <div class="table-wrap"><table><thead><tr><th>北京时间</th><th>来源</th><th>任务</th><th>股票</th><th>事件</th><th>耗时 ms</th></tr></thead><tbody id="logRows"></tbody></table></div>
+          </div>
+        </section>
         <section id="page-settings" class="page-view">
           <div class="grid-2">
             <div class="card">
@@ -1108,6 +1131,7 @@
   <div id="toastContainer" class="toast-container"></div>
 
   <script src="/static/js/chart.js?v=1.7.3"></script>
+  <script src="/static/js/operations.js"></script>
   <script src="/static/js/app.js?v=1.7.3"></script>
 <script src="/static/js/storage.js?v=1.7.3"></script></body>
 </html>

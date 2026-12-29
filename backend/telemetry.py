@@ -28,7 +28,7 @@ def _telemetry_dir() -> str:
 
 
 def get_telemetry_paths(trade_date: str | None = None) -> tuple[str, str]:
-    t_date = trade_date or now_beijing().date().isoformat()
+    t_date = dt.date.fromisoformat(trade_date).isoformat() if trade_date else now_beijing().date().isoformat()
     d = _telemetry_dir()
     return (
         os.path.join(d, f"telemetry_{t_date}.jsonl"),
@@ -105,6 +105,7 @@ def record_scanner_round(
     degrade_reason: str = "",
     session_phase: str = "trading",
     dispatched_count: int = 0,
+    evaluation=None,
 ) -> None:
     t_date, ts = _ts_str(now_bj)
     clean_errs = {
@@ -114,6 +115,7 @@ def record_scanner_round(
     }
     rec = {
         "kind": "scanner_round",
+        **(evaluation or {}),
         "ts": ts,
         "source": "manual" if source == "manual" else "auto",
         "session_phase": _safe_str(session_phase, 32),
@@ -240,7 +242,7 @@ def _trading_seconds_between(t1: dt.datetime, t2: dt.datetime) -> float:
 
 
 def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot: bool = True) -> dict:
-    t_date = trade_date or now_beijing().date().isoformat()
+    t_date = dt.date.fromisoformat(trade_date).isoformat() if trade_date else now_beijing().date().isoformat()
     jsonl_path, summary_path = get_telemetry_paths(t_date)
     records: list[dict] = []
     if os.path.exists(jsonl_path):
@@ -314,6 +316,12 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
                     longest_outage_sec = out_sec
                 err_start_ts = None
 
+    from .operations import coverage
+    observation=coverage(auto_rows,t_date,regular,tail)
+    if err_start_ts:
+        end = min(now_beijing(),dt.datetime.fromisoformat(t_date+" 15:00:00").replace(tzinfo=BJ_TZ))
+        remaining=_trading_seconds_between(err_start_ts,end)
+        observation["open_failure_sec"]=max(0,remaining)
     # Time buckets
     bucket_names = ["09:30-10:30", "10:30-11:30", "13:00-14:00", "14:00-15:00", "other"]
     buckets: dict[str, dict] = {}
@@ -402,12 +410,15 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
         scan_diagnosis = "零自动扫描（未产生有效自动成功轮次，禁止把零扫描误判为零命中）"
     elif len(auto_ok_rows) < expected_auto_rounds or auto_err_rows:
         scan_diagnosis = f"全天覆盖不足，已成功 {len(auto_ok_rows)}/{expected_auto_rounds} 轮，候选 {total_hits} 条"
-    elif total_hits == 0:
-        scan_diagnosis = f"已正常自动扫描 {len(auto_ok_rows)} 轮，本交易日自然零命中"
+    elif total_hits==0:
+        blocked={"MARKET_RED","MARKET_UNCONFIRMED","SHADOW_ONLY","UNVERIFIED","STAGE_SKIPPED","BACKLOG"}
+        complete=not observation["missing"] and not blocked.intersection(observation["reason_counts"])
+        scan_diagnosis = "未出现符合当前规则的机会" if complete else "存在未核验或拦截时段，请查看原因和时间轴"
     else:
         scan_diagnosis = f"已正常自动扫描 {len(auto_ok_rows)} 轮，产出 {total_hits} 条候选记录"
 
     summary = {
+        "coverage": observation,
         "trade_date": t_date,
         "generated_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
         "sanitized": True,

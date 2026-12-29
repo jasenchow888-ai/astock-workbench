@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import json
 import smtplib
+import ssl
+from .operations import event
 import socket
 import threading
 import time
@@ -161,7 +163,7 @@ def _mark_voided_today(
 
 def _post_json_smart(url: str, payload: dict) -> tuple[dict, str]:
     """智能发送非幂等 Webhook JSON（idempotent=False：仅可证明发前失败时允许换路，读超时/中断绝不换路二次提交）"""
-    return smart_post_json(url, payload, timeout=5.0, route_group="domestic", return_route=True, idempotent=False)
+    return smart_post_json(url, payload, timeout=5.0, route_group="notification", return_route=True, idempotent=False)
 
 
 def _build_feishu_payload(title: str, body: str, secret: str = "", keyword: str = "") -> dict:
@@ -328,14 +330,14 @@ def dispatch_external_notification(
             for mode, p in methods:
                 try:
                     if mode == "ssl":
-                        with smtplib.SMTP_SSL(host, p, timeout=12) as s:
+                        with smtplib.SMTP_SSL(host, p, timeout=8,context=ssl.create_default_context()) as s:
                             s.login(sender, auth_code)
                             submitted = True
                             s.sendmail(sender, [receiver], msg.as_string())
                     else:
                         with smtplib.SMTP(host, p, timeout=12) as s:
                             s.ehlo()
-                            s.starttls()
+                            s.starttls(context=ssl.create_default_context())
                             s.ehlo()
                             s.login(sender, auth_code)
                             submitted = True
@@ -510,6 +512,7 @@ def _deliver(alert_id, ch, title, msg):
         _SLOTS[ch].release()
     with get_conn() as c:
         c.execute("UPDATE alert_delivery SET outcome=? WHERE alert_id=? AND channel=?", (outcome,alert_id,ch))
+    event(ch,{"platform_accepted":"PLATFORM_ACCEPTED","failed":"DELIVERY_FAILED"}.get(outcome,"DELIVERY_UNKNOWN"))
     return outcome
 
 
@@ -615,6 +618,8 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 state_dirty = True
 
             # If all external channels are intentionally disabled by user -> no retry loop!
+            if threading.current_thread() is _MONITOR_THREAD and _STOP_EVENT.is_set():
+                return "cooled"
             if not enabled_channels:
                 rec["completed"] = True
                 rec["completed_at"] = now_ts
@@ -674,7 +679,12 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
         holding_codes = list(dict.fromkeys(t["code"] for t in open_trades))
         try:
-            quotes = fetch_realtime_quotes(holding_codes) if holding_codes else {}
+            from .net import _TLS
+            _TLS.holding = True
+            try:
+                quotes = fetch_realtime_quotes(holding_codes) if holding_codes else {}
+            finally:
+                _TLS.holding = False
         except Exception:
             quotes = {}
         streak_map: dict[str, int] = dict(MONITOR_STATE.get("holding_quote_fail_streak") or {})
@@ -757,6 +767,12 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                         msg = f"注意，{name}已到达+6%移动止盈启动价 {trail6:.2f} 元（现价 {price:.2f} 元），后续改按尾盘跌破5日线止盈。"
                         _emit(c, name, entity, "tp_trail6", f"{trail6:.2f}", "take_profit", "触及+6%移动止盈", msg, price)
 
+        MONITOR_STATE.update(holding_count=len(holding_codes),holding_at=now_dt.isoformat(timespec="seconds"),
+            holding_protection_degraded=holding_degraded,star_count=len(focus_items),
+            holding_duration_ms=round((time.perf_counter()-t_start)*1000,2))
+        if holding_codes and not holding_degraded:
+            MONITOR_STATE["last_valid_at"]=now_dt.isoformat(timespec="seconds")
+        event("holding","QUOTE_STALE" if holding_degraded else "PATROL",elapsed=MONITOR_STATE["holding_duration_ms"],at=now_dt,manual=force)
         if holding_jobs:
             _save_delivery_state(today_str)
             jobs = [_enqueue(*job) for job in holding_jobs]
@@ -862,14 +878,22 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
             # 3) 规则 4-A：大盘红灯或指数未确认时，静默实盘自选的接近与到价买点提醒
             if market_entry_blocked:
+                event("star","MARKET_RED" if mkt.get("level")=="red" else "MARKET_UNCONFIRMED",c,at=now_dt)
+                if (settings["schedule"].get("watch_red",False) and mkt.get("level")=="red"
+                        and not in_morning_guard and not after_buy_cutoff and session["is_open"]
+                        and not is_code_voided_today(today_str,c) and price<=buy_plan*(1+near_pct)):
+                    _emit(c,name,entity,"observe_red",f"{buy_plan:.2f}","info","星标到价 · 仅观察",
+                          f"{name} {price:.2f}，观察价 {buy_plan:.2f}。大盘红灯，禁止新开仓。",price)
                 continue
 
             # 4) 09:25-09:55 早盘保护期 & 14:50 后：不播报新买点提醒（保护期触达须在 09:55 后重新确认）
             if in_morning_guard or after_buy_cutoff:
+                event("star","WINDOW_CLOSED",c,at=now_dt)
                 continue
 
             # 5) 同代码当日去重：若动态扫描或星标当日已占位/触发，先快速跳过（最终由下方 BEGIN IMMEDIATE 原子锁裁决）
-            if c in occupied_dynamic_codes:
+            if c in occupied_dynamic_codes or is_code_voided_today(today_str,c):
+                event("star","DEDUP" if c in occupied_dynamic_codes else "VOIDED",c,at=now_dt)
                 continue
 
             if price <= buy_plan:
@@ -983,21 +1007,35 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         return {**MONITOR_STATE, "new_alerts": new_alerts}
 
 
-def start_monitor() -> dict:
+_launch_lock=threading.Lock()
+
+def start_monitor():
+    with _launch_lock:
+        return _start_monitor()
+
+def _start_monitor():
     global _MONITOR_THREAD
-    if MONITOR_STATE["running"]:
+    if _MONITOR_THREAD and _MONITOR_THREAD.is_alive():
         return dict(MONITOR_STATE)
+    MONITOR_STATE["generation"]=MONITOR_STATE.get("generation",0)+1
     _STOP_EVENT.clear()
     MONITOR_STATE["running"] = True
 
     def _loop():
         while not _STOP_EVENT.is_set():
+            started=time.monotonic()
+            MONITOR_STATE["heartbeat"]=now_beijing().isoformat(timespec="seconds")
+            poll_sec=30
             try:
+                poll_sec = max(15, int(get_settings().get("schedule", {}).get("intraday_poll_seconds", 30)))
                 evaluate_intraday_once(force=False)
             except Exception:
                 MONITOR_STATE["last_summary"] = "巡检异常，请检查账本和行情"
-            poll_sec = max(15, int(get_settings().get("schedule", {}).get("intraday_poll_seconds", 30)))
-            _STOP_EVENT.wait(poll_sec)
+                MONITOR_STATE["holding_protection_degraded"]=True
+                event("holding","FAILED")
+            delay=max(1,poll_sec-time.monotonic()+started)
+            MONITOR_STATE["next_at"]=(now_beijing()+dt.timedelta(seconds=delay)).isoformat(timespec="seconds")
+            _STOP_EVENT.wait(delay)
         MONITOR_STATE["running"] = False
 
     _MONITOR_THREAD = threading.Thread(target=_loop, daemon=True)

@@ -630,8 +630,10 @@ class IsolatedV172RegressionTest(unittest.TestCase):
         self.assertIsInstance(body["monitor_latency"]["p95_extra_delay_ms"], float)
 
         # Verify ZERO secret/webhook leakage in BOTH jsonl and summary files on disk!
-        jsonl_path = body["paths"]["jsonl"]
-        summary_path = body["paths"]["summary"]
+        self.assertNotIn("paths",body)
+        jsonl_path,summary_path=telemetry.get_telemetry_paths("2026-12-25")
+        self.assertFalse(os.path.exists(summary_path))
+        telemetry.get_daily_telemetry_summary("2026-12-25",write_snapshot=True)
         self.assertTrue(os.path.exists(jsonl_path))
         self.assertTrue(os.path.exists(summary_path))
         with open(jsonl_path, encoding="utf-8") as f1, open(summary_path, encoding="utf-8") as f2:

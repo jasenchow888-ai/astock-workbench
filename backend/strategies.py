@@ -267,6 +267,10 @@ _SHARED_MKT_CACHE: dict = {"ts": 0.0, "data": None}
 
 def update_shared_market_state(mkt: dict) -> dict:
     with _SHARED_MKT_LOCK:
+        def stamp(value):
+            return str(((value or {}).get("live_quote") or {}).get("time",""))
+        if stamp(mkt) and stamp(mkt)<stamp(_SHARED_MKT_CACHE.get("data")):
+            return _SHARED_MKT_CACHE["data"]
         _SHARED_MKT_CACHE["ts"] = __import__("time").time()
         _SHARED_MKT_CACHE["data"] = mkt
     return mkt

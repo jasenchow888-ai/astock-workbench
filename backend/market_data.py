@@ -272,6 +272,19 @@ DEMO_STOCKS = [
 _DEMO_MAP = {s["code"]: s for s in DEMO_STOCKS}
 
 
+def valid_snapshot(url,body):
+    requested=set(url.split("q=")[-1].split(","))
+    for line in body.splitlines():
+        symbol,sep,raw=line.partition('="')
+        fields=raw.split("~")
+        if not sep or symbol[2:] not in requested or len(fields)<46 or fields[2]!=symbol[-6:]:
+            continue
+        ts=parse_quote_timestamp_bj(fields[30])
+        if ts and ts.date()==now_beijing().date() and (now_beijing().hour>=15 or -15<=(now_beijing()-ts).total_seconds()<=60):
+            return True
+    return False
+
+
 def _http_get(
     url: str,
     timeout: float = 8.0,
@@ -282,6 +295,7 @@ def _http_get(
     return smart_get(
         url,
         headers={"Referer": referer},
+        validator=(lambda body:valid_snapshot(url,body)) if "qt.gtimg.cn/q=" in url else None,
         timeout=timeout,
         encoding=encoding,
         route_group=route_group,
@@ -1260,7 +1274,7 @@ def fetch_tencent_daily_bars(
     return []
 
 
-def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
+def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[str, dict]:
     """批量拉取腾讯实时行情快照（一次 HTTP 查 40~60 只股票，毫秒级、极稳定）"""
     if not codes:
         return {}
@@ -1272,7 +1286,7 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
         syms = [f"{get_code_exchange(c)}{c}" for c in chunk]
         url = "https://qt.gtimg.cn/q=" + ",".join(syms)
         try:
-            txt = _http_get(url, timeout=4.5, encoding="gbk")
+            txt = _http_get(url, timeout=4.5, encoding="gbk",route_group=route_group)
             for line in txt.strip().splitlines():
                 if '="' not in line:
                     continue
@@ -1314,6 +1328,8 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
                     "turnover": turnover,
                     "v_ratio": v_ratio,
                     "float_shares": float_shares,
+                    "bid1": _parse_optional_float(parts[9]),
+                    "ask1": _parse_optional_float(parts[19]),
                     "outer_vol": int(out_vol),
                     "inner_vol": int(in_vol),
                     "vwap": vwap,
@@ -2029,6 +2045,8 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
                     "pe_ttm": round(pe_ttm, 2) if pe_ttm is not None else None,
                     "float_cap_yi": round(fcap_yi, 2) if fcap_yi is not None else None,
                     "mkt_cap_yi": round(mcap_yi, 2) if mcap_yi is not None else None,
+                    "bid1": _parse_optional_float(parts[9]),
+                    "ask1": _parse_optional_float(parts[19]),
                     "outer_vol": int(out_vol),
                     "inner_vol": int(in_vol),
                     "vwap": vwap,

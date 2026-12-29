@@ -4,6 +4,10 @@
   或直接双击【启动炒股工作台.bat】
 """
 import argparse
+import asyncio
+import uuid
+import sqlite3
+from backend import net, operations
 import json
 from backend.storage import store, TEST, MUTEX, atomic
 from backend import windows, db
@@ -110,16 +114,19 @@ async def _no_store_api_cache(request: Request, call_next):
                 return JSONResponse({"detail":"仅限本机使用"}, 403)
             if request.headers.get("origin", str(request.base_url).rstrip("/")) != str(request.base_url).rstrip("/"):
                 return JSONResponse({"detail":"禁止跨站请求"}, 403)
-        if not path.startswith("/api/storage") and (not TEST or store.lock):
+        if path not in ("/api/healthz","/api/live-status") and not path.startswith("/api/storage") and (not TEST or store.lock):
             if store.active:
                 try:
-                    store.verify()
+                    await asyncio.to_thread(store.verify)
+                except sqlite3.OperationalError:
+                    return JSONResponse({"detail":"账本忙或离线，请稍后重试"},503)
                 except Exception:
                     store.active = False
                     store.problem = "账本不可用，请退出并重新验证"
             if not store.active:
                 return JSONResponse({"detail":"账本未就绪，请刷新进入恢复页面"}, 503)
     resp = await call_next(request)
+    operations.audit_action(path,request.method,resp.status_code<400)
     path = request.url.path
     if path == "/" or path.startswith("/api/") or path.startswith("/static/"):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -150,6 +157,9 @@ def _on_startup():
         return
     if TEST:
         return
+    net.observe(lambda reason,group: operations.event(group,reason))
+    operations.event("app","START")
+    threading.Thread(target=_publish_loop,daemon=True,name="status-publisher").start()
     try:
         record_lifecycle_event("startup", detail="AStockWorkbench v1.7.3 started")
     except Exception:
@@ -301,13 +311,58 @@ def api_overview():
     }
 
 
+_instance=uuid.uuid4().hex
+_started=now_beijing().isoformat(timespec="seconds")
+_heartbeat=None
+_status={}
+_last_status=0
+
+@app.on_event("startup")
+async def start_pulse():
+    async def pulse():
+        global _heartbeat
+        while True:
+            _heartbeat=now_beijing().isoformat(timespec="seconds")
+            await asyncio.sleep(2)
+    app.state.pulse=asyncio.create_task(pulse())
+
+@app.get("/api/healthz")
+async def healthz():
+    return dict(instance=_instance,version=app.version,started=_started,heartbeat=_heartbeat,ready=store.active)
+
+def _publish_loop():
+    global _status,_last_status
+    while store.active:
+        try:
+            snapshot=_read_status()
+            _status=snapshot
+            _last_status=time.monotonic()
+            if snapshot["discovery"]["enabled"] and not snapshot["discovery"]["thread_alive"]:
+                start_scanner()
+            if snapshot["monitor_state"]["running"] and not snapshot["monitor_state"]["thread_alive"]:
+                start_monitor()
+        except Exception:
+            operations.event("health","LOCAL_API_ERROR")
+        time.sleep(4)
+
 @app.get("/api/live-status")
-def api_live_status():
+async def api_live_status():
+    if TEST and not _status:
+        return _read_status()
+    if not store.active or not _status:
+        raise HTTPException(503,"账本未就绪或状态尚未发布")
+    age=round(time.monotonic()-_last_status,1)
+    if age>15:
+        raise HTTPException(503,"状态缓存超时，后台进程可达")
+    return dict(_status,status_age_sec=age)
+
+def _read_status():
     """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
         "version": "1.7.3",
+        "instance":_instance,
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market_display(market,now_bj),
         "monitor_state": get_monitor_state(),
@@ -776,7 +831,27 @@ def api_discovery_dismiss(signal_id: str):
 @app.get("/api/telemetry/daily")
 def api_telemetry_daily(trade_date: str | None = Query(default=None)):
     """只读脱敏全天工程遥测汇总（零密钥、零账本、零持仓明细），收盘可直接核验全天轮次/覆盖率/严宽组/持仓P95"""
-    return get_daily_telemetry_summary(trade_date=trade_date, write_snapshot=True)
+    try:
+        result=get_daily_telemetry_summary(trade_date=trade_date,write_snapshot=False)
+    except ValueError:
+        raise HTTPException(400,"日期无效")
+    result.pop("paths",None)
+    return result
+
+@app.get("/api/operations")
+def operation_log(day:str="",source:str="",symbol:str="",severity:str="",reason:str="",page:int=0):
+    day=day or now_beijing().date().isoformat()
+    summary=api_telemetry_daily(day)
+    return dict(day=day,events=operations.records(day,source,symbol,severity,reason,page),
+                labels=operations.LABELS,summary=summary,lost=operations.lost)
+
+@app.get("/api/diagnostics")
+def export_diagnostics(day:str=""):
+    day=day or now_beijing().date().isoformat()
+    summary=api_telemetry_daily(day)
+    data=dict(version=app.version,timezone="Asia/Shanghai",summary=summary,
+              timeline=operations.records(day,export=True),lost=operations.lost)
+    return JSONResponse(data,headers={"Content-Disposition":f'attachment; filename="diagnostic-{summary["trade_date"]}.json"'})
 
 
 @app.get("/api/alerts")
@@ -1082,9 +1157,11 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true", help="启动时不自动打开浏览器")
     args = parser.parse_args()
+    net.local_bypass()
 
     if args.host not in ("127.0.0.1", "localhost"):
         parser.error("仅允许本机启动")
+    args.host="127.0.0.1"
     url = f"http://{args.host}:{args.port}"
     try:
         store.acquire()

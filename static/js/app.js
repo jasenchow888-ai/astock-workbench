@@ -267,6 +267,10 @@ function switchPage(page) {
   document.querySelectorAll(".page-view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `page-${page}`);
   });
+  if (page==="operations") {
+    $("topPageTitle").textContent="运行与操作日志";
+    workbenchLog.open();
+  }
   if (page === "dashboard") loadOverview();
   if (page === "screener") loadScreenerPage();
   if (page === "chart") {
@@ -3059,13 +3063,38 @@ async function pollAlertsQuietly() {
 }
 
 
+let liveRequest, liveTimer, lastLocal = "";
 async function pollLiveStatus(forceVisible = false) {
+  if (liveRequest) return;
+  liveRequest = new AbortController();
+  const timer = setTimeout(()=>liveRequest.abort(),5500);
+  try { await queryLive(forceVisible, liveRequest.signal); }
+  finally {
+    clearTimeout(timer);
+    clearTimeout(liveTimer);
+    liveRequest = null;
+    liveTimer = setTimeout(()=>pollLiveStatus(),Math.min(60000,15000*2**Math.min(2,_liveFailCount)));
+  }
+}
+async function queryLive(forceVisible, signal) {
   if (!forceVisible && document.hidden) return;
   let res = null;
   try {
-    res = await api("/api/live-status");
+    res = await api("/api/live-status",{signal});
+    if (!res.market || !res.discovery) throw new SyntaxError("状态缺少字段");
+    if (res.instance && window.liveInstance && res.instance!==window.liveInstance) {
+      _lastKnownAlertId=null;
+      toast("已连接新进程，请核对当前账本");
+    }
+    window.liveInstance=res.instance;
+    lastLocal=res.server_time;
+    $("backendPulse").textContent="本地 v"+res.version+" · "+lastLocal;
+    workbenchLog.show(res);
   } catch (err) {
     _liveFailCount += 1;
+    const kind = signal.aborted ? "本地超时" : err instanceof SyntaxError ? "JSON 解析失败" :
+      err.isNetwork ? "浏览器连接失败" : err.status===404 ? "404 接口版本不符" : "HTTP "+err.status;
+    $("backendPulse").textContent=kind+" · 上次连接 "+(lastLocal||"未知");
     const badge = $("topMarketBadge");
     if (err.isNetwork) {
       if (_liveFailCount >= 2 && badge) {
@@ -3126,11 +3155,12 @@ async function boot() {
   } catch (err) {
     setDiscoveryUnknown("加载本地配置失败：" + err.message);
   }
+  pollLiveStatus(true);
   await pollAlertsQuietly();
   await loadOverview();
-  await pollLiveStatus(true);
   setInterval(pollAlertsQuietly, 12000);
-  setInterval(() => pollLiveStatus(false), 15000);
+  window.addEventListener("online",()=>pollLiveStatus(true));
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden) pollLiveStatus(true);});
 }
 
 boot();

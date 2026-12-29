@@ -1,8 +1,9 @@
-"""全软件智能双通路网络引擎（兼容开梯子规则/全局/TUN模式 与 断开梯子纯直连）
-- 国内通道（A股行情/K线/五档/公告/季报/飞书/钉钉）：默认直连优先，直连不通自动切换系统代理；
-- 海外/AI通道（ChatGPT/Gemini）：默认系统代理优先，不通自动回退直连（DeepSeek/通义千问/Kimi等国内AI自动走国内通道）；
-- 自动记忆当前可用通路（有效期 5 分钟），一旦用户开关梯子导致当前通路失效，立即无感切回另一条通路。
-"""
+"""Host-scoped routes. Preferences never include request URLs or proxy credentials."""
+
+import os
+import random
+import math
+from email.utils import parsedate_to_datetime
 import http.client
 import json
 import socket
@@ -18,7 +19,36 @@ except Exception:
     _requests_mod = None
 
 _DIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-_PROXY_OPENER = urllib.request.build_opener()
+_PROXY_OPENER = None  # compatibility for isolated transport fakes
+_generation = 0
+_signature = None
+_gate = threading.Lock()
+_capacity = {}
+_observer = None
+
+
+def observe(callback):
+    global _observer
+    _observer = callback
+
+
+def _event(reason, group):
+    if _observer:
+        try:
+            _observer(reason, group)
+        except Exception:
+            pass
+
+
+def local_bypass():
+    for key in ("no_proxy", "NO_PROXY"):
+        previous = os.environ.get(key, "")
+        os.environ[key] = ",".join(
+            dict.fromkeys(
+                filter(None, [*previous.split(","), "localhost", "127.0.0.1", "::1"])
+            )
+        )
+
 
 _PREF_LOCK = threading.Lock()
 # route_group -> (preferred_route_name, updated_timestamp)
@@ -57,7 +87,9 @@ class RateLimitError(RuntimeError):
     def __init__(self, host: str, retry_after: float, message: str = ""):
         self.host = host
         self.retry_after = retry_after
-        super().__init__(message or f"上游主机 {host} 触发限流(429)，退避 {int(retry_after)} 秒")
+        super().__init__(
+            message or f"上游主机 {host} 触发限流(429)，退避 {int(retry_after)} 秒"
+        )
 
 
 def _extract_host(url: str) -> str:
@@ -71,67 +103,115 @@ def get_host_backoff_remaining(url_or_host: str, route_group: str = "scanner") -
     host = _extract_host(url_or_host) if "://" in url_or_host else url_or_host.lower()
     with _BACKOFF_LOCK:
         until = _HOST_BACKOFF_UNTIL.get((route_group, host), 0.0)
-    return max(0.0, until - time.time())
+    return max(0.0, until - time.monotonic())
 
 
-def record_host_429(url_or_host: str, route_group: str = "scanner", retry_after_header: str | None = None) -> float:
+def record_host_429(
+    url_or_host: str,
+    route_group: str = "scanner",
+    retry_after_header: str | None = None,
+) -> float:
     host = _extract_host(url_or_host) if "://" in url_or_host else url_or_host.lower()
     parsed_ra: float | None = None
     if retry_after_header:
         try:
             parsed_ra = float(str(retry_after_header).strip())
         except Exception:
-            parsed_ra = None
+            try:
+                parsed_ra = (
+                    parsedate_to_datetime(str(retry_after_header)).timestamp()
+                    - time.time()
+                )
+            except (TypeError, ValueError, OverflowError):
+                parsed_ra = None
     with _BACKOFF_LOCK:
         key = (route_group, host)
         streak = _HOST_429_STREAK.get(key, 0) + 1
         _HOST_429_STREAK[key] = streak
-        if parsed_ra is not None and parsed_ra > 0:
-            delay = min(300.0, max(5.0, parsed_ra))
+        if parsed_ra is not None and math.isfinite(parsed_ra) and parsed_ra > 0:
+            delay = max(5.0, parsed_ra)
         else:
-            delay = [30.0, 60.0, 180.0][min(streak - 1, 2)]
-        _HOST_BACKOFF_UNTIL[key] = time.time() + delay
+            delay = min(600, 30 * 2 ** min(streak - 1, 5)) + random.uniform(0, 5)
+        _HOST_BACKOFF_UNTIL[key] = max(
+            _HOST_BACKOFF_UNTIL.get(key, 0), time.monotonic() + delay
+        )
+    _event("RATE_LIMIT", route_group)
     return delay
 
 
-def reset_host_backoff(url_or_host: str | None = None, route_group: str | None = None) -> None:
+def reset_host_backoff(
+    url_or_host: str | None = None, route_group: str | None = None
+) -> None:
     with _BACKOFF_LOCK:
         if url_or_host is None and route_group is None:
             _HOST_BACKOFF_UNTIL.clear()
             _HOST_429_STREAK.clear()
             return
-        host = _extract_host(url_or_host) if (url_or_host and "://" in url_or_host) else (url_or_host or "").lower()
+        host = (
+            _extract_host(url_or_host)
+            if (url_or_host and "://" in url_or_host)
+            else (url_or_host or "").lower()
+        )
         for k in list(_HOST_BACKOFF_UNTIL.keys()):
-            if (route_group is None or k[0] == route_group) and (not host or k[1] == host):
+            if (route_group is None or k[0] == route_group) and (
+                not host or k[1] == host
+            ):
                 _HOST_BACKOFF_UNTIL.pop(k, None)
                 _HOST_429_STREAK.pop(k, None)
 
 
-def get_route_diagnostics() -> dict:
-    now = time.time()
-    with _PREF_LOCK:
-        prefs = {k: {"route": v[0], "age_sec": round(now - v[1], 1)} for k, v in _ROUTE_PREF.items()}
+def get_route_diagnostics():
     with _BACKOFF_LOCK:
-        backoffs = {
-            f"{rg}:{h}": round(until - now, 1)
-            for (rg, h), until in _HOST_BACKOFF_UNTIL.items()
-            if until > now
-        }
-    return {"route_prefs": prefs, "active_429_backoffs": backoffs}
+        busy = sum(t > time.monotonic() for t in _HOST_BACKOFF_UNTIL.values())
+    return dict(generation=_generation, active_cooldowns=busy)
 
 
-def _get_requests_session(use_proxy: bool):
-    if _requests_mod is None:
-        return None
-    attr = "proxy_sess" if use_proxy else "direct_sess"
-    sess = getattr(_TLS, attr, None)
-    if sess is None:
-        sess = _requests_mod.Session()
-        if not use_proxy:
-            sess.trust_env = False
-            sess.proxies = {"http": None, "https": None}
-        setattr(_TLS, attr, sess)
-    return sess
+def _expire_sessions():
+    global _generation
+    with _PREF_LOCK:
+        _generation += 1
+        _ROUTE_PREF.clear()
+
+
+def _configuration():
+    global _signature
+    proxies = urllib.request.getproxies()
+    try:
+        interfaces = tuple(socket.if_nameindex())
+    except (AttributeError, OSError):
+        interfaces = ()
+    sig = (
+        tuple(sorted(proxies.items())),
+        interfaces,
+        os.getenv("REQUESTS_CA_BUNDLE"),
+        os.getenv("CURL_CA_BUNDLE"),
+    )
+    with _gate:
+        changed = sig != _signature
+        if changed:
+            _signature = sig
+            _expire_sessions()
+    if changed:
+        _event("PROXY_CHANGED", "network")
+    return proxies
+
+
+def _session(group, route, opener):
+    if getattr(_TLS, "generation", None) != _generation:
+        for session in getattr(_TLS, "sessions", {}).values():
+            session.close()
+        _TLS.generation = _generation
+        _TLS.sessions = {}
+    key = group, route
+    if key not in _TLS.sessions:
+        s = _requests_mod.Session()
+        s.trust_env = False
+        s.proxies = getattr(opener, "mapped_proxies", {})
+        s.verify = (
+            os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or True
+        )
+        _TLS.sessions[key] = s
+    return _TLS.sessions[key]
 
 
 def detect_ai_route_group(url: str) -> str:
@@ -142,104 +222,150 @@ def detect_ai_route_group(url: str) -> str:
     return "overseas"
 
 
-def _get_ordered_routes(route_group: str) -> list[tuple[str, urllib.request.OpenerDirector]]:
-    default_first = "直连" if route_group in DOMESTIC_ROUTE_GROUPS else "系统代理"
+def _has_system_proxy():
+    return any(urllib.request.getproxies().get(k) for k in ("http", "https", "all"))
+
+
+def _get_ordered_routes(group, url):
+    mapping = _configuration()
+    target = urllib.parse.urlsplit(url)
+    host = target.hostname or ""
+    direct = ("直连", _DIRECT_OPENER)
+    proxy = mapping.get(target.scheme) or mapping.get("all")
+    if (
+        not proxy
+        or host in ("localhost", "::1", "127.0.0.1")
+        or urllib.request.proxy_bypass(host)
+        or urllib.request.proxy_bypass(target.netloc)
+    ):
+        return [direct]
+    mapped = {target.scheme: proxy}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(mapped))
+    opener.mapped_proxies = mapped
+    routes = [direct, ("系统代理", opener)]
+    if group == "overseas":
+        routes.reverse()
     with _PREF_LOCK:
-        pref = _ROUTE_PREF.get(route_group)
-        if pref and (time.time() - pref[1]) < 300.0:
-            first = pref[0]
-        else:
-            first = default_first
-    if first == "直连":
-        return [("直连", _DIRECT_OPENER), ("系统代理", _PROXY_OPENER)]
-    return [("系统代理", _PROXY_OPENER), ("直连", _DIRECT_OPENER)]
+        pref = _ROUTE_PREF.get((group, host, _generation))
+        if pref and time.monotonic() - pref[1] < 300 and pref[0] != routes[0][0]:
+            routes.reverse()
+    return routes
 
 
-def _remember_route(route_group: str, route_name: str, is_fallback: bool = False) -> None:
-    """仅当主通路连续失败 3 次且备用通路成功时才切换记忆路由，防止偶发抖动误切代理；
-    scanner 与 domestic 独立记账，扫描限流绝不污染持仓/推送路由。"""
+def _remember_route(key, route):
     with _PREF_LOCK:
-        if not is_fallback:
-            _FAIL_STREAK[route_group] = 0
-            _ROUTE_PREF[route_group] = (route_name, time.time())
-        else:
-            streak = _FAIL_STREAK.get(route_group, 0) + 1
-            _FAIL_STREAK[route_group] = streak
-            if streak >= 3:
-                _ROUTE_PREF[route_group] = (route_name, time.time())
-                _FAIL_STREAK[route_group] = 0
+        old = _ROUTE_PREF.get(key)
+        if not old or old[0] != route or time.monotonic() - old[1] >= 300:
+            _ROUTE_PREF[key] = (route, time.monotonic())
 
 
-def _has_system_proxy() -> bool:
-    try:
-        return bool(urllib.request.getproxies())
-    except Exception:
-        return False
+def _check_limit(host, group):
+    # Independent reservations protect risk polling. A real upstream 429 applies to all lanes.
+    rem = max(get_host_backoff_remaining(host, g) for g in (group, "upstream"))
+    if rem:
+        raise RateLimitError(host, rem)
+
+
+def _limited(host, group, headers):
+    delay = record_host_429(host, group, (headers or {}).get("Retry-After"))
+    record_host_429(host, "upstream", str(delay))
+    return RateLimitError(host, delay)
+
+
+def _remaining(end):
+    left = end - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("请求预算已用尽")
+    return left
 
 
 def smart_get(
-    url: str,
+    url,
     *,
-    headers: dict | None = None,
-    timeout: float = 6.0,
-    encoding: str = "utf-8",
-    route_group: str = "domestic",
-) -> str:
-    """智能双通路 GET：自动兼容开/关梯子；支持 Keep-Alive 复用、按源 429 退避与 scanner/domestic 路由隔离"""
+    headers=None,
+    timeout=6.0,
+    encoding="utf-8",
+    route_group="domestic",
+    validator=None,
+):
     host = _extract_host(url)
-    if route_group == "scanner":
-        rem = get_host_backoff_remaining(host, route_group="scanner")
-        if rem > 0:
-            raise RateLimitError(host, rem)
-
-    hdrs = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        **(headers or {}),
-    }
-    routes = _get_ordered_routes(route_group)
-    if not _has_system_proxy():
-        routes = [("直连", _DIRECT_OPENER)]
-
-    last_err = None
-    for idx, (rname, opener) in enumerate(routes):
-        t = timeout if idx == 0 else max(timeout, 7.0)
-        try:
-            sess = _get_requests_session(use_proxy=(rname != "直连"))
-            if sess is not None:
-                resp = sess.get(url, headers=hdrs, timeout=t)
-                if resp.status_code == 429:
-                    ra = resp.headers.get("Retry-After")
-                    delay = record_host_429(host, route_group=route_group, retry_after_header=ra)
-                    raise RateLimitError(host, delay)
-                if resp.status_code >= 400:
-                    if resp.status_code in (502, 503, 504) and idx + 1 < len(routes):
-                        last_err = RuntimeError(f"HTTP {resp.status_code}")
-                        continue
-                    resp.raise_for_status()
-                raw = resp.content
-            else:
-                req = urllib.request.Request(url, headers=hdrs, method="GET")
-                with opener.open(req, timeout=t) as resp:
-                    raw = resp.read()
-            _remember_route(route_group, rname, is_fallback=(idx > 0))
-            if route_group == "scanner":
-                reset_host_backoff(host, route_group="scanner")
-            return raw.decode(encoding, errors="ignore")
-        except RateLimitError:
-            # Never dodge HTTP 429 by hopping onto VPN proxy! Respect rate limit cleanly.
-            raise
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                ra = e.headers.get("Retry-After") if e.headers else None
-                delay = record_host_429(host, route_group=route_group, retry_after_header=ra)
-                raise RateLimitError(host, delay)
-            if e.code in (502, 503, 504) and idx + 1 < len(routes):
-                last_err = e
-                continue
-            raise
-        except Exception as e:
-            last_err = e
-    raise last_err or RuntimeError("网络请求失败")
+    if getattr(_TLS, "holding", False):
+        route_group = "holding"
+    deadline = time.monotonic() + timeout
+    routes = _get_ordered_routes(route_group, url)
+    with _gate:
+        lane = "risk" if route_group == "holding" else "shared"
+        slot = _capacity.setdefault(
+            (host, lane), threading.BoundedSemaphore(2 if lane == "risk" else 5)
+        )
+    if not slot.acquire(timeout=_remaining(deadline)):
+        raise TimeoutError("上游并发预算不足")
+    hdrs = {"User-Agent": "Mozilla/5.0 AStockWorkbench/1.8", **(headers or {})}
+    try:
+        for i, (name, opener) in enumerate(routes):
+            _check_limit(host, route_group)
+            key = route_group, host, _generation
+            t = _remaining(deadline) / (len(routes) - i)
+            try:
+                if _requests_mod is not None:
+                    with _session(route_group, name, opener).get(
+                        url,
+                        headers=hdrs,
+                        timeout=(min(t, 2), t),
+                        stream=True,
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status_code == 429:
+                            raise _limited(host, route_group, response.headers)
+                        if not 200 <= response.status_code < 300:
+                            raise urllib.error.HTTPError(
+                                url,
+                                response.status_code,
+                                "HTTP",
+                                response.headers,
+                                None,
+                            )
+                        parts = []
+                        for chunk in response.iter_content(65536):
+                            _remaining(deadline)
+                            parts.append(chunk)
+                        raw = b"".join(parts)
+                else:
+                    req = urllib.request.Request(url, headers=hdrs)
+                    with opener.open(req, timeout=t) as response:
+                        raw = response.read()
+                _remaining(deadline)
+                body = raw.decode(encoding, errors="replace").strip()
+                if (
+                    not body
+                    or body.startswith("<")
+                    or (validator and not validator(body))
+                ):
+                    raise ValueError("响应校验失败")
+                if validator:
+                    _remember_route(key, name)
+                return body
+            except RateLimitError:
+                raise
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    raise _limited(host, route_group, e.headers)
+                if e.code not in (502, 503, 504):
+                    raise RuntimeError(f"HTTP {e.code}") from None
+                error = "UPSTREAM_HTTP"
+            except ValueError:
+                error = "INVALID_RESPONSE"
+            except Exception as exc:
+                error = (
+                    "TIMEOUT"
+                    if "timeout" in type(exc).__name__.lower()
+                    else "NETWORK_ERROR"
+                )
+                _expire_sessions()
+            _event(error, route_group)
+        raise RuntimeError(error)
+    finally:
+        slot.release()
 
 
 class AmbiguousDeliveryError(RuntimeError):
@@ -256,10 +382,30 @@ def _is_provably_pre_send_error(exc: Exception) -> bool:
         reason = getattr(exc, "reason", None)
         if isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
             return True
-        if isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError, http.client.HTTPException)):
+        if isinstance(
+            reason,
+            (
+                TimeoutError,
+                socket.timeout,
+                ConnectionResetError,
+                BrokenPipeError,
+                http.client.HTTPException,
+            ),
+        ):
             return False
         low = str(reason or exc).lower()
-        if any(tok in low for tok in ("connection refused", "10061", "name or service not known", "nodename nor servname", "getaddrinfo failed", "cannot connect to proxy", "proxyerror")):
+        if any(
+            tok in low
+            for tok in (
+                "connection refused",
+                "10061",
+                "name or service not known",
+                "nodename nor servname",
+                "getaddrinfo failed",
+                "cannot connect to proxy",
+                "proxyerror",
+            )
+        ):
             return True
         return False
     return False
@@ -287,44 +433,37 @@ def smart_post_json(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AStockWorkbench/1.7",
         **(headers or {}),
     }
-    routes = _get_ordered_routes(route_group)
-    if not _has_system_proxy():
-        routes = [("直连", _DIRECT_OPENER)]
-
+    deadline = time.monotonic() + timeout
+    host = _extract_host(url)
+    routes = _get_ordered_routes(route_group, url)
     last_err = None
     for idx, (rname, opener) in enumerate(routes):
-        t = timeout if idx == 0 else max(timeout, 10.0)
+        _check_limit(host, route_group)
+        t = _remaining(deadline) / (len(routes) - idx)
         try:
-            req = urllib.request.Request(url, data=raw_bytes, headers=hdrs, method="POST")
+            req = urllib.request.Request(
+                url, data=raw_bytes, headers=hdrs, method="POST"
+            )
             with opener.open(req, timeout=t) as resp:
                 body = resp.read().decode("utf-8", errors="ignore")
-            _remember_route(route_group, rname)
+            _remaining(deadline)
             try:
                 parsed = json.loads(body)
             except Exception:
-                parsed = {"_raw": body}
+                raise AmbiguousDeliveryError("响应格式未知") from None
             return (parsed, rname) if return_route else parsed
         except urllib.error.HTTPError as e:
-            body = ""
-            try:
-                body = e.read().decode("utf-8", errors="ignore")
-            except Exception:
-                pass
-            if e.code in (502, 503, 504):
-                if not idempotent:
-                    raise AmbiguousDeliveryError(f"非幂等通知返回 HTTP {e.code}（结果未知，禁止换路重发）：{body[:160]}") from e
-                if idx + 1 < len(routes):
-                    last_err = RuntimeError(f"HTTP {e.code} {e.reason}: {body[:160]}")
-                    continue
-            try:
-                parsed = json.loads(body)
-                return (parsed, rname) if return_route else parsed
-            except Exception:
-                raise RuntimeError(f"HTTP {e.code} {e.reason}: {body[:200]}")
+            if e.code == 429:
+                raise _limited(host, route_group, e.headers)
+            if e.code in (502, 503, 504) and not idempotent:
+                raise AmbiguousDeliveryError(f"HTTP {e.code}，投递结果未知") from None
+            if e.code in (502, 503, 504) and idx + 1 < len(routes):
+                continue
+            raise RuntimeError(f"HTTP {e.code}") from None
         except Exception as e:
             if (not idempotent) and (not _is_provably_pre_send_error(e)):
-                raise AmbiguousDeliveryError(f"非幂等通知发送后读响应异常/超时（结果未知，禁止换路重发）：{e}") from e
-            last_err = e
+                raise AmbiguousDeliveryError("投递结果未知，禁止重发") from None
+            last_err = RuntimeError("连接未建立")
             if idx + 1 < len(routes):
                 continue
     raise last_err or RuntimeError("网络请求失败")
