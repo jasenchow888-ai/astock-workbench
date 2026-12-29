@@ -14,6 +14,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from tests import isolation
 import app as main_app
 from backend import db, intraday_scanner, market_data, monitor, net, strategies
 
@@ -259,12 +260,12 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         # /openapi.json version == 1.7.1
         oa_st, oa_body = _asgi_request(main_app.app, "GET", "/openapi.json")
         self.assertEqual(oa_st, 200)
-        self.assertEqual(oa_body["info"]["version"], "1.7.2")
+        self.assertEqual(oa_body["info"]["version"], "1.8.0")
 
         # /api/live-status MUST return 200 with ZERO outbound HTTP calls!
         ls_st, body = _asgi_request(main_app.app, "GET", "/api/live-status")
         self.assertEqual(ls_st, 200)
-        self.assertEqual(body["version"], "1.7.2")
+        self.assertEqual(body["version"], "1.8.0")
         self.assertIn("market", body)
         self.assertIn("discovery", body)
         self.assertFalse(body["discovery"]["push_live_enabled"])
@@ -719,7 +720,9 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         self.assertEqual(len(send_calls), 1)
         tot_reserved, _ = db.get_active_reserved_cash("2026-12-25")
         self.assertLessEqual(tot_reserved, 3000.0)
-        self.assertAlmostEqual(tot_reserved, 1805.02, places=2)
+        # v1.8 holds the cap (18.18), not just the last ask (18.00).
+        self.assertAlmostEqual(tot_reserved, 1823.02, places=2)
+        self.assertGreater(tot_reserved,1805.02)
 
         # Release winner's cash -> standby candidate now passes on re-eval!
         winner = next(r for r in results if r["status"] == "sent")

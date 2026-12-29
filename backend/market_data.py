@@ -1,5 +1,5 @@
 """行情、财报缓存与公告数据引擎
-优先复用本地日线 CSV（支持自动读取同级 astock-monitor-v2/data/）；
+优先复用绑定数据目录中的本地日线 CSV；
 盘中实时行情和分时直连腾讯免费接口（qt.gtimg.cn / web.ifzq.gtimg.cn），无需复杂依赖；
 在尚未下载全市场日线前，提供清晰的内置演示行情，确保首次打开即可体验完整 K 线、选股与计算器。
 """
@@ -25,7 +25,8 @@ from backend.db import (
     save_settings,
     set_meta,
 )
-from backend.net import RateLimitError, smart_get
+from backend.net import RateLimitError, smart_get, _TLS
+from backend.storage import TEST, store
 
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -271,6 +272,19 @@ DEMO_STOCKS = [
 _DEMO_MAP = {s["code"]: s for s in DEMO_STOCKS}
 
 
+def valid_snapshot(url,body):
+    requested=set(url.split("q=")[-1].split(","))
+    for line in body.splitlines():
+        symbol,sep,raw=line.partition('="')
+        fields=raw.split("~")
+        if not sep or symbol[2:] not in requested or len(fields)<46 or fields[2]!=symbol[-6:]:
+            continue
+        ts=parse_quote_timestamp_bj(fields[30])
+        if ts and ts.date()==now_beijing().date() and (now_beijing().hour>=15 or -15<=(now_beijing()-ts).total_seconds()<=60):
+            return True
+    return False
+
+
 def _http_get(
     url: str,
     timeout: float = 8.0,
@@ -281,6 +295,7 @@ def _http_get(
     return smart_get(
         url,
         headers={"Referer": referer},
+        validator=(lambda body:valid_snapshot(url,body)) if "qt.gtimg.cn/q=" in url else None,
         timeout=timeout,
         encoding=encoding,
         route_group=route_group,
@@ -303,33 +318,12 @@ def _is_mainboard_ashare(code: str) -> bool:
 
 
 def _find_v2_dirs() -> list[str]:
-    candidates = []
-    p1 = os.path.dirname(BASE_DIR)
-    p2 = os.path.dirname(p1)
-    for parent in (p1, p2):
-        for sub in ("astock-monitor-v2", "astock-monitor-v2-main", os.path.join("astock-monitor-v2-main", "astock-monitor-v2-main")):
-            d = os.path.join(parent, sub)
-            if os.path.isdir(d):
-                candidates.append(d)
-    return candidates
+    # Legacy compatibility for test fixtures. External data requires explicit import.
+    return []
 
 
 def resolve_data_dir() -> tuple[str, bool]:
-    """返回 (日线CSV目录, 是否存在真实本地日线数据)"""
-    os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
-    if glob.glob(os.path.join(LOCAL_DATA_DIR, "*.csv")):
-        return LOCAL_DATA_DIR, True
-
-    cfg_dir = (get_settings().get("data", {}).get("v2_data_dir") or "").strip()
-    if cfg_dir and os.path.isdir(cfg_dir) and glob.glob(os.path.join(cfg_dir, "*.csv")):
-        return cfg_dir, True
-
-    for v2_root in _find_v2_dirs():
-        d = os.path.join(v2_root, "data")
-        if os.path.isdir(d) and glob.glob(os.path.join(d, "*.csv")):
-            return d, True
-
-    return LOCAL_DATA_DIR, False
+    return LOCAL_DATA_DIR, bool(glob.glob(os.path.join(LOCAL_DATA_DIR, "*.csv")))
 
 
 def is_demo_mode() -> bool:
@@ -704,7 +698,6 @@ def load_index_bars_with_status(
     source = "none"
     for p in (
         INDEX_CSV,
-        os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "sh000001.csv"),
     ):
         if os.path.exists(p):
             cand = _read_csv_bars(p)
@@ -964,7 +957,6 @@ def load_universe_map() -> dict[str, dict]:
     out = {}
     for p in (
         UNIVERSE_CSV,
-        os.path.join(os.path.dirname(BASE_DIR), "astock-monitor-v2", "universe.csv"),
     ):
         if os.path.exists(p):
             with open(p, "r", encoding="utf-8", errors="ignore") as f:
@@ -1080,7 +1072,10 @@ def _save_float_shares_updates(updates: dict[str, float]) -> None:
                 changed = True
         if not changed and os.path.exists(FLOAT_SHARES_CSV):
             return
-        os.makedirs(STORAGE_DIR, exist_ok=True)
+        if not TEST:
+            store.verify()
+        else:
+            os.makedirs(STORAGE_DIR, exist_ok=True)
         with open(FLOAT_SHARES_CSV, "w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=["code", "float_shares"])
             w.writeheader()
@@ -1121,7 +1116,7 @@ def fetch_batch_real_turnovers(codes: list[str], progress_cb=None) -> dict[str, 
                     continue
                 body = line.split('="', 1)[1].rstrip('";')
                 parts = body.split("~")
-                if len(parts) < 46:
+                if len(parts) < 46 or parts[2] not in chunk:
                     continue
                 code = str(parts[2]).zfill(6)
                 price = _parse_optional_float(parts[3]) or 0.0
@@ -1161,6 +1156,12 @@ def fetch_batch_real_turnovers(codes: list[str], progress_cb=None) -> dict[str, 
             pass
     return out
 
+
+
+def local_holding_bars(code, limit=45):
+    """Risk evaluation must not wait for remote fallback or synthetic chart data."""
+    path = os.path.join(LOCAL_DATA_DIR, f"{code}.csv")
+    return _read_csv_bars(path)[-limit:] if os.path.isfile(path) else []
 
 
 def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
@@ -1273,25 +1274,27 @@ def fetch_tencent_daily_bars(
     return []
 
 
-def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
+def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[str, dict]:
     """批量拉取腾讯实时行情快照（一次 HTTP 查 40~60 只股票，毫秒级、极稳定）"""
     if not codes:
         return {}
     clean_codes = [str(c).zfill(6) for c in dict.fromkeys(codes)]
-    out = {}
+    from . import quotes as shared
+    out = {} if getattr(_TLS,"holding",False) else shared.recent(clean_codes)
+    clean_codes=[c for c in clean_codes if c not in out]
     float_updates: dict[str, float] = {}
     for i in range(0, len(clean_codes), 60):
         chunk = clean_codes[i : i + 60]
         syms = [f"{get_code_exchange(c)}{c}" for c in chunk]
         url = "https://qt.gtimg.cn/q=" + ",".join(syms)
         try:
-            txt = _http_get(url, timeout=4.5, encoding="gbk")
+            txt = _http_get(url, timeout=4.5, encoding="gbk",route_group=route_group)
             for line in txt.strip().splitlines():
                 if '="' not in line:
                     continue
                 body = line.split('="', 1)[1].rstrip('";')
                 parts = body.split("~")
-                if len(parts) < 46:
+                if len(parts) < 46 or parts[2] not in chunk:
                     continue
                 code = str(parts[2]).zfill(6)
                 price = _parse_optional_float(parts[3]) or 0.0
@@ -1327,6 +1330,8 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
                     "turnover": turnover,
                     "v_ratio": v_ratio,
                     "float_shares": float_shares,
+                    "bid1": _parse_optional_float(parts[9]),
+                    "ask1": _parse_optional_float(parts[19]),
                     "outer_vol": int(out_vol),
                     "inner_vol": int(in_vol),
                     "vwap": vwap,
@@ -1346,12 +1351,13 @@ def fetch_realtime_quotes(codes: list[str]) -> dict[str, dict]:
         except Exception:
             pass
 
+    shared.publish(out)
+    if getattr(_TLS,"holding",False):return out
     if float_updates:
         try:
             _save_float_shares_updates(float_updates)
         except Exception:
             pass
-
     # Fallback for any missing code (offline or non-trading demo)
     u_map = load_universe_map()
     for c in clean_codes:
@@ -1571,6 +1577,8 @@ def fetch_live_quotes_strict(
                 pass
         missing = [c for c in clean_codes if c not in quotes]
 
+    from . import quotes as shared
+    shared.publish(quotes)
     return {
         "quotes": quotes,
         "index_quote": index_quote,
@@ -1916,7 +1924,7 @@ def _aggregate_period_bars(daily_bars: list[dict], period: str) -> list[dict]:
                 "low": min(x["low"] for x in grp),
                 "close": grp[-1]["close"],
                 "volume": sum(x["volume"] for x in grp),
-                "amount": round(sum(x["amount"] for x in grp), 2),
+                "amount": round(sum(x["amount"] for x in grp), 2) if all(x.get("amount") is not None for x in grp) else None,
                 "turnover": round(sum(float(x.get("turnover") or 0) for x in grp), 2),
             }
         )
@@ -1991,7 +1999,7 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
         if '="' in txt:
             body = txt.split('="', 1)[1].rstrip('";\r\n')
             parts = body.split("~")
-            if len(parts) >= 46:
+            if len(parts) >= 46 and parts[2]==c:
                 price = _parse_optional_float(parts[3]) or 0.0
                 prev_close = _parse_optional_float(parts[4]) or 0.0
                 open_p = _parse_optional_float(parts[5]) or 0.0
@@ -2042,6 +2050,8 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
                     "pe_ttm": round(pe_ttm, 2) if pe_ttm is not None else None,
                     "float_cap_yi": round(fcap_yi, 2) if fcap_yi is not None else None,
                     "mkt_cap_yi": round(mcap_yi, 2) if mcap_yi is not None else None,
+                    "bid1": _parse_optional_float(parts[9]),
+                    "ask1": _parse_optional_float(parts[19]),
                     "outer_vol": int(out_vol),
                     "inner_vol": int(in_vol),
                     "vwap": vwap,
@@ -2286,6 +2296,8 @@ def fetch_recent_announcements(
 
 
 def _save_bars_csv(path: str, bars: list[dict]):
+    if not TEST:
+        store.verify()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     existing = {}
     if os.path.exists(path):
@@ -2856,7 +2868,10 @@ def _persist_fundamentals_and_universe(sync_res: dict) -> None:
     merged = sync_res.get("merged") or {}
     if not merged:
         return
-    os.makedirs(STORAGE_DIR, exist_ok=True)
+    if not TEST:
+        store.verify()
+    else:
+        os.makedirs(STORAGE_DIR, exist_ok=True)
     tmp_fund = FUNDAMENTALS_CSV + ".tmp"
     cols = ["code", "ocf", "deduct_yoy", "deduct_profit", "deduct_prev_profit", "net_profit_yoy", "roe", "report_date", "deduct_verified", "sector"]
     with open(tmp_fund, "w", encoding="utf-8", newline="") as f:

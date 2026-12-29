@@ -28,6 +28,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
+from tests import isolation
 import app as main_app
 import backend.db as db
 import backend.intraday_scanner as intraday_scanner
@@ -119,8 +120,7 @@ class IsolatedV172RegressionTest(unittest.TestCase):
                     r.get("report_date", "2026-09-30"), r.get("sector", "工业"), "2",
                 ])
 
-    def test_01_auto_scanner_real_background_loop_lock_busy_recovery_and_health(self):
-        """复核单 1（P0）：真实后台线程连续跑 2+ 自动周期、锁忙无异常跳过与恢复、手自动并发无重复、手动成功不遮盖自动失败"""
+    def raw_round_fixture(self):
         dates = self._write_green_index(dt.date(2026, 12, 24))
         bars_ok = _make_bars(dates, open_p=8.20, high_p=8.45, low_p=8.05, close_p=8.20, volume=100000.0, amount=120_000_000.0)
         bars_ok[10]["high"] = 9.35
@@ -164,6 +164,11 @@ class IsolatedV172RegressionTest(unittest.TestCase):
                 return json.dumps({"data": {"total_hits": 1, "list": [{"title": "关于召开股东大会的通知", "notice_date": "2026-12-20 00:00:00"}]}})
             raise RuntimeError(f"unexpected url: {url}")
 
+        return _fake_http, t_1026, http_calls
+
+    def test_01_auto_scanner_real_background_loop_lock_busy_recovery_and_health(self):
+        """复核单 1（P0）：真实后台线程连续跑 2+ 自动周期、锁忙无异常跳过与恢复、手自动并发无重复、手动成功不遮盖自动失败"""
+        _fake_http, t_1026, http_calls = self.raw_round_fixture()
         with patch("backend.market_data._http_get", side_effect=_fake_http), \
              patch("backend.intraday_scanner.now_beijing", return_value=t_1026), \
              patch("backend.market_data.now_beijing", return_value=t_1026), \
@@ -625,8 +630,10 @@ class IsolatedV172RegressionTest(unittest.TestCase):
         self.assertIsInstance(body["monitor_latency"]["p95_extra_delay_ms"], float)
 
         # Verify ZERO secret/webhook leakage in BOTH jsonl and summary files on disk!
-        jsonl_path = body["paths"]["jsonl"]
-        summary_path = body["paths"]["summary"]
+        self.assertNotIn("paths",body)
+        jsonl_path,summary_path=telemetry.get_telemetry_paths("2026-12-25")
+        self.assertFalse(os.path.exists(summary_path))
+        telemetry.get_daily_telemetry_summary("2026-12-25",write_snapshot=True)
         self.assertTrue(os.path.exists(jsonl_path))
         self.assertTrue(os.path.exists(summary_path))
         with open(jsonl_path, encoding="utf-8") as f1, open(summary_path, encoding="utf-8") as f2:

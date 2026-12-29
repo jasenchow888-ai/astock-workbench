@@ -4,11 +4,17 @@
   或直接双击【启动炒股工作台.bat】
 """
 import argparse
+import asyncio
+import uuid
+import sqlite3
+from backend import net, operations, ledger, quotes as shared_quotes, trade_plan, review, portfolio_risk
+import json
+from backend.storage import store, TEST, MUTEX, atomic
+from backend import windows, db
 import csv
 import datetime as dt
 import io
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -32,7 +38,6 @@ from backend.db import (
     get_latest_scan,
     get_settings,
     import_backup,
-    init_db,
     is_valid_cn_trading_date,
     list_alerts,
     list_strategies,
@@ -96,13 +101,34 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.2")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.8.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.middleware("http")
 async def _no_store_api_cache(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        if not TEST:
+            if request.url.hostname not in ("localhost", "127.0.0.1", "::1") or request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+                return JSONResponse({"detail":"仅限本机使用"}, 403)
+            if request.headers.get("origin", str(request.base_url).rstrip("/")) != str(request.base_url).rstrip("/"):
+                return JSONResponse({"detail":"禁止跨站请求"}, 403)
+        token = operations.correlation_id.set(uuid.uuid4().hex)
+        request.state.correlation = operations.correlation_id.get()
+        if path not in ("/api/healthz","/api/live-status") and not path.startswith("/api/storage") and (not TEST or store.lock):
+            if store.active:
+                try:
+                    await asyncio.to_thread(store.verify)
+                except sqlite3.OperationalError:
+                    return JSONResponse({"detail":"账本忙或离线，请稍后重试"},503)
+                except Exception:
+                    store.active = False
+                    store.problem = "账本不可用，请退出并重新验证"
+            if not store.active:
+                return JSONResponse({"detail":"账本未就绪，请刷新进入恢复页面"}, 503)
     resp = await call_next(request)
+    operations.audit_action(path,request.method,resp.status_code<400)
     path = request.url.path
     if path == "/" or path.startswith("/api/") or path.startswith("/static/"):
         resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -112,16 +138,43 @@ async def _no_store_api_cache(request: Request, call_next):
 
 @app.on_event("startup")
 def _on_startup():
-    init_db()
+    store.acquire()
+    if store.problem:
+        return
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.7.2 started")
+        store.verify()
+        if str(store.root) != os.path.dirname(db.DB_PATH):
+            raise ValueError("绑定已变化，请重启")
+        if store.data["version"] != "1.8.0":
+            store.needs_upgrade=True
+            return
+        store.activate()
+        db.init_db()
+        try:
+            windows.validated_start()
+        except Exception:
+            store.problem = "旧计划任务未修复，请在设置中检查"
+    except Exception:
+        store.active = False
+        store.problem = "账本缺失、忙、版本、权限或 ID 异常。已暂停，核对后重启。"
+        return
+    if TEST:
+        return
+    threading.Thread(target=review.worker,daemon=True,name="daily-review").start()
+    net.observe(lambda reason,group: operations.event(group,reason))
+    operations.event("app","START")
+    threading.Thread(target=_publish_loop,daemon=True,name="status-publisher").start()
+    try:
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.8.0 started")
     except Exception:
         pass
-    if not get_latest_scan():
+    def initial_scan():
         try:
-            run_strategy_scan("v2_slowbull")
+            if not get_latest_scan():
+                run_strategy_scan("v2_slowbull")
         except Exception:
-            pass
+            operations.event("scanner","FAILED")
+    threading.Thread(target=initial_scan,daemon=True,name="initial-screen").start()
     try:
         auto_start_if_enabled()
     except Exception:
@@ -134,7 +187,7 @@ def _on_startup():
 
 @app.get("/")
 def serve_index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    return FileResponse(os.path.join(STATIC_DIR, "index.html" if store.active else "recovery.html"))
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -143,6 +196,13 @@ def serve_favicon():
 
 
 # ---------------- 1. 首页总览与市场温度计 ----------------
+def market_display(market, now):
+    day = now.date().isoformat()
+    pending = (is_valid_cn_trading_date(day) and now.hour >= 15 and
+               (market.get("freshness") != "confirmed_close" or market.get("date") != day))
+    return dict(market,close_pending=pending)
+
+
 @app.get("/api/overview")
 def api_overview():
     now_bj = now_beijing()
@@ -172,7 +232,7 @@ def api_overview():
         mv = round(price * t["shares"], 2)
         used_mv += mv
         cost_total = t["buy_price"] * t["shares"] + t["buy_fee"]
-        unrealized = round(mv - cost_total, 2) if q_ok else 0.0
+        unrealized = round(mv - cost_total, 2) if q_ok else None
         unrealized_pct = round((unrealized / cost_total) * 100.0, 2) if (q_ok and cost_total > 0) else 0.0
         try:
             hold_days = max(0, (today - dt.date.fromisoformat(t["buy_date"])).days)
@@ -194,13 +254,17 @@ def api_overview():
                 "current_price": price if q_ok else None,
                 "quote_valid": q_ok,
                 "quote_warning": "" if q_ok else q_reason,
-                "market_value": mv,
+                "market_value": mv if q_ok else None,
+                "net_if_sold": round(unrealized - db.calc_a_share_fee(mv,True,settings["account"]["commission_wan"],settings["account"]["min_commission_5"]),2) if q_ok else None,
                 "unrealized_pnl": unrealized,
                 "unrealized_pct": unrealized_pct,
                 "q4": q4,
             }
         )
 
+    cash = db.ledger_cash(settings["account"])
+    cash["valuation_ok"] = all(t["quote_valid"] for t in holdings_enriched)
+    cash["net_value"] = round(cash["cash"]+used_mv,2) if cash["valuation_ok"] and cash["verified"] else None
     # Real journal quick stats
     win_cnt = sum(1 for t in closed_trades if t["net_pnl"] > 0)
     total_net_pnl = round(sum(t["net_pnl"] for t in closed_trades), 2)
@@ -213,19 +277,21 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.7.2",
+        "version": "1.8.0",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
-        "market": market,
+        "market": market_display(market,now_bj),
         "account": settings["account"],
         "used_mv": round(used_mv, 2),
+        "ledger": cash,
+        "positions":ledger.positions(today.isoformat(),{h["code"]:quotes[h["code"]] for h in holdings_enriched if h["quote_valid"]}),
         "holdings": holdings_enriched,
         "watchlist_counts": {
             "total": len(watchlist),
             "focus": sum(1 for w in watchlist if w["status"] == "focus"),
-            "holding": sum(1 for w in watchlist if w["status"] == "holding"),
+            "holding": len(open_trades),
             "watch": sum(1 for w in watchlist if w["status"] == "watch"),
         },
-        "unread_alerts": sum(1 for a in alerts if not a["is_read"]),
+        "unread_alerts": db.unread_count(),
         "recent_alerts": alerts[:8],
         "latest_scan": latest_scan,
         "journal_summary": {
@@ -252,19 +318,64 @@ def api_overview():
     }
 
 
+_instance=uuid.uuid4().hex
+_started=now_beijing().isoformat(timespec="seconds")
+_heartbeat=None
+_status={}
+_last_status=0
+
+@app.on_event("startup")
+async def start_pulse():
+    async def pulse():
+        global _heartbeat
+        while True:
+            _heartbeat=now_beijing().isoformat(timespec="seconds")
+            await asyncio.sleep(2)
+    app.state.pulse=asyncio.create_task(pulse())
+
+@app.get("/api/healthz")
+async def healthz():
+    return dict(instance=_instance,version=app.version,started=_started,heartbeat=_heartbeat,ready=store.active)
+
+def _publish_loop():
+    global _status,_last_status
+    while store.active:
+        try:
+            snapshot=_read_status()
+            _status=snapshot
+            _last_status=time.monotonic()
+            if snapshot["discovery"]["enabled"] and not snapshot["discovery"]["thread_alive"]:
+                start_scanner()
+            if snapshot["monitor_state"]["running"] and not snapshot["monitor_state"]["thread_alive"]:
+                start_monitor()
+        except Exception:
+            operations.event("health","LOCAL_API_ERROR")
+        time.sleep(4)
+
 @app.get("/api/live-status")
-def api_live_status():
+async def api_live_status():
+    if TEST and not _status:
+        return _read_status()
+    if not store.active or not _status:
+        raise HTTPException(503,"账本未就绪或状态尚未发布")
+    age=round(time.monotonic()-_last_status,1)
+    if age>15:
+        raise HTTPException(503,"状态缓存超时，后台进程可达")
+    return dict(_status,status_age_sec=age)
+
+def _read_status():
     """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
-    alerts = list_alerts(10)
     return {
-        "version": "1.7.2",
+        "version": "1.8.0",
+        "instance":_instance,
+        "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
-        "market": market,
+        "market": market_display(market,now_bj),
         "monitor_state": get_monitor_state(),
         "discovery": get_scanner_status(trade_date=now_bj.date().isoformat()),
-        "unread_alerts": sum(1 for a in alerts if not a["is_read"]),
+        "unread_alerts": db.unread_count(),
     }
 
 
@@ -352,7 +463,97 @@ def api_stock_fiveday(code: str):
 
 @app.get("/api/stocks/{code}/orderbook")
 def api_stock_orderbook(code: str):
-    return fetch_orderbook_and_ticks(code)
+    try:
+        return shared_quotes.book(db.valid_code(code))
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/stocks/{code}/forecast")
+def forecast(code:str,as_of:str=""):
+    try:
+        return review.read(db.valid_code(code),as_of)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/forecast/jobs")
+def submit_forecast(payload:dict):
+    try:
+        return review.submit(payload.get("codes"))
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/forecast/jobs/{key}")
+def forecast_status(key:str):
+    if key not in review.progress: raise HTTPException(404,"任务不存在或已过期")
+    return review.progress[key]
+
+@app.get("/api/forecast/validation")
+def forecast_validation():
+    from backend.forecast_engine import db_validation
+    return db_validation()
+
+@app.get("/api/research/status")
+def research_status():
+    return dict(
+        profit_conclusion="unavailable",
+        probability_status="unavailable",
+        note="仅完成研究回放/验证流水线与夹具测试，尚无真实样本外盈利结论",
+        strategies=["v1_ultrashort", "v2_slowbull", "minervini_vcp", "rps_leader_dip"],
+    )
+
+@app.get("/api/reports/daily")
+def close_review(day:str=""):
+    return review.daily(day or str(now_beijing().date()))
+
+@app.post("/api/trade-plans/{code}/evaluate")
+def evaluate_preview(code:str):
+    try:
+        return trade_plan.request_snapshot(code)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/trade-plans/{code}")
+def plan_snapshot(code:str):
+    try:
+        return trade_plan.published(code)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/trade-plans/{code}/history")
+def plan_history(code:str, as_of:str=""):
+    try:
+        return trade_plan.history(code, as_of)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/portfolio/risk")
+def portfolio_snapshot():
+    return portfolio_risk.snapshot()
+
+@app.post("/api/portfolio/add-preview")
+def add_preview(payload:dict):
+    try:
+        return portfolio_risk.add_preview(payload["code"], payload["shares"], payload["price"], payload.get("hard_stop"))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/portfolio/exit-preview")
+def exit_preview(payload:dict):
+    try:
+        return portfolio_risk.exit_preview(payload["code"], payload.get("shares"))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/trade-plans/{code}/preview")
+def trial(code:str,payload:dict):
+    try:
+        snap=trade_plan.assessment(code)
+        if snap["ledger_revision"]!=payload.get("ledger_revision"):raise ValueError("资金或持仓已变，请更新后试算")
+        pos=next((p for p in snap["holdings"] if p["account_id"]==payload.get("account_id")),None)
+        if not pos:raise ValueError("请确认当前持仓")
+        return trade_plan.t_trial(pos,payload,db.get_settings()["account"])
+    except (ValueError,KeyError,ArithmeticError,TypeError) as exc:
+        raise HTTPException(400,str(exc))
 
 
 def _strict_float(val, default: float = 0.0) -> float:
@@ -401,6 +602,8 @@ def api_calc_eval(payload: dict):
 @app.get("/api/watchlist")
 def api_get_watchlist(status: str | None = None):
     items = list_watchlist(status)
+    if status is None:
+        items = [w for w in items if w["status"]!="holding"] + db.holding_rows()
     codes = [it["code"] for it in items]
     quotes = fetch_realtime_quotes(codes) if codes else {}
     enriched = []
@@ -424,7 +627,10 @@ def api_get_watchlist(status: str | None = None):
 def api_upsert_watchlist(payload: dict):
     if not payload.get("code"):
         raise HTTPException(status_code=400, detail="缺少股票代码")
-    return {"item": upsert_watchlist(payload)}
+    try:
+        return {"item": upsert_watchlist(payload)}
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
 
 
 @app.delete("/api/watchlist/{code}")
@@ -472,7 +678,7 @@ def api_list_trades(account_type: str = Query("real")):
             q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_bj, allow_post_close=True)
             cp = float(q["price"]) if (q_ok and q) else float(t["buy_price"])
             cost = t["buy_price"] * t["shares"] + t["buy_fee"]
-            upnl = round(cp * t["shares"] - cost, 2) if q_ok else 0.0
+            upnl = round(cp * t["shares"] - cost, 2) if q_ok else None
             upct = round((upnl / cost) * 100.0, 2) if (q_ok and cost > 0) else 0.0
             try:
                 hdays = max(0, (today - dt.date.fromisoformat(t["buy_date"])).days)
@@ -576,6 +782,11 @@ def api_list_trades(account_type: str = Query("real")):
     }
 
 
+@app.get("/api/trade-requests/{key}")
+def trade_request(key: str):
+    return {"trade": db.find_request(key)}
+
+
 @app.post("/api/trades")
 def api_create_trade(payload: dict):
     try:
@@ -589,10 +800,89 @@ def api_create_trade(payload: dict):
                     payload = {**payload, "market_level": get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False).get("level", "")}
                 except Exception:
                     pass
+        if payload.get("account_type","real")=="real":
+            d=payload.get("buy_date") or now_beijing().date().isoformat()
+            if not ledger.trading(d) or d>now_beijing().date().isoformat():
+                raise ValueError("买入日期不在已知交易日历内，请核对")
+            if ledger.quantity(payload.get("shares"))%100:raise ValueError("普通主板买入须为 100 股整数倍")
         return {"trade": create_trade(payload)}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+
+@app.post("/api/ledger/sales/{action}")
+def record_sale(action:str,payload:dict):
+    if action not in ("preview","confirm"):raise HTTPException(404)
+    try:
+        return ledger.sale(payload,action=="confirm")
+    except (TypeError,ValueError) as e:
+        raise HTTPException(400,str(e))
+
+@app.post("/api/ledger/reverse/{sid}")
+def reverse(sid:int,payload:dict):
+    try:
+        return ledger.reverse_sale(sid,payload.get("confirmed") is True)
+    except ValueError as e:
+        raise HTTPException(400,str(e))
+
+@app.post("/api/ledger/import")
+def import_csv(payload:dict):
+    try:
+        with MUTEX:
+            token=payload.get("preview_id")
+            if token and not TEST: store.backup()
+            return ledger.broker_csv(payload["text"],token)
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/transfer")
+def transfer(payload:dict):
+    try:
+        return ledger.cash_entry(payload)
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        raise HTTPException(400,"资金变动日期、请求号或金额无效")
+
+@app.post("/api/ledger/snapshot/{action}")
+def broker_balance(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.broker_snapshot(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/freeze/{action}")
+def freeze_assets(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.freeze_hold(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/corporate/{action}")
+def corporate(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.apply_corporate_action(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/correct/{action}")
+def correct(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.correct_fill(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/ledger/fills")
+def executions(account_type:str="real"):
+    with db.get_conn() as c:
+        return dict(fills=[dict(r) for r in c.execute("SELECT * FROM current_fills WHERE account_type=? ORDER BY day DESC,clock DESC,id DESC",(account_type,))],
+            review=[dict(r) for r in c.execute("SELECT * FROM ledger_review WHERE resolved=0")])
 
 @app.post("/api/trades/{trade_id}/close")
 def api_close_trade(trade_id: int, payload: dict):
@@ -607,7 +897,10 @@ def api_close_trade(trade_id: int, payload: dict):
 
 @app.put("/api/trades/{trade_id}")
 def api_update_trade(trade_id: int, payload: dict):
-    tr = update_trade_note(trade_id, payload)
+    try:
+        tr = update_trade_note(trade_id, payload)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
     if not tr:
         raise HTTPException(status_code=404, detail="未找到该笔交易")
     return {"trade": tr}
@@ -715,17 +1008,72 @@ def api_discovery_dismiss(signal_id: str):
 @app.get("/api/telemetry/daily")
 def api_telemetry_daily(trade_date: str | None = Query(default=None)):
     """只读脱敏全天工程遥测汇总（零密钥、零账本、零持仓明细），收盘可直接核验全天轮次/覆盖率/严宽组/持仓P95"""
-    return get_daily_telemetry_summary(trade_date=trade_date, write_snapshot=True)
+    try:
+        result=get_daily_telemetry_summary(trade_date=trade_date,write_snapshot=False)
+    except ValueError:
+        raise HTTPException(400,"日期无效")
+    result.pop("paths",None)
+    return result
+
+@app.get("/api/operations")
+def operation_log(day:str="",source:str="",symbol:str="",severity:str="",reason:str="",page:int=0):
+    day=day or now_beijing().date().isoformat()
+    summary=api_telemetry_daily(day)
+    return dict(day=day,events=operations.records(day,source,symbol,severity,reason,page),
+                labels=operations.LABELS,summary=summary,lost=operations.lost)
+
+@app.get("/api/diagnostics")
+def export_diagnostics(day:str=""):
+    day=day or now_beijing().date().isoformat()
+    summary=api_telemetry_daily(day)
+    data=dict(version=app.version,timezone="Asia/Shanghai",summary=summary,
+              timeline=operations.records(day,export=True),lost=operations.lost)
+    return JSONResponse(data,headers={"Content-Disposition":f'attachment; filename="diagnostic-{summary["trade_date"]}.json"'})
 
 
 @app.get("/api/alerts")
-def api_list_alerts():
-    return {"alerts": list_alerts(60)}
+def api_list_alerts(after: int | None = None, history: bool = False):
+    alerts = list_alerts(-1 if history else 100, after)
+    if history:
+        with db.get_conn() as c:
+            by_id = {}
+            for row in c.execute("SELECT * FROM alert_delivery"):
+                by_id.setdefault(row["alert_id"],{})[row["channel"]]=row["outcome"]
+            receipts = dict(c.execute("SELECT alert_id,confirmed_at FROM alert_receipts"))
+            for a in alerts:
+                a["confirmed"] = receipts.get(a["id"])
+                a["delivery"] = by_id.get(a["id"],{})
+                channel_receipts = dict(c.execute("SELECT channel,confirmed_at FROM alert_channel_receipts WHERE alert_id=?", (a["id"],)))
+                a["phone"] = {
+                    ch: ("phone_received" if ch in channel_receipts or a["confirmed"] else
+                         "pending_confirmation" if outcome=="platform_accepted" else outcome)
+                    for ch, outcome in a["delivery"].items()
+                }
+    return {
+        "alerts": alerts, "unread": db.unread_count(),
+        "ledger": store.data.get("id", "test"), "instance": store.data.get("revision", ""),
+    }
+
+
+@app.post("/api/alerts/{alert_id}/received")
+def confirm_receipt(alert_id: int, payload: dict | None = Body(default=None)):
+    stamp = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+    channel = (payload or {}).get("channel")
+    with db.get_conn() as c:
+        c.execute("""INSERT OR IGNORE INTO alert_receipts
+                     SELECT id,? FROM alerts WHERE id=?""",
+                  (stamp, alert_id))
+        channels = [channel] if channel else [r[0] for r in c.execute("SELECT channel FROM alert_delivery WHERE alert_id=?", (alert_id,))]
+        for ch in channels:
+            if ch:
+                c.execute("INSERT OR IGNORE INTO alert_channel_receipts VALUES(?,?,?)", (alert_id, ch, stamp))
+    operations.event("notification", "PHONE_RECEIVED", manual=True)
+    return {"ok":True, "phone":"user_confirmed", "note":"用户确认收到，仍须与真机实收区分；平台接受不等于手机到达"}
 
 
 @app.post("/api/alerts/read-all")
-def api_read_all_alerts():
-    mark_alerts_read()
+def api_read_all_alerts(payload: dict):
+    mark_alerts_read(payload.get("ids",[]))
     return {"ok": True}
 
 
@@ -799,33 +1147,159 @@ def api_ai_journal_review(payload: dict | None = Body(default=None)):
 
 
 # ---------------- 8. 系统设置、通知测试、备份恢复与 Windows 定时任务 ----------------
+SECRET_FIELDS = ("ai.api_key","ai.gemini_api_key","notify.feishu_webhook","notify.feishu_secret",
+                 "notify.dingtalk_webhook","notify.dingtalk_secret","notify.email.sender",
+                 "notify.email.receiver","notify.email.auth_code")
+
+
+def _field(obj,key):
+    *parts, field = key.split(".")
+    for part in parts:
+        obj = obj[part]
+    return obj,field
+
+
+def masked(cfg):
+    result = db._redact_settings_secrets(cfg)
+    for key in SECRET_FIELDS:
+        obj,k = _field(cfg,key)
+        if obj.get(k):
+            _field(result,key)[0][k] = db.REDACTED_PLACEHOLDER
+    return result
+
+
+def prepare_config(payload, channel=None):
+    import math
+    import re
+    from urllib.parse import urlsplit, parse_qs
+    cfg = db._preserve_local_secrets(get_settings(),payload)
+    for key in payload.get("clear_fields",[]):
+        if key not in SECRET_FIELDS:
+            raise HTTPException(400,"未知清除字段")
+        obj,k = _field(cfg,key)
+        obj[k] = ""
+    cfg.pop("clear_fields",None)
+    if "account" in payload:
+        a = cfg["account"]
+        for k in ("total_asset","commission_wan","net_transfers","max_risk_yuan","min_rr"):
+            v = a.get(k,0)
+            if not isinstance(v,(int,float)) or not math.isfinite(v) or (k!="net_transfers" and v<0):
+                raise HTTPException(400,"资金或费率输入无效")
+        if a["total_asset"] <= 0 or a["commission_wan"]>100 or not isinstance(a["ledger_complete"],bool):
+            raise HTTPException(400,"本金、费率或流水确认无效")
+    if "notify" not in payload and channel is None:
+        return cfg
+    n = cfg["notify"]
+    for ch in ("feishu","dingtalk"):
+        if channel not in (None,"all",ch):
+            continue
+        value = n[ch+"_webhook"].strip()
+        if channel=="all" and not n[ch+"_enabled"]:
+            continue
+        if value or channel==ch or n[ch+"_enabled"]:
+            try:
+                u = urlsplit(value)
+                good = (u.netloc=="open.feishu.cn" and re.fullmatch("/open-apis/bot/v2/hook/[a-zA-Z0-9-]+",u.path)
+                        if ch=="feishu" else u.netloc=="oapi.dingtalk.com" and u.path=="/robot/send"
+                        and parse_qs(u.query).get("access_token"))
+                if not good or u.scheme!="https" or re.search(r"\s",value):
+                    raise ValueError()
+            except ValueError:
+                raise HTTPException(400,("飞书" if ch=="feishu" else "钉钉")+" Webhook 地址无效")
+    em = n["email"]
+    if channel in (None,"email") or channel=="all" and em["enabled"]:
+        for k in ("sender","receiver"):
+            if (em.get(k) or em["enabled"] or channel=="email") and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",em[k]):
+                raise HTTPException(400,"发件或收件邮箱格式无效")
+        if (em["enabled"] or channel=="email") and not em["auth_code"]:
+            raise HTTPException(400,"请填写邮箱授权码")
+    return cfg
+
+
 @app.get("/api/settings")
 def api_get_settings():
-    return {"settings": get_settings()}
+    return {"settings": masked(get_settings())}
 
 
 @app.put("/api/settings")
 def api_save_settings(payload: dict):
-    return {"settings": save_settings(payload)}
+    prepared = prepare_config(payload)
+    sections = {k:prepared[k] for k in payload if k in db.DEFAULT_SETTINGS}
+    for key in payload.get("clear_fields",[]):
+        section = key.split(".")[0]
+        sections[section] = prepared[section]
+    return {"settings":masked(save_settings(sections))}
 
 
 @app.post("/api/notify/test")
-def api_notify_test(payload: dict | None = Body(default=None)):
-    channel = (payload or {}).get("channel") or "all"
-    if channel not in ("all", "feishu", "dingtalk", "email"):
-        channel = "all"
-    return dispatch_external_notification(
-        "测试提醒",
-        "你的 A 股一体化工作台推送通道配置成功！当前预警监控正常待命中。",
-        return_detail=True,
-        only_channel=channel,
-    )
+def api_notify_test(payload: dict):
+    ch = payload.get("channel")
+    if ch not in ("all","email","feishu","dingtalk"):
+        raise HTTPException(400,"请选择通道")
+    temporary = prepare_config({"notify":payload.get("notify",{})},ch)["notify"]
+    return dispatch_external_notification("测试提醒","这是工作台通道测试，请手动确认收到。",
+                                          return_detail=True,only_channel=ch,temporary=temporary)
+
+
+
+@app.get("/api/storage")
+def storage_status():
+    try:
+        last = json.loads((store.home/"last-backup.json").read_text("utf8"))
+    except Exception:
+        last = {}
+    try:
+        task = windows.query()
+    except Exception:
+        task = {"status": "读取失败，请核实旧任务"}
+    return dict(active=store.active, upgrade=store.data.get("version")=="1.7.3" and not store.problem, reason="先备份并升级已绑定账本" if getattr(store,"needs_upgrade",False) else store.problem, path=str(store.root),
+                default=str(store.default), id=store.data.get("id"), backup=last, task=task,
+                pending=store.pending.exists(), restart=getattr(store, "restart", False))
+
+
+@app.post("/api/storage/{action}")
+def storage_action(action: str, payload: dict):
+    try:
+        with MUTEX:
+            if action == "preview":
+                return {"items": store.discover(payload.get("source"))}
+            if action=="upgrade" and payload.get("confirmed") is True and not getattr(store,"restart",False):
+                store.upgrade()
+                store.restart=True
+            elif action == "bind" and not store.active and not getattr(store, "restart", False):
+                if payload.get("confirmed") is not True:
+                    raise ValueError("请确认旧版已退出及原账本信息")
+                store.bind(payload.get("source"), payload.get("target"),
+                           fresh=payload.get("fresh") is True, external=payload.get("external"),
+                           reuse=payload.get("reuse") is True)
+                store.restart = True
+            elif action == "backup" and store.active:
+                store.backup()
+                if payload.get("other"):
+                    store.backup(other=payload["other"])
+            elif action == "open" and store.active and os.name == "nt" and not TEST:
+                os.startfile(store.root)
+            elif action == "recover" and store.active:
+                store.backup()
+                atomic(store.home/"recover", True)
+            elif action == "cancel" and not store.pending.exists():
+                (store.home/"recover").unlink(missing_ok=True)
+            else:
+                raise ValueError("当前状态不支持此操作")
+            return storage_status()
+    except ValueError as err:
+        raise HTTPException(400, str(err))
+    except Exception:
+        raise HTTPException(409, "操作停止。请检查磁盘、权限、锁库、源文件和备份空间，原账本保留。")
+
 
 
 @app.get("/api/backup/export")
 def api_export_backup(include_secrets: bool = Query(False)):
     """默认导出脱敏备份（排除所有密钥/Webhook/授权码），绝不默认泄露敏感凭据"""
-    data = export_backup(include_secrets=bool(include_secrets))
+    if include_secrets is True:
+        raise HTTPException(400,"含凭据数据仅允许使用本机完整备份")
+    data = export_backup(include_secrets=False)
     tag = "with_secrets" if include_secrets else "redacted"
     filename = f"astock_workbench_backup_{tag}_{dt.date.today().strftime('%Y%m%d')}.json"
     return JSONResponse(
@@ -837,7 +1311,11 @@ def api_export_backup(include_secrets: bool = Query(False)):
 @app.post("/api/backup/import")
 def api_import_backup(payload: dict, legacy_account_type: str | None = Query(None)):
     try:
-        lat = legacy_account_type or payload.get("_legacy_account_type")
+        if payload.get("trades")==[] and payload.get("_confirm_empty") is not True:
+            raise ValueError("空 trades 会清空实盘和模拟账本，必须单独确认")
+        if not TEST:
+            store.backup()
+        lat = payload.get("_legacy_account_type") or payload.get("legacy_account_type") or (legacy_account_type if isinstance(legacy_account_type,str) else None)
         clean_payload = {k: v for k, v in payload.items() if k != "_legacy_account_type"}
         return import_backup(clean_payload, legacy_account_type=lat)
     except ValueError as e:
@@ -848,24 +1326,22 @@ def api_import_backup(payload: dict, legacy_account_type: str | None = Query(Non
 def api_windows_schedule(payload: dict):
     enabled = bool(payload.get("enabled", False))
     scan_time = str(payload.get("time") or "16:30")
-    save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
-    if not sys.platform.startswith("win"):
+    try:
+        dt.datetime.strptime(scan_time, "%H:%M")
+    except ValueError:
+        raise HTTPException(400,"时间无效")
+    if TEST or not sys.platform.startswith("win"):
+        save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
         return {
             "ok": True,
             "message": f"已保存定时偏好（每日 {scan_time}）。在 Windows 电脑上运行即可自动写入系统计划任务。",
         }
-    task_name = "AStockWorkbenchDailyScan"
-    bat_path = os.path.join(BASE_DIR, "启动炒股工作台.bat")
     try:
-        if enabled:
-            cmd = ["schtasks", "/Create", "/TN", task_name, "/TR", f'"{bat_path}"', "/SC", "WEEKLY", "/D", "MON,TUE,WED,THU,FRI", "/ST", scan_time, "/F"]
-            subprocess.run(cmd, check=True, capture_output=True)
-            return {"ok": True, "message": f"已开启 Windows 工作日 {scan_time} 自动启动任务。"}
-        else:
-            subprocess.run(["schtasks", "/Delete", "/TN", task_name, "/F"], capture_output=True)
-            return {"ok": True, "message": "已关闭 Windows 自动启动任务。"}
-    except Exception as e:
-        return {"ok": False, "message": f"写入 Windows 计划任务失败：{e}"}
+        windows.schedule(enabled, scan_time)
+        save_settings({"schedule": {"auto_scan_enabled": enabled, "auto_scan_time": scan_time}})
+        return {"ok": True, "message": "已更新 Windows 工作日启动任务"}
+    except Exception:
+        return {"ok": False, "message": "系统任务操作失败，请检查权限和任务目标"}
 
 
 def main():
@@ -874,8 +1350,24 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true", help="启动时不自动打开浏览器")
     args = parser.parse_args()
+    net.local_bypass()
 
+    if args.host not in ("127.0.0.1", "localhost"):
+        parser.error("仅允许本机启动")
+    args.host="127.0.0.1"
     url = f"http://{args.host}:{args.port}"
+    try:
+        store.acquire()
+    except RuntimeError as err:
+        print(err)
+        if not args.no_browser:
+            webbrowser.open(url)
+        return
+    import socket
+    with socket.socket() as probe:
+        if probe.connect_ex(("127.0.0.1", args.port)) == 0:
+            print("端口已有程序，请确认并退出旧版后重试")
+            return
     print(f"========================================")
     print(f"  A股一体化选股与盯盘工作台 已启动")
     print(f"  访问地址: {url}")

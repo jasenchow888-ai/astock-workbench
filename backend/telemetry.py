@@ -17,18 +17,18 @@ from typing import Any
 
 from backend import db as _db
 from backend.market_data import BJ_TZ, now_beijing
+from backend.storage import TEST, store
 
 _TELEM_LOCK = threading.Lock()
 
 
 def _telemetry_dir() -> str:
     d = os.path.join(_db.STORAGE_DIR, "telemetry")
-    os.makedirs(d, exist_ok=True)
     return d
 
 
 def get_telemetry_paths(trade_date: str | None = None) -> tuple[str, str]:
-    t_date = trade_date or now_beijing().date().isoformat()
+    t_date = dt.date.fromisoformat(trade_date).isoformat() if trade_date else now_beijing().date().isoformat()
     d = _telemetry_dir()
     return (
         os.path.join(d, f"telemetry_{t_date}.jsonl"),
@@ -50,6 +50,9 @@ def _append_record(trade_date: str, record: dict) -> None:
     line = json.dumps(record, ensure_ascii=False)
     with _TELEM_LOCK:
         try:
+            if not TEST:
+                store.verify()
+            os.makedirs(os.path.dirname(jsonl_path), exist_ok=True)
             with open(jsonl_path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
         except Exception:
@@ -96,11 +99,13 @@ def record_scanner_round(
     stage2_backlog: int = 0,
     rate_limited: bool = False,
     source_errors: dict[str, int] | None = None,
+    dual_samples: int = 0,
     strict_ok_cnt: int = 0,
     wide_ok_cnt: int = 0,
     degrade_reason: str = "",
     session_phase: str = "trading",
     dispatched_count: int = 0,
+    evaluation=None,
 ) -> None:
     t_date, ts = _ts_str(now_bj)
     clean_errs = {
@@ -110,6 +115,7 @@ def record_scanner_round(
     }
     rec = {
         "kind": "scanner_round",
+        **(evaluation or {}),
         "ts": ts,
         "source": "manual" if source == "manual" else "auto",
         "session_phase": _safe_str(session_phase, 32),
@@ -129,6 +135,7 @@ def record_scanner_round(
         "stage2_backlog": int(stage2_backlog),
         "rate_limited": bool(rate_limited),
         "source_errors": clean_errs,
+        "dual_samples": max(dual_samples,strict_ok_cnt,wide_ok_cnt),
         "strict_ok_cnt": int(strict_ok_cnt),
         "wide_ok_cnt": int(wide_ok_cnt),
         "degrade_reason": _safe_str(degrade_reason, 160),
@@ -235,7 +242,7 @@ def _trading_seconds_between(t1: dt.datetime, t2: dt.datetime) -> float:
 
 
 def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot: bool = True) -> dict:
-    t_date = trade_date or now_beijing().date().isoformat()
+    t_date = dt.date.fromisoformat(trade_date).isoformat() if trade_date else now_beijing().date().isoformat()
     jsonl_path, summary_path = get_telemetry_paths(t_date)
     records: list[dict] = []
     if os.path.exists(jsonl_path):
@@ -264,7 +271,7 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
     last_auto_ok = auto_ok_rows[-1]["ts"] if auto_ok_rows else ""
     last_manual_ok = next((r["ts"] for r in reversed(manual_rows) if r.get("ok")), "")
 
-    # Expected auto rounds during observed trading span
+    # A whole trading day, excluding lunch. The faster tail interval begins at 14:30.
     auto_trading_ts = [
         _parse_ts(r["ts"])
         for r in auto_rows
@@ -272,24 +279,26 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
     ]
     intervals = [int(r.get("expected_interval_sec") or 60) for r in auto_rows if r.get("expected_interval_sec")]
     median_interval = int(_percentile([float(x) for x in intervals], 50) or 60)
-    expected_auto_rounds = 0
+    cfg = _db.get_settings()["discovery"]
+    regular = max(1,int(cfg.get("poll_seconds",60)))
+    tail = max(1,int(cfg.get("tail_poll_seconds",45)))
+    expected_auto_rounds = ((12600+regular-1)//regular + (1800+tail-1)//tail
+                            if _db.is_valid_cn_trading_date(t_date) else 0)
+    dual_total = sum(int(r.get("dual_samples",0)) for r in scan_rows)
     longest_outage_sec = 0.0
     restart_gaps: list[dict] = []
     if len(auto_trading_ts) >= 2:
-        span_sec = _trading_seconds_between(auto_trading_ts[0], auto_trading_ts[-1])
-        expected_auto_rounds = max(len(auto_trading_ts), int(span_sec // max(1, median_interval)) + 1)
         for i in range(1, len(auto_trading_ts)):
             gap_sec = _trading_seconds_between(auto_trading_ts[i - 1], auto_trading_ts[i])
-            if gap_sec > longest_outage_sec:
-                longest_outage_sec = gap_sec
+            if gap_sec > median_interval * 1.5:
+                longest_outage_sec = max(longest_outage_sec, gap_sec - median_interval)
             if gap_sec > max(120.0, median_interval * 2.5):
                 restart_gaps.append({
                     "from_ts": auto_trading_ts[i - 1].strftime("%Y-%m-%d %H:%M:%S"),
                     "to_ts": auto_trading_ts[i].strftime("%Y-%m-%d %H:%M:%S"),
                     "gap_sec": round(gap_sec, 1),
                 })
-    elif len(auto_trading_ts) == 1:
-        expected_auto_rounds = 1
+
 
     # Also detect outage streaks from consecutive auto errors
     err_start_ts: dt.datetime | None = None
@@ -307,6 +316,19 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
                     longest_outage_sec = out_sec
                 err_start_ts = None
 
+    from .operations import coverage, records as operation_records
+    paused = not bool(cfg.get("enabled", True))
+    try:
+        op_rows = operation_records(t_date, export=True)
+    except Exception:
+        op_rows = []
+    observation=coverage(
+        auto_rows, t_date, regular, tail, lifecycle=life_rows, events=op_rows, paused=paused
+    )
+    if err_start_ts:
+        end = min(now_beijing(),dt.datetime.fromisoformat(t_date+" 15:00:00").replace(tzinfo=BJ_TZ))
+        remaining=_trading_seconds_between(err_start_ts,end)
+        observation["open_failure_sec"]=max(0,remaining)
     # Time buckets
     bucket_names = ["09:30-10:30", "10:30-11:30", "13:00-14:00", "14:00-15:00", "other"]
     buckets: dict[str, dict] = {}
@@ -389,14 +411,21 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
         pass
 
     total_hits = delivery_counts["shadow_ready"] + delivery_counts["platform_accepted"] + delivery_counts["local_only"]
-    if len(auto_ok_rows) == 0:
+    if any(total_source_errors.get(k) for k in ("m1","minute","minute_gap","stage2_exception")):
+        scan_diagnosis = "分钟核验失败或不完整，请检查数据源与分钟缺口"
+    elif len(auto_ok_rows) == 0:
         scan_diagnosis = "零自动扫描（未产生有效自动成功轮次，禁止把零扫描误判为零命中）"
-    elif total_hits == 0:
-        scan_diagnosis = f"已正常自动扫描 {len(auto_ok_rows)} 轮，本交易日自然零命中"
+    elif len(auto_ok_rows) < expected_auto_rounds or auto_err_rows:
+        scan_diagnosis = f"全天覆盖不足，已成功 {len(auto_ok_rows)}/{expected_auto_rounds} 轮，候选 {total_hits} 条"
+    elif total_hits==0:
+        blocked={"MARKET_RED","MARKET_UNCONFIRMED","SHADOW_ONLY","UNVERIFIED","STAGE_SKIPPED","BACKLOG"}
+        complete=not observation["missing"] and not blocked.intersection(observation["reason_counts"])
+        scan_diagnosis = "未出现符合当前规则的机会" if complete else "存在未核验或拦截时段，请查看原因和时间轴"
     else:
         scan_diagnosis = f"已正常自动扫描 {len(auto_ok_rows)} 轮，产出 {total_hits} 条候选记录"
 
     summary = {
+        "coverage": observation,
         "trade_date": t_date,
         "generated_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
         "sanitized": True,
@@ -418,6 +447,8 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
             "scan_vs_hit_diagnosis": scan_diagnosis,
         },
         "freshness_and_errors": {
+            "dual_samples":dual_total,
+            "status":"已采样" if dual_total else "未验证",
             "strict_ok_samples": total_strict_ok,
             "wide_ok_samples": total_wide_ok,
             "rate_limit_hits": total_429,
@@ -449,6 +480,9 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
         tmp_path = summary_path + ".tmp"
         with _TELEM_LOCK:
             try:
+                if not TEST:
+                    store.verify()
+                os.makedirs(os.path.dirname(tmp_path), exist_ok=True)
                 with open(tmp_path, "w", encoding="utf-8") as f:
                     json.dump(summary, f, ensure_ascii=False, indent=2)
                 os.replace(tmp_path, summary_path)

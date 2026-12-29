@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.7.2</title>
+  <title>A股一体化选股与盯盘工作台 v1.8.0</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.7.2" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.8.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.7.2 严控发现版</div>
+        <div class="brand-sub">浅色个人版 · v1.8.0 数据安全与稳定性修复版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -36,6 +36,7 @@
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span>操盘日记</span>
         </button>
+        <button id="nav-operations" class="nav-item" data-page="operations"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行与操作日志</button>
         <button id="nav-settings" class="nav-item" data-page="settings">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>设置与 AI</span>
@@ -55,6 +56,7 @@
     <div class="main-col">
       <header class="topbar">
         <div class="topbar-left">
+          <span class="muted" style="font-size:11px" id="backendPulse" title="本机服务"></span>
           <h1 id="topPageTitle" class="page-title">今日作战台</h1>
           <span id="topMarketBadge" class="badge badge-gray">大盘加载中</span>
           <span id="topDataBadge" class="badge badge-blue" style="display:none">精选样例池 (16只)</span>
@@ -107,7 +109,7 @@
             <div id="dashMarketAdvice" style="font-size:13px;color:var(--text-sub)">--</div>
           </div>
 
-          <!-- v1.7.2 全市场盘中机会监控 1 行精简状态条（后端未确认前开关保持未知禁用） -->
+          <!-- v1.8.0 全市场盘中机会监控 1 行精简状态条（后端未确认前开关保持未知禁用） -->
           <div id="discoveryStatusBar" class="card" style="padding:10px 14px;margin-bottom:14px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">
@@ -136,7 +138,7 @@
 
           <div class="grid-4" style="margin-bottom:16px">
             <div class="stat-card">
-              <div class="stat-label">账户总资金 / 已用仓位</div>
+              <div class="stat-label">本金 / 持仓与估算现金</div>
               <div id="kpiAsset" class="stat-val num">--</div>
               <div id="kpiPosSub" class="stat-sub">--</div>
             </div>
@@ -170,12 +172,12 @@
                 <thead>
                   <tr>
                     <th>股票</th>
-                    <th>成本 / 现价</th>
-                    <th>浮盈亏</th>
-                    <th>持有天数</th>
-                    <th>尾盘软止损 / 硬止损</th>
-                    <th>止盈目标</th>
-                    <th>卖出四问状态</th>
+                    <th>总股数 / 可卖 / 锁定</th>
+                    <th>摊薄成本 / 现价</th>
+                    <th>今日 / 周期盈亏</th>
+                    <th>权重 / 整仓保本</th>
+                    <th>软 / 硬保护 · 目标</th>
+                    <th>批次风险</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -341,6 +343,7 @@
                 </label>
                 <button id="btnBatchRiskScan" class="btn btn-sm">刷新 30 天公告排雷</button>
               </div>
+              <div id="scanRejectBox" class="muted" style="font-size:12px;margin-top:8px"></div>
             </div>
             <div class="table-wrap">
               <table>
@@ -494,6 +497,10 @@
                 </div>
               </div>
 
+              <details id="coach" class="coach-box" open>
+                <summary id="coachTitle">看图教练 · 等待选股</summary>
+                <div id="coachBody"></div>
+              </details>
               <!-- 图表 + 右侧免费五档与成交明细 -->
               <div class="chart-stage">
                 <div class="chart-box">
@@ -518,6 +525,8 @@
 
             <!-- 右栏：实时联动仓位与盈亏比计算器 -->
             <div class="calc-panel">
+              <section id="planCard" class="coach-box">实时交易计划 · 等待选股</section>
+              <details open><summary style="cursor:pointer;margin-bottom:10px">手动试算 · 不会更改实际持仓</summary>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap">
                 <span style="font-weight:700;font-size:15px">联动仓位计算器</span>
                 <div style="display:flex;align-items:center;gap:8px">
@@ -533,6 +542,11 @@
                 <span>⏱ 早盘 9:30~9:55 假突破较多，建议观察 15~30 分钟企稳后再决定是否出手。</span>
               </div>
 
+              <div id="planOrigin" class="muted" style="font-size:12px;line-height:1.6"></div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">
+                <button class="btn btn-sm" id="saveStarPlan">保存为星标计划</button>
+                <button class="btn btn-sm" id="updatePosition" hidden>更新该笔持仓风控</button>
+              </div>
               <div id="calcVerdictBox" class="verdict-box ok">
                 <div>
                   <div style="font-size:11px;color:var(--text-muted)">风控判定</div>
@@ -614,13 +628,26 @@
                   <button id="btnBoughtPaperFromCalc" class="btn btn-amber" style="flex:1">记入模拟盘测试</button>
                 </div>
                 <button id="btnAiCritiquePlan" class="btn" style="width:100%">让 AI 给这笔计划挑刺</button>
-              </div>
+              </div></details>
             </div>
           </div>
         </section>
 
         <!-- ==================== 4. 操盘日记与晚间复盘（实盘 / 模拟盘双账本隔离） ==================== -->
         <section id="page-journal" class="page-view">
+          <details class="panel" style="padding:14px;margin-bottom:14px"><summary>成交核对 · 实盘交割单与出入金</summary>
+            <p>仅本机处理。请先将交割单映射为以下列，使用账户别名，主账户填 default。请逐笔核对已分摊的实际费用，勿与无成交编号的手工记录重复导入。</p>
+            <code>账户别名,市场,代码,日期,时间,方向,价格,数量,总费用,成交编号</code>
+            <p>SH 或 SZ · YYYY-MM-DD · HH:MM:SS 或空 · 买入或卖出 · 按时间升序</p>
+            <input type="file" accept=".csv" id="brokerFile"><select id="fileEncoding"><option>UTF-8</option><option>GB18030</option></select>
+            <button class="btn" onclick="positionsView.importFile()">预览交割单</button>
+            <button class="btn" onclick="positionsView.fills()">核对实盘成交</button>
+            <button class="btn" onclick="positionsView.transfer()">记录出入金</button>
+            <button class="btn" onclick="positionsView.snapshot()">核对券商余额快照</button>
+            <button class="btn" onclick="positionsView.freeze()">登记冻结资金或股份</button>
+            <button class="btn" onclick="positionsView.corporate()">登记分红送转或拆合股</button>
+            <div id="brokerRows" style="max-height:280px;overflow:auto"></div>
+          </details>
           <div class="card-head" style="margin-bottom:14px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
               <div class="ledger-tabs" role="tablist" aria-label="双账本切换">
@@ -694,12 +721,37 @@
         </section>
 
         <!-- ==================== 5. 设置与 AI 中心 ==================== -->
+        <section id="page-operations" class="page-view">
+          <div class="card">
+            <div class="card-head"><h2 class="card-title">运行状态</h2><a id="downloadDiagnostics" class="btn btn-primary" href="/api/diagnostics">导出当天脱敏诊断</a></div>
+            <div class="activity-grid" id="runtimeTiles"></div>
+            <div class="ops-controls"><label><input type="checkbox" id="observeRed"> 红灯时仍接收星标到价观察</label><button class="btn btn-sm" id="checkBackend">检查本地连接</button><span id="backendDetail"></span></div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2 class="card-title">今日未提醒解释</h2><input type="date" id="logDate"></div>
+            <div id="dailyExplanation" aria-live="polite"></div>
+            <details><summary>16:30 收盘复盘 · 本地报告</summary>
+              <label><input type="checkbox" id="pushDigest">允许向已配置的通知通道发送汇总（不含逐笔交易）</label>
+              <div id="digest" style="white-space:pre-line;margin-top:10px"></div>
+            </details>
+          </div>
+          <div class="card">
+            <div class="ops-controls">
+              <select id="logSource"><option value="">全部来源</option><option value="auto">系统自动</option><option value="manual">我的操作</option></select>
+              <select id="logLevel"><option value="">全部级别</option><option value="error">错误</option><option value="alert">提醒</option><option value="info">状态</option></select>
+              <select id="logEvent"><option value="">全部事件</option></select>
+              <input id="logSymbol" maxlength="6" placeholder="股票代码" size="8">
+              <button class="btn" id="logRefresh">查询</button><button class="btn" id="logPrevious">上一页</button><button class="btn" id="logNext">下一页</button>
+            </div>
+            <div class="table-wrap"><table><thead><tr><th>北京时间</th><th>来源</th><th>任务</th><th>股票</th><th>事件</th><th>耗时 ms</th></tr></thead><tbody id="logRows"></tbody></table></div>
+          </div>
+        </section>
         <section id="page-settings" class="page-view">
           <div class="grid-2">
             <div class="card">
               <div class="card-head"><h2 class="card-title">1. 账户资金与默认风控</h2></div>
               <div class="grid-2" style="gap:10px">
-                <div class="field"><label>账户总资金 (元)</label><input id="s_total_asset" type="number" step="100" /></div>
+                <div class="field"><label>起始本金 (元)</label><input id="s_total_asset" type="number" step="100" /></div>
                 <div class="field"><label>单笔最大亏损上限 (元)</label><input id="s_max_risk_yuan" type="number" step="10" /></div>
                 <div class="field"><label>最低扣费盈亏比门槛</label><input id="s_min_rr" type="number" step="0.1" /></div>
                 <div class="field"><label>佣金率 (万分之)</label><input id="s_commission_wan" type="number" step="0.5" /></div>
@@ -713,6 +765,8 @@
                 <span>单边最低 5 元佣金 <span class="tip" data-tip="大部分券商默认单笔佣金不足 5 元按 5 元收；如果你已开通免5请取消勾选。">?</span></span>
               </label>
               <div style="margin-top:14px">
+                <label>累计净入金（入金减出金，元）<input type="number" step=".01" id="s_net_transfers"></label>
+                <label><input type="checkbox" id="s_complete">已核实实盘流水完整（未确认时有交易的账本暂停资金放行）</label>
                 <button id="btnSaveAccountSettings" class="btn btn-primary">保存账户设置</button>
               </div>
             </div>
@@ -877,7 +931,7 @@
                 </div>
                 <label class="checkbox-row" style="padding-top:4px;margin-bottom:8px">
                   <input id="s_auto_start_monitor" type="checkbox" />
-                  <span>启动工作台即自动开启盘中盯盘（锁屏/熄屏照常后台跑，只需在 Windows 电源设置里把「睡眠」设为从不）</span>
+                  <span>启动工作台即自动开启盘中盯盘（休眠、断网或退出时无法保证提醒）</span>
                 </label>
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -887,6 +941,7 @@
                   </div>
                   <div style="display:flex;gap:8px">
                     <button id="btnApplySchedule" class="btn btn-sm">写入定时任务</button>
+                    <button class="btn btn-sm" id="clearSecrets">清除指定通道凭据</button>
                     <button id="btnSaveNotifySettings" class="btn btn-primary btn-sm">保存推送与盯盘配置</button>
                   </div>
                 </div>
@@ -913,6 +968,18 @@
                 </div>
               </div>
               <div style="padding-top:12px;border-top:1px dashed var(--border);display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <div style="width:100%;overflow-wrap:anywhere">
+                  <h3>本机完整备份与恢复</h3>
+                  <p id="storageStatus"></p>
+                  <p>含账本及私密配置，仅限本人本机保管。完整备份排除技术日志。JSON 仅作部分数据交换，不是全量备份。</p>
+                  <input id="extraBackup" placeholder="可选异盘备份父目录">
+                  <button class="btn" id="backupNow">立即完整备份</button>
+                  <button class="btn" id="openStorage">打开数据文件夹</button>
+                  <input id="restoreSource" placeholder="旧目录或备份完整路径">
+                  <button class="btn" id="seeRestore">恢复预览</button>
+                  <button class="btn" id="findStorage">找回旧数据</button>
+                  <p style="white-space:pre-wrap" id="backupResult" role="status"></p>
+                </div>
                 <a class="btn" href="/api/backup/export" target="_blank" title="默认已脱敏，不含 API Key、邮箱授权码和 Webhook 密钥">导出脱敏备份 (.json · 不含密钥)</a>
                 <label class="btn" style="margin:0;cursor:pointer">
                   导入备份恢复
@@ -945,6 +1012,10 @@
           <div class="field"><label>股票代码（输 6 位自动识别）</label><input id="b_code" type="text" placeholder="例如 600872" /></div>
           <div class="field"><label>股票名称</label><input id="b_name" type="text" placeholder="例如 中炬高新" /></div>
           <div class="field"><label>买入日期（支持选历史日期）</label><input id="b_date" type="date" /></div>
+          <div class="field"><label>成交时间（未知留空）</label><input id="b_time" type="time" step="1"></div>
+          <div class="field"><label>实际买费（留空估算）</label><input id="b_fee" type="number" min="0" step="0.01"></div>
+          <div class="field"><label>成交来源</label><select id="b_origin"><option>自主判断</option><option>系统提示</option></select></div>
+          <div class="field"><label>本地账户别名</label><input id="b_alias" value="default"></div>
           <div class="field"><label>所用打法</label><select id="b_strategy"></select></div>
           <div class="field"><label>成交买入价 (元)</label><input id="b_price" type="number" step="0.01" /></div>
           <div class="field"><label>买入股数</label><input id="b_shares" type="number" step="100" value="100" /></div>
@@ -976,6 +1047,9 @@
         <input id="sell_trade_id" type="hidden" />
         <div class="grid-2" style="gap:10px">
           <div class="field"><label>卖出日期</label><input id="sell_date" type="date" /></div>
+          <div class="field"><label>成交时间（未知留空）</label><input id="sell_time" type="time" step="1"></div>
+          <div class="field"><label>实际卖出股数</label><input id="sell_qty" type="number" min="1"></div>
+          <div class="field"><label>实际卖费（留空估算）</label><input id="sell_fee" type="number" min="0" step="0.01"></div>
           <div class="field"><label>成交卖出价 (元)</label><input id="sell_price" type="number" step="0.01" /></div>
         </div>
         <div class="field" style="margin-top:10px">
@@ -1026,7 +1100,7 @@
       </div>
       <div class="modal-foot">
         <button class="btn" onclick="closeModal('editTradeModalBackdrop')">取消</button>
-        <button id="btnConfirmEditTrade" class="btn btn-primary">保存并立刻按新价位盯盘</button>
+        <button id="btnConfirmEditTrade" class="btn btn-primary">更新该笔持仓风控</button>
       </div>
     </div>
   </div>
@@ -1087,7 +1161,10 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.7.2"></script>
-  <script src="/static/js/app.js?v=1.7.2"></script>
-</body>
+  <script src="/static/js/chart.js?v=1.8.0"></script>
+  <script src="/static/js/operations.js"></script>
+  <script src="/static/js/coach.js?v=1.8.0"></script>
+  <script src="/static/js/ledger.js?v=1.8.0"></script>
+  <script src="/static/js/app.js?v=1.8.0"></script>
+<script src="/static/js/storage.js?v=1.8.0"></script></body>
 </html>

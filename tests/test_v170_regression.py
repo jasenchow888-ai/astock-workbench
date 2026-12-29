@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests import isolation
 import app as main_app
 from backend import db, intraday_scanner, market_data, monitor, net, strategies
 
@@ -784,7 +785,7 @@ class TestV170CoreRules(IsolatedV170TestCase):
         with patch("backend.intraday_scanner.fetch_live_quotes_strict", return_value={"quotes": {"600401": q_mon}, "index_quote": idx_mon, "rate_limited": False}), \
              patch("backend.intraday_scanner.fetch_recent_announcements", return_value=clean_ann), \
              patch("backend.intraday_scanner.dispatch_external_notification", side_effect=TimeoutError("webhook timeout")):
-            r_to = intraday_scanner.audit_and_dispatch_candidate(pre_mon, {"v1_pattern_upper": 18.50}, m1_1, t_mon)
+            r_to = intraday_scanner.audit_and_dispatch_candidate(pre_mon, {"v1_pattern_upper": 18.50}, m1_1, t_mon, clock_fn=lambda: t_mon)
         self.assertEqual(r_to["status"], "unknown")
         self.assertIn("600401", db.get_quota_usage("2026-12-29")["occupied_codes"])
 

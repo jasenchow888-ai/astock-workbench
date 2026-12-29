@@ -3,6 +3,13 @@ __pycache__/
 storage/
 *.db
 *.sqlite
+*.db-*
+backups/
+snapshot-*/
+AStockWorkbench-backups/
+binding.json
+pending.json
+*.jsonl
 .env
 config.local.json
 .DS_Store

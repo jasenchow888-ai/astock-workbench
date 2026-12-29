@@ -10,8 +10,8 @@ from decimal import Decimal
 from backend.db import (
     BUILTIN_STRATEGY_IDS,
     CURRENT_PLAN_SCHEMA_VERSION,
-    calc_a_share_fee,
-    get_settings,
+    calc_a_share_fee, real_cash_limit,
+    get_settings, get_meta,
     get_strategy,
     is_valid_cn_trading_date,
     list_trades,
@@ -267,6 +267,10 @@ _SHARED_MKT_CACHE: dict = {"ts": 0.0, "data": None}
 
 def update_shared_market_state(mkt: dict) -> dict:
     with _SHARED_MKT_LOCK:
+        def stamp(value):
+            return str(((value or {}).get("live_quote") or {}).get("time",""))
+        if stamp(mkt) and stamp(mkt)<stamp(_SHARED_MKT_CACHE.get("data")):
+            return _SHARED_MKT_CACHE["data"]
         _SHARED_MKT_CACHE["ts"] = __import__("time").time()
         _SHARED_MKT_CACHE["data"] = mkt
     return mkt
@@ -397,7 +401,7 @@ def calculate_position_plan(
     max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
 
     cash_is_estimated = available_cash is None
-    eff_cash = max(0.0, round(total_asset - used_mv, 2)) if cash_is_estimated else max(0.0, float(available_cash))
+    eff_cash = real_cash_limit(acct_cfg) if cash_is_estimated else max(0.0, float(available_cash))
     single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv, 2))
     total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv, 2))
     mv_cap = min(single_mv_cap, total_mv_cap)
@@ -494,7 +498,15 @@ def calculate_position_plan(
     buy_amt = metrics["buy_amt"]
     buy_fee = metrics["buy_fee"]
     total_cash_needed = round(buy_amt + buy_fee, 2)
-    breakeven = round((buy_amt + buy_fee + metrics["sell_fee_soft"]) / trial_shares, 3) if (trial_shares > 0 and buy_amt > 0) else buy_price
+    breakeven = buy_price
+    if trial_shares > 0 and buy_amt > 0 and 0 <= comm_wan < 1000:
+        cents = math.ceil(total_cash_needed * 100 / trial_shares - 1e-8)
+        while True:
+            proceeds = round(cents * trial_shares / 100, 2)
+            if proceeds - calc_a_share_fee(proceeds, True, comm_wan, min5) >= total_cash_needed - 1e-8:
+                breakeven = cents / 100
+                break
+            cents += 1
     fee_pct = round((metrics["total_fee"] / buy_amt) * 100.0, 2) if buy_amt > 0 else 0.0
     pos_pct = round(((same_code_mv + buy_amt) / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
     total_pos_pct = round(((used_mv + buy_amt) / total_asset) * 100.0, 1) if total_asset > 0 else 0.0
@@ -615,7 +627,7 @@ def calculate_position_plan(
             verdict = f"硬止损扣费盈亏比偏低（精确 {metrics['exact_rr']:.4f}:1）"
 
     budget_disclaimer = "注：80元等单笔预算仅按硬止损计划价估算，实际遇到隔夜跳空、跌停或流动性不足时亏损可能超出预算。"
-    cash_note = "可用资金按本地账户净值与持仓市值估算（未接入券商真实余额，请以券商 App 为准）。" if cash_is_estimated else ""
+    cash_note = "现金根据本地已核对流水估算，未接入券商。未确认账本完整时可用现金待核，不放行。" if cash_is_estimated else ""
 
     return {
         "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
@@ -927,6 +939,11 @@ def get_real_portfolio_exposure(exclude_code: str | None = None, code_for_same: 
     return round(used_mv, 2), round(same_mv, 2)
 
 
+def confirmed_bar(bar_date, market, finalized_date, demo):
+    return bool(not demo and market.get("freshness")=="confirmed_close"
+                and finalized_date==bar_date==market.get("date"))
+
+
 def get_stock_detail(code: str, with_announcements: bool = False, period: str = "day") -> dict:
     from backend.market_data import load_stock_period_bars
 
@@ -1039,6 +1056,9 @@ def get_stock_detail(code: str, with_announcements: bool = False, period: str = 
         "period": p_mode,
         "is_demo": is_demo,
         "quote_fresh": q_fresh,
+        "quote_time": live_q.get("time") if q_fresh else None,
+        "confirmed_close_date": (get_meta("kline_finalized_dates",{}) or {}).get(c) if not is_demo else None,
+        "holdings": [t for t in list_trades("open","real") if t["code"] == c],
         "indicators": ind,
         "fundamentals": fund,
         "plan": plan,
@@ -1082,14 +1102,26 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
 
     # Step 1: Load & compute real indicators for all candidates
     analyzed = []
+    rejects = []
+    reject_counts = {}
+
+    def drop(code, reason, name="", sector=""):
+        reject_counts[reason] = reject_counts.get(reason, 0) + 1
+        if len(rejects) < 400:
+            rejects.append(
+                dict(code=code, name=name or code, sector=sector, reason=reason, first_block=reason)
+            )
+
     for c in codes:
         bars, is_demo_bar = load_stock_bars(c, limit=120)
+        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         if has_real and is_demo_bar:
+            drop(c, "演示或缺失日线", meta.get("name"), meta.get("sector"))
             continue
         if len(bars) < 60:
+            drop(c, "历史日线不足60根", meta.get("name"), meta.get("sector"))
             continue
         ind = compute_indicators(bars, float_shares=float_map.get(c))
-        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         fund = f_map.get(c, {})
         analyzed.append((c, meta, fund, ind))
 
@@ -1126,49 +1158,64 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
 
     # Step 3: Filter non-turnover gates & strategy patterns
     pre_candidates = []
+    if missing_fundamentals:
+        for c, meta, fund, ind in analyzed:
+            drop(c, "财务门槛已启用但本地资料未核验", meta.get("name"), fund.get("sector") or meta.get("sector"))
     if not missing_fundamentals:
         for c, meta, fund, ind in analyzed:
             sector_name = fund.get("sector") or meta.get("sector", "沪深主板")
             if inc_sectors and sector_name not in inc_sectors:
+                drop(c, "不在纳入行业", meta.get("name"), sector_name)
                 continue
             if exc_sectors and any(ex in sector_name for ex in exc_sectors):
+                drop(c, "行业被排除", meta.get("name"), sector_name)
                 continue
 
             close = ind["close"]
             if not (params.get("min_price", 0) <= close <= params.get("max_price", 9999)):
+                drop(c, "价格不在策略区间", meta.get("name"), sector_name)
                 continue
             if min_amt > 0:
                 if ind["amt20_yi"] is None or ind["amt20_yi"] < min_amt:
+                    drop(c, "成交额不足或未知", meta.get("name"), sector_name)
                     continue
             if not (params.get("min_day_chg", -20) <= ind["chg_pct"] <= params.get("max_day_chg", 20)):
+                drop(c, "当日涨跌幅超出范围", meta.get("name"), sector_name)
                 continue
             if params.get("require_above_ma60", True) and close < ind["ma60"]:
+                drop(c, "收盘低于MA60", meta.get("name"), sector_name)
                 continue
             if ind["vol20_pct"] > params.get("max_vol20_pct", 100):
+                drop(c, "波动超出上限", meta.get("name"), sector_name)
                 continue
 
             vr = ind["v_ratio"]
             if max_vr < 99.0:
                 if vr is None or vr > max_vr:
+                    drop(c, "量比超限或未知", meta.get("name"), sector_name)
                     continue
 
             dist_h = ind["dist_to_high_pct"]
             if min_dist > 0:
                 if dist_h is None or dist_h < min_dist:
+                    drop(c, "距前高空间不足或未知", meta.get("name"), sector_name)
                     continue
 
             rps = rps_lookup.get(c, 50.0)
             if rps < params.get("min_rps", 0):
+                drop(c, "RPS低于门槛", meta.get("name"), sector_name)
                 continue
 
             # Strict fundamental gates: NEVER bypass when cache empty or unverified
             if need_ocf:
                 ocf_v = fund.get("ocf")
                 if ocf_v is None or ocf_v <= 0:
+                    drop(c, "经营现金流未核验或不为正", meta.get("name"), sector_name)
                     continue
             if need_deduct_yoy:
                 yoy_v = fund.get("deduct_yoy")
                 if (not fund.get("deduct_verified")) or yoy_v is None or yoy_v < min_yoy:
+                    drop(c, "扣非同比未核验或低于门槛", meta.get("name"), sector_name)
                     continue
 
             # Exact MA mapping (07): 5 -> ma5, 10 -> ma10, 20 -> ma20
@@ -1184,8 +1231,10 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             score = 60.0
             if engine_type == "v1_ultrashort":
                 if vr is None:
+                    drop(c, "V1量比未知", meta.get("name"), sector_name)
                     continue
                 if not (ind["ma20"] >= ind["ma60"] * 0.98 and (near_ma or vr <= 1.05)):
+                    drop(c, "V1回踩形态不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = "突破后缩量回踩" if vr < 0.9 else "上升趋势回踩企稳"
                 score = 70 + max(0.0, 1.2 - vr) * 20 + dist_score
@@ -1194,11 +1243,13 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
                 hi20_p = ind.get("hi20_prev")
                 is_mode_b = (hi20_p is not None) and (close > hi20_p) and (vr is not None) and (1.2 <= vr <= 2.5)
                 if not (is_mode_a or is_mode_b):
+                    drop(c, "V2.1形态不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = "模式A·低波回踩(主力)" if is_mode_a else "模式B·温和突破(辅)"
                 score = (88 if is_mode_a else 78) - ind["vol20_pct"] * 5
             elif engine_type == "minervini_vcp":
                 if ind["vcp_ratio"] > 0.85 or ind["ma20"] < ind["ma60"]:
+                    drop(c, "VCP收缩或均线不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = f"VCP 收缩比 {ind['vcp_ratio']}"
                 vr_bonus = (1.0 - min(vr, 1.0)) * 20 if vr is not None else 0.0
@@ -1206,12 +1257,14 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             elif engine_type == "rps_leader_dip":
                 # Keep RPS original rule: MA10 >= MA20 * 0.98 (do NOT alter RPS design)
                 if ind["ma10"] < ind["ma20"] * 0.98:
+                    drop(c, "RPS均线结构不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = f"RPS {rps:.0f} 强势低吸"
                 vr_bonus = max(0.0, 1.1 - vr) * 20 if vr is not None else 0.0
                 score = rps * 0.8 + vr_bonus
             else:
                 if not near_ma and vr_num > 1.2:
+                    drop(c, "自定义条件不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = "自定义条件命中"
                 score = 70 + rps * 0.2
@@ -1224,6 +1277,8 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     # Compute current real portfolio MV once for accurate candidate risk-plan evaluation
     used_mv, _ = get_real_portfolio_exposure()
     open_real = list_trades("open", account_type="real")
+    finalized = get_meta("kline_finalized_dates", {}) or {}
+    scan_cash = real_cash_limit(acct)
     same_mv_by_code: dict[str, float] = {}
     for t in open_real:
         same_mv_by_code[t["code"]] = same_mv_by_code.get(t["code"], 0.0) + round(float(t["buy_price"]) * int(t["shares"]), 2)
@@ -1237,8 +1292,10 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             real_turnover = ind["turnover"]
         if need_turnover_gate:
             if real_turnover is None:
+                drop(c, "换手率未知", meta.get("name"))
                 continue
             if not (min_turn <= real_turnover <= max_turn):
+                drop(c, "换手率超出范围", meta.get("name"))
                 continue
 
         close = ind["close"]
@@ -1254,6 +1311,7 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             acct,
             used_mv=used_mv,
             same_code_mv=same_mv_by_code.get(c, 0.0),
+            available_cash=scan_cash,
             market=market,
             is_demo_data=demo_flag,
         )
@@ -1265,6 +1323,8 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
                 "name": meta.get("name", c),
                 "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
                 "close": close,
+                "bar_date": ind["date"],
+                "confirmed_close": confirmed_bar(ind["date"],market,finalized.get(c),demo_flag),
                 "chg_pct": ind["chg_pct"],
                 "turnover": real_turnover,
                 "amt20_yi": ind["amt20_yi"],
@@ -1310,13 +1370,17 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         for item in top_candidates:
             item["risk"] = ann_map.get(item["code"])
 
-    save_scan_history(strategy_id, st["name"], market["date"], market["light"], top_candidates)
+    stamp = now_beijing()
+    for item in top_candidates:
+        item["saved_at"] = stamp.strftime("%Y-%m-%d %H:%M:%S")
+    save_scan_history(strategy_id, st["name"], stamp.date().isoformat(), market["light"], top_candidates)
     return {
         "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "strategy_id": strategy_id,
         "engine_type": engine_type,
         "strategy_name": st["name"],
-        "scan_date": market["date"],
+        "scan_date": stamp.date().isoformat(),
+        "index_date": market["date"],
         "market_light": market["light"],
         "market_level": market["level"],
         "market_freshness": market.get("freshness", ""),
@@ -1326,6 +1390,16 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         "scanned_count": len(analyzed),
         "matched_count": len(candidates),
         "results": top_candidates,
+        "rejects": rejects,
+        "reject_counts": reject_counts,
+        "market_evidence": dict(
+            light=market.get("light"),
+            level=market.get("level"),
+            date=market.get("date"),
+            freshness=market.get("freshness"),
+            as_of=stamp.isoformat(timespec="seconds"),
+        ),
+        "industry_evidence": "点时行业取本地财务/名单缓存，缺失标未知，不回填未来分类",
     }
 
 
@@ -1363,7 +1437,7 @@ def compute_max_buy_price_ceiling(
     max_single_pct = float(acct_cfg.get("max_single_pos_pct", 40.0)) / 100.0
     max_total_pct = float(acct_cfg.get("max_total_pos_pct", 80.0)) / 100.0
 
-    eff_cash = max(0.0, round(total_asset - used_mv, 2)) if available_cash is None else max(0.0, float(available_cash))
+    eff_cash = real_cash_limit(acct_cfg) if available_cash is None else max(0.0, float(available_cash))
     single_mv_cap = max(0.0, round(total_asset * max_single_pct - same_code_mv, 2))
     total_mv_cap = max(0.0, round(total_asset * max_total_pct - used_mv, 2))
     mv_cap = min(single_mv_cap, total_mv_cap)
@@ -1449,6 +1523,7 @@ def build_structural_opportunity_plan(
     available_cash: float | None = None,
     market: dict | None = None,
     pattern_upper_bound: float | None = None,
+    pattern_lower_bound: float | None = None,
     stop_min_pct: float = 3.0,
     stop_max_pct: float = 7.5,
     soft_ratio: float = 0.6,
@@ -1524,6 +1599,17 @@ def build_structural_opportunity_plan(
             pattern_upper_bound=pattern_upper_bound,
             soft_ratio=soft_ratio,
         )
+        # Width constraints are exact, even where the displayed percentage rounds.
+        min_price=math.ceil(hard_stop*100/(1-stop_min_pct/100)-1e-8)/100
+        max_price=math.floor(hard_stop*100/(1-stop_max_pct/100)+1e-8)/100
+        min_price=max(min_price,math.ceil((pattern_lower_bound or 0)*100-1e-8)/100)
+        if ceiling["max_buy_price"] and ceiling["max_buy_price"]>max_price:
+            clipped=compute_max_buy_price_ceiling(hard_stop,target_price,lot_for_ceil,acct_cfg,
+                used_mv=used_mv,same_code_mv=same_code_mv,available_cash=available_cash,
+                pattern_upper_bound=max_price,soft_ratio=soft_ratio)
+            ceiling.update(max_buy_price=clipped["max_buy_price"],ceiling_metrics=clipped["ceiling_metrics"])
+        if buy_price<min_price or buy_price>max_price or abs(buy_price*100-round(buy_price*100))>1e-6:
+            reasons.append("卖一不在有效形态、止损宽度与价格档交集")
         if not plan["executable"]:
             reasons.append(plan["verdict"])
         elif ceiling["max_buy_price"] is None or buy_price > ceiling["max_buy_price"] + 1e-6:
@@ -1545,6 +1631,8 @@ def build_structural_opportunity_plan(
         "soft_stop_ratio": float(soft_ratio),
         "target_price": target_price,
         "stop_width_pct": stop_width_pct,
+        "min_buy_price": min_price if plan and ceiling["max_buy_price"] and min_price<=ceiling["max_buy_price"] else None,
+        "ceiling_metrics":ceiling["ceiling_metrics"],
         "rr_fee_max_buy": ceiling["rr_fee_max_buy"],
         "pattern_upper_bound": ceiling["pattern_upper_bound"],
         "max_buy_price": ceiling["max_buy_price"],
