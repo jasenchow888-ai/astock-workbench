@@ -692,6 +692,11 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
         counted = set()
 
         # A. 实盘持仓股：硬止损全天生效，软止损与破MA5仅尾盘 14:40-14:57 确认；风险严格优先于止盈；不受早盘保护与额度限制
+        pending_risk={}
+        def risk_alert(code,name,key,reason,threshold,kind,title,body,price):
+            group=pending_risk.setdefault((t.get("account_id"),code,reason),[])
+            group.append((code,name,key,reason,threshold,kind,title,body,price))
+
         for t in open_trades:
             c = t["code"]
             name = t["name"]
@@ -706,7 +711,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 # 连续 3 轮以上持仓行情失联时主动提示监控失联（单次抖动仅记入 quote_warnings 不误报）
                 if streak_map[c] >= 3:
                     msg = f"持仓监控失联：{name}({c}) 连续 {streak_map[c]} 轮未获有效实时报价（{q_reason}），请直接在券商App核对持仓与条件单。"
-                    _emit(c, name, f"trade_{t['id']}", "holding_quote_lost", "lost", "info", "持仓行情失联警示", msg, 0.0)
+                    risk_alert(c, name, f"trade_{t['id']}", "holding_quote_lost", "lost", "info", "持仓行情失联警示", msg, 0.0)
                 continue
             streak_map[c] = 0
 
@@ -720,7 +725,11 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             peak_db = float(t.get("peak_price") or 0)
             trail6 = round(buy_p * 1.06, 2) if buy_p > 0 else 0.0
             is_bought_today = buy_date == today_str
-            t1_note = "（今日买入受T+1限制，明早开盘处理）" if is_bought_today else ""
+            from .ledger import trading
+            locked=is_bought_today or not trading(buy_date) or buy_date>today_str
+            t1_note=f" 批次 #{t['id']} · {t['shares']} 股 · 行情 {q.get('time')}。"
+            t1_note+=("T+1 锁定，当日不可卖。" if is_bought_today else "可卖待核。" if locked else f"本地估计可卖 {t['shares']} 股。")
+            t1_note+=("买一缺失。" if not q.get("bid1") else f"买一 {q['bid1']}。")+"跳空、跌停或冻结可能无法成交，须券商人工复核。"
             entity = f"trade_{t['id']}"
 
             # Always record verified post-buy peak price (shielding buy-day high_today!)
@@ -739,34 +748,47 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if hard_stop > 0 and price <= hard_stop:
                 risk_triggered = True
                 msg = f"注意，{name}已跌破盘中硬止损价 {hard_stop:.2f} 元，现价 {price:.2f} 元。{t1_note}"
-                _emit(c, name, entity, "hard_stop", f"{hard_stop:.2f}", "stop_loss", "触及盘中硬止损", msg, price)
+                risk_alert(c, name, entity, "hard_stop", f"{hard_stop:.2f}", "stop_loss", "触及盘中硬止损", msg, price)
             # 2) 尾盘软止损（14:40-14:57 确认，风险优先于止盈）
             elif soft_stop > 0 and price <= soft_stop:
                 if is_tail_window:
                     risk_triggered = True
-                    msg = f"尾盘确认：{name}仍低于软止损价 {soft_stop:.2f} 元，现价 {price:.2f} 元，按纪律收盘前执行止损。{t1_note}"
-                    _emit(c, name, entity, "soft_stop_tail", f"{soft_stop:.2f}", "stop_loss", "尾盘确认触及软止损", msg, price)
+                    msg = f"尾盘确认：{name}仍低于软止损价 {soft_stop:.2f} 元，现价 {price:.2f} 元，请在收盘前核对风险。{t1_note}"
+                    risk_alert(c, name, entity, "soft_stop_tail", f"{soft_stop:.2f}", "stop_loss", "尾盘确认触及软止损", msg, price)
                 elif force:
                     risk_triggered = True
                     msg = f"{name}盘中暂低于软止损 {soft_stop:.2f} 元（现价 {price:.2f} 元），尚未到 14:40 尾盘确认窗口，切勿盘中慌割。"
-                    _emit(c, name, entity, "soft_stop_preview", f"{soft_stop:.2f}", "info", "盘中进入软止损观察区", msg, price)
+                    risk_alert(c, name, entity, "soft_stop_preview", f"{soft_stop:.2f}", "info", "盘中进入软止损观察区", msg, price)
 
             # 3) 止盈提醒：仅当本轮未触发止损风险时执行（避免同笔同时报止损与止盈）
             if not risk_triggered:
                 if target_p > 0 and price >= target_p:
                     msg = f"注意，{name}已到达目标止盈价 {target_p:.2f} 元，现价 {price:.2f} 元。{t1_note}"
-                    _emit(c, name, entity, "tp_target", f"{target_p:.2f}", "take_profit", "触及目标止盈价", msg, price)
+                    risk_alert(c, name, entity, "tp_target", f"{target_p:.2f}", "take_profit", "触及目标止盈价", msg, price)
                 elif trail6 > 0 and max_high_since_buy >= trail6:
                     if is_tail_window and ma5_live > 0 and price < ma5_live:
                         msg = (
                             f"尾盘移动止盈：{name}买入后最高 {max_high_since_buy:.2f} 元已启动+6%保护，"
-                            f"尾盘跌破MA5({ma5_live:.2f}元)，现价 {price:.2f} 元，按纪律止盈。{t1_note}"
+                            f"尾盘跌破MA5({ma5_live:.2f}元)，现价 {price:.2f} 元，请核对移动保护。{t1_note}"
                         )
-                        _emit(c, name, entity, "tp_ma5", f"{trail6:.2f}", "take_profit", "尾盘破MA5移动止盈", msg, price)
+                        risk_alert(c, name, entity, "tp_ma5", f"{trail6:.2f}", "take_profit", "尾盘破MA5移动止盈", msg, price)
                     elif price >= trail6:
                         msg = f"注意，{name}已到达+6%移动止盈启动价 {trail6:.2f} 元（现价 {price:.2f} 元），后续改按尾盘跌破5日线止盈。"
-                        _emit(c, name, entity, "tp_trail6", f"{trail6:.2f}", "take_profit", "触及+6%移动止盈", msg, price)
+                        risk_alert(c, name, entity, "tp_trail6", f"{trail6:.2f}", "take_profit", "触及+6%移动止盈", msg, price)
 
+                elif near_pct and target_p>price>=target_p*(1-near_pct):
+                    risk_alert(c,name,entity,"near_target",str(target_p),"info","接近目标价",f"{name} 现价 {price} 接近目标 {target_p}。"+t1_note,price)
+            if not risk_triggered and near_pct and hard_stop<price<=hard_stop*(1+near_pct):
+                risk_alert(c,name,entity,"near_hard",str(hard_stop),"info","接近硬止损",f"{name} 现价 {price} 接近硬止损 {hard_stop}。"+t1_note,price)
+
+        for group in sorted(pending_risk.values(),key=lambda g:g[0][3]!="hard_stop"):
+            if len(group)==1:
+                _emit(*group[0])
+            else:
+                code,name,_,reason,_,kind,title,_,last=group[0]
+                ordered=sorted(group,key=lambda x:x[2])
+                _emit(code,name,"trade_"+"_".join(x[2][6:] for x in ordered),reason,"_".join(x[4] for x in ordered),
+                      kind,title,"\n".join(x[7] for x in ordered),last)
         MONITOR_STATE.update(holding_count=len(holding_codes),holding_at=now_dt.isoformat(timespec="seconds"),
             holding_protection_degraded=holding_degraded,star_count=len(focus_items),
             holding_duration_ms=round((time.perf_counter()-t_start)*1000,2))

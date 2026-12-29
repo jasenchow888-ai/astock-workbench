@@ -496,6 +496,10 @@
                 </div>
               </div>
 
+              <details id="coach" class="coach-box" open>
+                <summary id="coachTitle">看图教练 · 等待选股</summary>
+                <div id="coachBody"></div>
+              </details>
               <!-- 图表 + 右侧免费五档与成交明细 -->
               <div class="chart-stage">
                 <div class="chart-box">
@@ -520,6 +524,8 @@
 
             <!-- 右栏：实时联动仓位与盈亏比计算器 -->
             <div class="calc-panel">
+              <section id="planCard" class="coach-box">实时交易计划 · 等待选股</section>
+              <details open><summary style="cursor:pointer;margin-bottom:10px">手动试算 · 不会更改实际持仓</summary>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap">
                 <span style="font-weight:700;font-size:15px">联动仓位计算器</span>
                 <div style="display:flex;align-items:center;gap:8px">
@@ -621,7 +627,7 @@
                   <button id="btnBoughtPaperFromCalc" class="btn btn-amber" style="flex:1">记入模拟盘测试</button>
                 </div>
                 <button id="btnAiCritiquePlan" class="btn" style="width:100%">让 AI 给这笔计划挑刺</button>
-              </div>
+              </div></details>
             </div>
           </div>
         </section>
@@ -1149,6 +1155,7 @@
 
   <script src="/static/js/chart.js?v=1.8.0"></script>
   <script src="/static/js/operations.js"></script>
+  <script src="/static/js/coach.js?v=1.8.0"></script>
   <script src="/static/js/ledger.js?v=1.8.0"></script>
   <script src="/static/js/app.js?v=1.8.0"></script>
 <script src="/static/js/storage.js?v=1.8.0"></script></body>

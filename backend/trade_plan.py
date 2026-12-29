@@ -1,0 +1,298 @@
+"""Read-only assessment. Only scanner final audit can produce a live entry."""
+
+import hashlib
+from statistics import fmean
+from . import db, ledger, quotes, market_data as md, strategies as st
+from .forecast_features import features, confirmed, coach
+from .intraday_scanner import _session_bucket_for_time
+
+
+def version(data):
+    return hashlib.sha256(ledger.dump(data).encode()).hexdigest()[:16]
+
+
+def t_trial(pos, p, cfg):
+    q = ledger.quantity(p["shares"])
+    if q % 100 or q > pos["sellable"]:
+        raise ValueError("须使用已有可卖底仓，回补为100股整手")
+    b, s = [ledger.cents(db.valid_price(p[k])) for k in ("buy", "sell")]
+    friction = ledger.cents(db.valid_price(p.get("slippage", 0), True))
+    minimum = ledger.cents(db.valid_price(p.get("minimum", 0), True))
+    if min(b, s) <= 0:
+        raise ValueError("买卖价格无效")
+    bf = ledger.fee(b * q, False, cfg)
+    sf = ledger.fee(s * q, True, cfg)
+    spent = b * q + bf
+    received = s * q - sf
+    diff = received - spent - friction
+    limit = ledger.breakeven(q, spent + friction + max(1, minimum), cfg)
+    return dict(
+        qty=q,
+        buy_fee=ledger.money(bf),
+        sell_fee=ledger.money(sf),
+        improvement=ledger.money(diff),
+        min_gap=round(limit - ledger.money(b), 2),
+        diluted=ledger.money(ledger.cents(pos["base"]) - diff) / pos["total"],
+        locked=pos["locked"] + q,
+        buy_first_cash=ledger.money(spent),
+        sell_first_cash=ledger.money(max(0, spent - received)),
+        only_buy=pos["total"] + q,
+        only_sell=pos["total"] - q,
+        executable=False,
+    )
+
+
+def holding(pos, q, cfg, day, fresh):
+    qty = pos["sellable"]
+    bid = q.get("bid1") if fresh else None
+    flows = []
+    for t in pos["batches"]:
+        lock = (
+            t["buy_date"] >= day
+            or not ledger.trading(t["buy_date"])
+            or not ledger.trading(day)
+        )
+        price = q.get("price") if fresh else None
+        hard = t.get("hard_stop") or 0
+        target = t.get("target_price") or 0
+        status = (
+            "报价待核"
+            if not price
+            else "触及硬止损"
+            if price <= hard
+            else "触及目标"
+            if target and price >= target
+            else "进入软保护区，待尾盘确认"
+            if price <= (t.get("soft_stop") or 0)
+            else "持有观察"
+        )
+        flows.append(
+            dict(
+                id=t["id"],
+                qty=t["shares"],
+                price=t["buy_price"],
+                hard=hard,
+                soft=t.get("soft_stop"),
+                target=target,
+                locked=lock,
+                peak=t.get("peak_price"),
+                status=status,
+                unlock=ledger.next_day(t["buy_date"]),
+            )
+        )
+    receipts = None
+    if bid and bid > 0 and qty:
+        gross = qty * ledger.cents(bid)
+        receipts = ledger.money(gross - ledger.fee(gross, True, cfg))
+    return {
+        k: pos[k]
+        for k in (
+            "account_id",
+            "total",
+            "sellable",
+            "locked",
+            "lot_cost",
+            "diluted",
+            "breakeven",
+            "realized",
+            "base",
+        )
+    } | dict(lots=flows, bid_proceeds=receipts)
+
+
+def assessment(code, now=None):
+    code = db.valid_code(code)
+    now = now or md.now_beijing()
+    day = str(now.date())
+    final = db.get_meta("kline_finalized_dates", {}).get(code)
+    expected = str(md.latest_cn_trading_date(now.date(), include_today=now.hour >= 15))
+    rows = md.local_holding_bars(code, 180)
+    cutoff = min(expected, final or expected)
+    bars = confirmed(rows, cutoff)
+    f = features(bars, cutoff)
+    market = st.get_shared_market_state(max_age_sec=12, allow_live_fetch=False)
+    gate = market.get("level") or "unconfirmed"
+    cfg = db.get_settings()["account"]
+    account = db.ledger_cash(cfg)
+    inventory = db.list_trades("open", "real")
+    qmap = quotes.recent({code} | {t["code"] for t in inventory}, 86400)
+    q = qmap.get(code, {})
+    source = md.parse_quote_timestamp_bj(q.get("time"))
+    age = round((now - source).total_seconds(), 2) if source else None
+
+    def current(item):
+        return bool(
+            item
+            and md.is_quote_fresh_for_live(
+                item, now, max_stale_seconds=30, allow_post_close=True
+            )[0]
+        )
+
+    fresh = current(q) and 0 <= age <= 30
+    held = (
+        [
+            holding(r, q, cfg, day, fresh)
+            for r in ledger.positions(day)
+            if r["code"] == code
+        ]
+        if any(t["code"] == code for t in inventory)
+        else []
+    )
+    valuation = all(current(qmap.get(t["code"])) for t in inventory)
+    used = (
+        sum(qmap[t["code"]]["price"] * t["shares"] for t in inventory)
+        if valuation
+        else None
+    )
+    reserved, items = db.get_active_reserved_cash(day)
+    cash = (
+        round(max(0, account["cash"] - reserved), 2)
+        if account["verified"] and valuation
+        else None
+    )
+    void = db.is_code_voided_today(day, code)
+    window = ledger.trading(day) and _session_bucket_for_time(now)[0]
+    blocks = []
+    if void:
+        blocks.append("VOIDED")
+    if held:
+        blocks.append("HOLDING")
+    if not window:
+        blocks.append("WINDOW_CLOSED")
+    if gate == "red":
+        blocks.append("MARKET_RED")
+    elif (
+        gate not in ("green", "yellow")
+        or market.get("freshness") != "intraday_live"
+        or not market.get("v1_eligible")
+        or not md.is_quote_fresh_for_live(
+            market.get("live_quote"), now, max_stale_seconds=30
+        )[0]
+    ):
+        blocks.append("MARKET_UNCONFIRMED")
+    if not fresh:
+        blocks.append("QUOTE_STALE")
+    ask = q.get("ask1")
+    if not ask or not q.get("bid1") or q["bid1"] > ask or not q.get("volume"):
+        blocks.append("NO_BOOK")
+    if cash is None or cash <= 0:
+        blocks.append("CASH_OR_POSITION")
+    if not f or len(bars) < 60 or final != expected:
+        blocks.append("HISTORY")
+    active = db.get_active_discovery_plan(day, code)
+    params = (db.get_strategy("v1_ultrashort") or {}).get("params", {})
+    n = int(params.get("pullback_ma", 10))
+    band = float(params.get("pullback_band_pct", 3)) / 100
+    zone = plan = None
+    after = final == day and now.hour >= 15
+    if len(bars) >= 60 and n in (5, 10, 20):
+        ma = fmean(b["close"] for b in bars[-n:])
+        floor = ma * (1 - 0.6 * band)
+        cap = ma * (1 + band)
+        if active and active.get("pattern_upper_bound") and not after:
+            cap = min(cap, active["pattern_upper_bound"])
+        lo = min(b["low"] for b in bars[-5:])
+        hi = max(b["high"] for b in bars[-60:])
+        zone = dict(ma=ma, n=n, low=lo, high=hi, floor=floor, cap=cap)
+        if fresh and not after and q.get("prev_close") != f["close"]:
+            blocks.append("REFERENCE")
+        if (
+            fresh
+            and ask
+            and ask > 0
+            and not after
+            and not held
+            and "HISTORY" not in blocks
+            and "REFERENCE" not in blocks
+        ):
+            if ask > cap:
+                blocks.append("OVER_PRICE")
+            if ask < floor:
+                blocks.append("WAIT_ZONE")
+            if q.get("low") and cash is not None:
+                plan = st.build_structural_opportunity_plan(
+                    ask,
+                    q["low"],
+                    lo,
+                    hi,
+                    False,
+                    cfg,
+                    used_mv=(used or 0) + reserved,
+                    available_cash=cash,
+                    pattern_lower_bound=floor,
+                    pattern_upper_bound=cap,
+                    market=market,
+                )
+                if not plan["eligible"]:
+                    blocks.append("NO_LOT")
+    if not held:
+        blocks.extend(["M1_UNVERIFIED", "ANN_INCOMPLETE"])
+    # A preserved audit is shown separately. Never revive an old notification on refresh.
+    audit = next(
+        (
+            x
+            for x in db.list_opportunity_events(day)
+            if x["code"] == code and x.get("payload", {}).get("expires")
+        ),
+        None,
+    )
+    if audit:
+        audit = {
+            k: audit.get(k)
+            for k in (
+                "status",
+                "created_at",
+                "buy_price",
+                "shares",
+                "max_buy_price",
+                "hard_stop",
+                "target_price",
+                "payload",
+            )
+        }
+    revision = version([inventory, cash, items, cfg])
+    identity = active.get("plan_id") if active and not after else None
+    result = dict(
+        code=code,
+        plan_id=identity or "观察-" + version([code, cutoff, zone]),
+        source_time=q.get("time"),
+        received_at=q.get("received_at"),
+        age=age,
+        fresh=fresh,
+        price=q.get("price"),
+        ask=ask,
+        bid=q.get("bid1"),
+        vwap=q.get("vwap") if q.get("amount") and q.get("volume") else None,
+        trade_date=day,
+        as_of=now.isoformat(timespec="seconds"),
+        ledger_revision=revision,
+        phase="HOLDING"
+        if held
+        else "VOIDED"
+        if void
+        else "PREPLAN"
+        if not window
+        else "BLOCKED"
+        if len(blocks) > 2
+        else "WAIT_STABILIZE",
+        cash=cash,
+        reserved=reserved,
+        used=used,
+        budget=cfg["max_risk_yuan"],
+        min_rr=cfg["min_rr"],
+        holdings=held,
+        structure=zone,
+        plan=plan,
+        formal_shares=0,
+        last_audit=audit,
+        executable=False,
+        features=f,
+        confirmed_close=final == expected and bool(f),
+        coach=coach(f, gate, blocks),
+        next_day=ledger.next_day(day),
+        reasons=blocks,
+    )
+    result["snapshot_id"] = version(
+        {k: v for k, v in result.items() if k not in ("age", "as_of")}
+    )
+    return result

@@ -1346,3 +1346,8 @@ tbody tr:hover {
 #page-operations summary {cursor:pointer;color:#2257bf}
 #backendPulse {order:2}
 
+.coach-box { background:var(--bg-panel,#fff); border:1px solid var(--border,#dce4ef); border-radius:10px; padding:10px 12px; font-size:12.5px; line-height:1.7; margin-bottom:10px; max-height:30vh; overflow:auto; overflow-wrap:anywhere; flex-shrink:0; }
+.coach-box summary, #page-journal summary, #dashHoldingsBody summary {cursor:pointer; color:#255cb2; font-weight:600}
+.coach-box p {margin:6px 0}
+#planCard {max-height:none;flex-shrink:0;background:#f6f9ff}
+#planCard .btn {margin:6px 4px 4px 0}

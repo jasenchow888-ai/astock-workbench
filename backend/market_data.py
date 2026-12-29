@@ -25,7 +25,7 @@ from backend.db import (
     save_settings,
     set_meta,
 )
-from backend.net import RateLimitError, smart_get
+from backend.net import RateLimitError, smart_get, _TLS
 from backend.storage import TEST, store
 
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
@@ -1116,7 +1116,7 @@ def fetch_batch_real_turnovers(codes: list[str], progress_cb=None) -> dict[str, 
                     continue
                 body = line.split('="', 1)[1].rstrip('";')
                 parts = body.split("~")
-                if len(parts) < 46:
+                if len(parts) < 46 or parts[2] not in chunk:
                     continue
                 code = str(parts[2]).zfill(6)
                 price = _parse_optional_float(parts[3]) or 0.0
@@ -1279,7 +1279,9 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
     if not codes:
         return {}
     clean_codes = [str(c).zfill(6) for c in dict.fromkeys(codes)]
-    out = {}
+    from . import quotes as shared
+    out = {} if getattr(_TLS,"holding",False) else shared.recent(clean_codes)
+    clean_codes=[c for c in clean_codes if c not in out]
     float_updates: dict[str, float] = {}
     for i in range(0, len(clean_codes), 60):
         chunk = clean_codes[i : i + 60]
@@ -1292,7 +1294,7 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
                     continue
                 body = line.split('="', 1)[1].rstrip('";')
                 parts = body.split("~")
-                if len(parts) < 46:
+                if len(parts) < 46 or parts[2] not in chunk:
                     continue
                 code = str(parts[2]).zfill(6)
                 price = _parse_optional_float(parts[3]) or 0.0
@@ -1349,12 +1351,13 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
         except Exception:
             pass
 
+    shared.publish(out)
+    if getattr(_TLS,"holding",False):return out
     if float_updates:
         try:
             _save_float_shares_updates(float_updates)
         except Exception:
             pass
-
     # Fallback for any missing code (offline or non-trading demo)
     u_map = load_universe_map()
     for c in clean_codes:
@@ -1574,6 +1577,8 @@ def fetch_live_quotes_strict(
                 pass
         missing = [c for c in clean_codes if c not in quotes]
 
+    from . import quotes as shared
+    shared.publish(quotes)
     return {
         "quotes": quotes,
         "index_quote": index_quote,
@@ -1994,7 +1999,7 @@ def fetch_orderbook_and_ticks(code: str) -> dict:
         if '="' in txt:
             body = txt.split('="', 1)[1].rstrip('";\r\n')
             parts = body.split("~")
-            if len(parts) >= 46:
+            if len(parts) >= 46 and parts[2]==c:
                 price = _parse_optional_float(parts[3]) or 0.0
                 prev_close = _parse_optional_float(parts[4]) or 0.0
                 open_p = _parse_optional_float(parts[5]) or 0.0

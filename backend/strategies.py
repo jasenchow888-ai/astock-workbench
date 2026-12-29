@@ -1478,6 +1478,7 @@ def build_structural_opportunity_plan(
     available_cash: float | None = None,
     market: dict | None = None,
     pattern_upper_bound: float | None = None,
+    pattern_lower_bound: float | None = None,
     stop_min_pct: float = 3.0,
     stop_max_pct: float = 7.5,
     soft_ratio: float = 0.6,
@@ -1553,6 +1554,17 @@ def build_structural_opportunity_plan(
             pattern_upper_bound=pattern_upper_bound,
             soft_ratio=soft_ratio,
         )
+        # Width constraints are exact, even where the displayed percentage rounds.
+        min_price=math.ceil(hard_stop*100/(1-stop_min_pct/100)-1e-8)/100
+        max_price=math.floor(hard_stop*100/(1-stop_max_pct/100)+1e-8)/100
+        min_price=max(min_price,math.ceil((pattern_lower_bound or 0)*100-1e-8)/100)
+        if ceiling["max_buy_price"] and ceiling["max_buy_price"]>max_price:
+            clipped=compute_max_buy_price_ceiling(hard_stop,target_price,lot_for_ceil,acct_cfg,
+                used_mv=used_mv,same_code_mv=same_code_mv,available_cash=available_cash,
+                pattern_upper_bound=max_price,soft_ratio=soft_ratio)
+            ceiling.update(max_buy_price=clipped["max_buy_price"],ceiling_metrics=clipped["ceiling_metrics"])
+        if buy_price<min_price or buy_price>max_price or abs(buy_price*100-round(buy_price*100))>1e-6:
+            reasons.append("卖一不在有效形态、止损宽度与价格档交集")
         if not plan["executable"]:
             reasons.append(plan["verdict"])
         elif ceiling["max_buy_price"] is None or buy_price > ceiling["max_buy_price"] + 1e-6:
@@ -1574,6 +1586,8 @@ def build_structural_opportunity_plan(
         "soft_stop_ratio": float(soft_ratio),
         "target_price": target_price,
         "stop_width_pct": stop_width_pct,
+        "min_buy_price": min_price if plan and ceiling["max_buy_price"] and min_price<=ceiling["max_buy_price"] else None,
+        "ceiling_metrics":ceiling["ceiling_metrics"],
         "rr_fee_max_buy": ceiling["rr_fee_max_buy"],
         "pattern_upper_bound": ceiling["pattern_upper_bound"],
         "max_buy_price": ceiling["max_buy_price"],

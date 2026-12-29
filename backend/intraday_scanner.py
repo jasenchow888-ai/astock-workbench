@@ -789,7 +789,7 @@ def evaluate_stage1_for_code(
     )
 
     matched_v1 = False
-    v1_pattern_upper = None
+    v1_pattern_upper = v1_pattern_lower = None
     v1_strategy_id = ""
     matched_v2_tail = False
     v2_strategy_id = ""
@@ -834,7 +834,8 @@ def evaluate_stage1_for_code(
             ):
                 matched_v1 = True
                 v1_strategy_id = sid
-                v1_pattern_upper = round(ma_ref * (1.0 + band), 2)
+                v1_pattern_upper = math.floor(ma_ref * (1.0 + band)*100+1e-9)/100
+                v1_pattern_lower = math.ceil(ma_ref*(1.0-band*0.6)*100-1e-9)/100
         elif et == "v2_slowbull":
             if ma20_live > ma60_live and near_ma and price >= open_p:
                 if max_vr >= 99.0 or (v_ratio_live is not None and v_ratio_live <= max_vr):
@@ -862,6 +863,7 @@ def evaluate_stage1_for_code(
         "matched_v1": matched_v1,
         "v1_strategy_id": v1_strategy_id,
         "ratio_limit": (strategy_params.get(v1_strategy_id) or {}).get("max_vol_ratio"),
+        "v1_pattern_lower": v1_pattern_lower,
         "v1_pattern_upper": v1_pattern_upper,
         "matched_v2_tail": matched_v2_tail,
         "v2_strategy_id": v2_strategy_id,
@@ -1223,7 +1225,7 @@ def audit_and_dispatch_candidate(
         same_code_mv=same_code_mv,
         available_cash=base_cash,
         market=mkt,
-        pattern_upper_bound=stage1_res.get("v1_pattern_upper"),
+        pattern_upper_bound=stage1_res.get("v1_pattern_upper"), pattern_lower_bound=stage1_res.get("v1_pattern_lower"),
         stop_min_pct=stop_min_pct,
         stop_max_pct=stop_max_pct,
         soft_ratio=soft_ratio,
@@ -1292,7 +1294,7 @@ def audit_and_dispatch_candidate(
             same_code_mv=same_code_mv,
             available_cash=eff_cash,
             market=mkt,
-            pattern_upper_bound=stage1_res.get("v1_pattern_upper"),
+            pattern_upper_bound=stage1_res.get("v1_pattern_upper"), pattern_lower_bound=stage1_res.get("v1_pattern_lower"),
             stop_min_pct=stop_min_pct,
             stop_max_pct=stop_max_pct,
             soft_ratio=soft_ratio,
@@ -1311,7 +1313,8 @@ def audit_and_dispatch_candidate(
 
     # 9) Format exact GPT Section 2 message from THIS single final audit snapshot
     p_fin = final_struct["plan"]
-    need_cash_fin = round(p_fin["buy_amt"] + p_fin["buy_fee"], 2)
+    worst=final_struct.get("ceiling_metrics") or p_fin
+    need_cash_fin = round(worst["buy_amt"] + worst["buy_fee"], 2)
     idx_qt = str(idx_q.get("time") or "")
     stk_qt = str(stk_q.get("time") or "")
     strat_label = "V1" if "v1" in strategy_id else strategy_id
@@ -1329,6 +1332,12 @@ def audit_and_dispatch_candidate(
         is_shadow=is_shadow,
     )
 
+    from backend.market_data import parse_quote_timestamp_bj
+    source_times=[parse_quote_timestamp_bj(t) for t in (stk_qt,idx_qt)]
+    expires=min([now_final.replace(hour=11 if now_final.hour<12 else 14,minute=30 if now_final.hour<12 else 50,second=0,microsecond=0)]+[t+dt.timedelta(seconds=30) for t in source_times if t])
+    band=final_struct.get("min_buy_price")
+    if band:
+        msg+=f"\n计划 {stage1_res.get('plan_id') or '待核'} · 参考带 {band:.2f}–{final_struct['max_buy_price']:.2f} 元，按上限占款 {need_cash_fin:.2f} 元，计划净亏 {worst['hard_net_loss']:.2f} 元。最迟 {expires:%H:%M:%S} 失效，超价或门禁变化立即作废。新仓 T+1 锁定，跳空可能超预算，仅供人工复核。"
     # 9.5) Pre-reservation freshness & window re-check against CURRENT clock (prevents post-quote stall from leaking!)
     now_pre_res = _current_time()
     in_win_res, _, win_res_reason = _session_bucket_for_time(now_pre_res)
@@ -1367,7 +1376,7 @@ def audit_and_dispatch_candidate(
         "hard_net_loss": p_fin["hard_net_loss"],
         "target_net_profit": p_fin["target_net_profit"],
         "exact_rr": p_fin["exact_rr"],
-        "buy_amt": p_fin["buy_amt"],
+        "buy_amt": worst["buy_amt"],
         "reserved_cash": need_cash_fin,
         "cash_released": 0,
         "market_prev_light": (mkt.get("prev_close") or {}).get("light", ""),
@@ -1380,6 +1389,8 @@ def audit_and_dispatch_candidate(
         "payload": {
             "title": title,
             "message": msg,
+            "plan_id":stage1_res.get("plan_id"),"min_buy_price":band,"expires":expires.isoformat(),
+            "ceiling_metrics":worst,
             "dual_freshness": dual_res,
             "rr_fee_max_buy": final_struct["rr_fee_max_buy"],
             "pattern_upper_bound": final_struct["pattern_upper_bound"],
@@ -1830,6 +1841,7 @@ def run_discovery_round(
                 stage1_v1.append(
                     {
                         **s1,
+                        "v1_pattern_upper":min(s1["v1_pattern_upper"],plan_rec.get("pattern_upper_bound") or s1["v1_pattern_upper"]) if s1.get("v1_pattern_upper") else plan_rec.get("pattern_upper_bound"),
                         "plan_id": plan_rec["plan_id"],
                         "effective_at": plan_rec["effective_at"],
                         "effective_at_hhmm": plan_rec["effective_hhmm"],

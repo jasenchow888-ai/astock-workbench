@@ -1054,11 +1054,12 @@ function renderQuoteHeaderAndOrderbook(ob) {
 }
 
 async function refreshCurrentChartLive(silent = false) {
-  const code = state.currentCode;
+  const code = state.currentCode, generation=chartGeneration;
   if (!code) return;
   try {
     const ob = await api(`/api/stocks/${code}/orderbook`);
-    if (code !== state.currentCode) return;
+    if (code !== state.currentCode || generation!==chartGeneration) return;
+    chartCoach.refresh(code,generation);
     renderQuoteHeaderAndOrderbook(ob);
 
     // Live-update current chart canvas according to active period
@@ -1111,6 +1112,7 @@ async function switchChartPeriod(period) {
     const detail = await api(`/api/stocks/${state.currentCode}/detail?period=${period}`);
     if (detail.code !== state.currentCode) return;
     state.currentDetail = detail;
+    chartCoach.refresh(detail.code,chartGeneration);
     state.chart.setKlineData(detail.bars, detail.ma, detail.macd);
     state.chart.setMode("kline");
     await recalculateAndDrawLines();
@@ -1127,6 +1129,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
   clearTimeout(_calcDebounceTimer);
   ++_calcReqSeq;
   state.currentDetail = state.lastCalcResult = state.selectedTrade = null;
+  chartCoach.clear();
   state.currentCode = String(code).padStart(6, "0");
   renderWatchlist();
   try {
@@ -1137,6 +1140,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     ]);
     if (generation !== chartGeneration) return;
     state.currentDetail = detail;
+    chartCoach.refresh(detail.code,chartGeneration);
 
     $("cStockName").textContent = detail.name;
     $("cStockCode").textContent = detail.code;
@@ -1397,7 +1401,7 @@ async function recalculateAndDrawLines(opts = {}) {
         if (ind.resistance && ind.resistance > 0) {
           lines.push({ label: "前60日高点", price: ind.resistance, color: "#94a3b8", dashed: true });
         }
-        state.chart.setPriceLines(lines);
+        state.chart.setPriceLines(chartCoach.lines(lines));
       } else {
         state.chart.setPriceLines([]);
       }

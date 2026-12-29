@@ -7,7 +7,7 @@ import argparse
 import asyncio
 import uuid
 import sqlite3
-from backend import net, operations, ledger
+from backend import net, operations, ledger, quotes as shared_quotes, trade_plan
 import json
 from backend.storage import store, TEST, MUTEX, atomic
 from backend import windows, db
@@ -456,7 +456,28 @@ def api_stock_fiveday(code: str):
 
 @app.get("/api/stocks/{code}/orderbook")
 def api_stock_orderbook(code: str):
-    return fetch_orderbook_and_ticks(code)
+    try:
+        return shared_quotes.book(db.valid_code(code))
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/trade-plans/{code}")
+def plan_snapshot(code:str):
+    try:
+        return trade_plan.assessment(code)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/trade-plans/{code}/preview")
+def trial(code:str,payload:dict):
+    try:
+        snap=trade_plan.assessment(code)
+        if snap["ledger_revision"]!=payload.get("ledger_revision"):raise ValueError("资金或持仓已变，请更新后试算")
+        pos=next((p for p in snap["holdings"] if p["account_id"]==payload.get("account_id")),None)
+        if not pos:raise ValueError("请确认当前持仓")
+        return trade_plan.t_trial(pos,payload,db.get_settings()["account"])
+    except (ValueError,KeyError,ArithmeticError,TypeError) as exc:
+        raise HTTPException(400,str(exc))
 
 
 def _strict_float(val, default: float = 0.0) -> float:

@@ -720,7 +720,9 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         self.assertEqual(len(send_calls), 1)
         tot_reserved, _ = db.get_active_reserved_cash("2026-12-25")
         self.assertLessEqual(tot_reserved, 3000.0)
-        self.assertAlmostEqual(tot_reserved, 1805.02, places=2)
+        # v1.8 holds the cap (18.18), not just the last ask (18.00).
+        self.assertAlmostEqual(tot_reserved, 1823.02, places=2)
+        self.assertGreater(tot_reserved,1805.02)
 
         # Release winner's cash -> standby candidate now passes on re-eval!
         winner = next(r for r in results if r["status"] == "sent")
