@@ -84,7 +84,17 @@ const chartCoach=(()=>{
    <p>均线与 MACD 相关，触轨、金叉或超卖都不能独自确认买点。板块、点时公告及分钟缺失时保留未知。</p></details>
    <details><summary>次日预判 · 暂无可靠概率</summary>${v.coach.next.map(esc).join("<br>")}<br>未通过样本外验证，形态强弱不能替代盈利概率。<div id="forecastSaved"></div><button class="btn btn-sm" onclick="chartCoach.save()">更新收盘证据</button></details>`;
    api("/api/stocks/"+v.code+"/forecast").then(x=>{
-     if(view===v&&x.record)el("forecastSaved").textContent=`历史快照 ${x.record.day} → ${x.record.target} · 收盘 ${x.record.close} · 次日开盘 ${x.outcome?.open??"待核"}`;
+     if(view!==v)return;
+     const a=x.assessment||{};
+     const counts=a.historical_counts?`已核实隔夜 高${a.historical_counts.up}/平${a.historical_counts.flat}/低${a.historical_counts.down}，样本 ${a.historical_counts.samples}`:"缺少已核实原始隔夜样本";
+     el("forecastSaved").textContent=[
+       x.record?`历史快照 ${x.record.day} → ${x.record.target} · 收盘 ${x.record.close}`:"尚无收盘快照",
+       `参考价 ${a.reference??"待核"} · 目标日 ${a.target||"待核"}`,
+       a.probability_note||"暂无可靠概率",
+       counts,
+       `资金 ${a.cash?.label||"待核"} · ${a.overnight_risk||""}`,
+       x.outcome?`次日开盘 ${x.outcome.open??"待核"} · 09:45 ${x.outcome.at_0945??"待核"} · 标签 ${x.outcome.label??"未知"}`:"次日结果待核"
+     ].join(" · ");
    }).catch(()=>{});
  }
  function fill(){

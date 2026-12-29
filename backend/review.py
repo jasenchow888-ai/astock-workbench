@@ -57,7 +57,9 @@ def save(code, now, bars, final):
         as_of=now.isoformat(timespec="seconds"),
         probability_status="unavailable",
         source="本地已确认日线，复权口径待核",
-        reference=None,
+        reference=f["close"],
+        cash_note="资金约束按本地估算，待核时不给可执行股数",
+        overnight_risk="新仓 T+1，跳空与跌停可能超预算",
     )
     with db.get_conn() as c:
         c.execute(
@@ -67,34 +69,61 @@ def save(code, now, bars, final):
     return True
 
 
-def settle(code, now, bars, final):
+def settle(code, now, bars, final, minutes=None, verified=None):
     # Historical CSV may be adjusted. Retain observed prices, never treat them as certified raw gaps.
+    from .forecast_engine import morning_outcome
+
     today = str(now.date())
+    verified = verified or {}
     with db.get_conn() as c:
         pending = c.execute(
             """SELECT day,target,version FROM forecast_records
           LEFT JOIN forecast_outcomes USING(code,day,version) WHERE code=? AND result IS NULL AND target<=?""",
-            (code, final or ""),
+            (code, final or today),
         ).fetchall()
         for day, target, version in pending:
-            if target > today or (target == today and now.hour < 15):
+            if target > today:
                 continue
-            done = confirmed(bars, target)
-            if not done:
+            morning_ready = target < today or (target == today and (now.hour, now.minute) >= (9, 45))
+            close_ready = target < today or (target == today and now.hour >= 15)
+            if not morning_ready:
                 continue
-            b = done[-1]
+            done = confirmed(bars, target) if close_ready else []
+            b = done[-1] if done else {}
+            raw = verified.get(target) or {}
+            snap = c.execute(
+                "SELECT snapshot FROM forecast_records WHERE code=? AND day=? AND version=?",
+                (code, day, version),
+            ).fetchone()
+            record = json.loads(snap[0]) if snap else {}
+            outcome = morning_outcome(
+                raw.get("open", b.get("open") if raw.get("verified_raw") else None),
+                record.get("reference") or record.get("close"),
+                minutes if target == today or minutes else None,
+                corporate_action=bool(raw.get("corporate_action")),
+                exchange_reference=raw.get("exchange_reference"),
+            )
             value = dict(
                 date=target,
-                open=b["open"],
-                close=b["close"],
-                label=None,
-                at_0945=None,
-                reason="复权及除权参考未核实，未计入命中",
+                open=outcome["open"] if raw.get("verified_raw") else (b.get("open") if close_ready else None),
+                close=b.get("close") if close_ready else None,
+                label=outcome["label"] if raw.get("verified_raw") or raw.get("exchange_reference") else None,
+                at_0945=outcome["at_0945"],
+                morning_high=outcome["morning_high"],
+                morning_low=outcome["morning_low"],
+                reference=outcome["reference"],
+                reason=outcome["reason"]
+                or (None if close_ready else "早盘节点已记录，收盘待确认")
+                or "复权及除权参考未核实，未计入命中",
             )
-            c.execute(
-                "INSERT OR IGNORE INTO forecast_outcomes VALUES(?,?,?,?)",
-                (code, day, version, ledger.dump(value)),
-            )
+            if not raw.get("verified_raw") and not raw.get("exchange_reference"):
+                value["label"] = None
+                value["reason"] = "复权及除权参考未核实，未计入命中"
+            if close_ready or value["at_0945"] is not None or value["open"] is not None:
+                c.execute(
+                    "INSERT OR REPLACE INTO forecast_outcomes VALUES(?,?,?,?)",
+                    (code, day, version, ledger.dump(value)),
+                )
 
 
 def read(code, as_of=""):
@@ -104,12 +133,16 @@ def read(code, as_of=""):
             WHERE code=? AND version=? AND as_of<=? ORDER BY day DESC LIMIT 1""",
             (code, VERSION, as_of or "9999"),
         ).fetchone()
+    from .forecast_engine import evaluate
+
+    assessment = evaluate(code)
     return dict(
         code=code,
         record=json.loads(r[0]) if r else None,
         outcome=json.loads(r[1]) if r and r[1] and not as_of else None,
         probability_status="unavailable",
         reason="缺少原始价与公司行动核验及样本外校准",
+        assessment=assessment,
     )
 
 
@@ -345,6 +378,19 @@ def worker():
             if time.monotonic() >= due:
                 due = time.monotonic() + 45
                 now = md.now_beijing()
+                if ledger.trading(str(now.date())) and (now.hour, now.minute) >= (9, 45):
+                    with db.get_conn() as c:
+                        morning = [
+                            r[0]
+                            for r in c.execute(
+                                """SELECT DISTINCT code FROM forecast_records LEFT JOIN forecast_outcomes USING(code,day,version)
+                            WHERE result IS NULL AND target<=? ORDER BY target DESC LIMIT 100""",
+                                (str(now.date()),),
+                            )
+                        ]
+                    dates = db.get_meta("kline_finalized_dates", {})
+                    for code in morning:
+                        settle(code, now, md.local_holding_bars(code, 180), dates.get(code) or str(now.date()))
                 if ledger.trading(str(now.date())) and now.hour >= 15:
                     with db.get_conn() as c:
                         pending = [

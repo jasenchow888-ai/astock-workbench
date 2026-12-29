@@ -489,7 +489,17 @@ def forecast_status(key:str):
 
 @app.get("/api/forecast/validation")
 def forecast_validation():
-    return review.validation()
+    from backend.forecast_engine import db_validation
+    return db_validation()
+
+@app.get("/api/research/status")
+def research_status():
+    return dict(
+        profit_conclusion="unavailable",
+        probability_status="unavailable",
+        note="仅完成研究回放/验证流水线与夹具测试，尚无真实样本外盈利结论",
+        strategies=["v1_ultrashort", "v2_slowbull", "minervini_vcp", "rps_leader_dip"],
+    )
 
 @app.get("/api/reports/daily")
 def close_review(day:str=""):
