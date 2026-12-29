@@ -7,7 +7,7 @@ import argparse
 import asyncio
 import uuid
 import sqlite3
-from backend import net, operations, ledger, quotes as shared_quotes, trade_plan
+from backend import net, operations, ledger, quotes as shared_quotes, trade_plan, review
 import json
 from backend.storage import store, TEST, MUTEX, atomic
 from backend import windows, db
@@ -157,6 +157,7 @@ def _on_startup():
         return
     if TEST:
         return
+    threading.Thread(target=review.worker,daemon=True,name="daily-review").start()
     net.observe(lambda reason,group: operations.event(group,reason))
     operations.event("app","START")
     threading.Thread(target=_publish_loop,daemon=True,name="status-publisher").start()
@@ -164,11 +165,13 @@ def _on_startup():
         record_lifecycle_event("startup", detail="AStockWorkbench v1.8.0 started")
     except Exception:
         pass
-    if not get_latest_scan():
+    def initial_scan():
         try:
-            run_strategy_scan("v2_slowbull")
+            if not get_latest_scan():
+                run_strategy_scan("v2_slowbull")
         except Exception:
-            pass
+            operations.event("scanner","FAILED")
+    threading.Thread(target=initial_scan,daemon=True,name="initial-screen").start()
     try:
         auto_start_if_enabled()
     except Exception:
@@ -364,6 +367,7 @@ def _read_status():
     return {
         "version": "1.8.0",
         "instance":_instance,
+        "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market_display(market,now_bj),
         "monitor_state": get_monitor_state(),
@@ -461,10 +465,44 @@ def api_stock_orderbook(code: str):
     except ValueError as exc:
         raise HTTPException(400,str(exc))
 
+@app.get("/api/stocks/{code}/forecast")
+def forecast(code:str,as_of:str=""):
+    try:
+        return review.read(db.valid_code(code),as_of)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/forecast/jobs")
+def submit_forecast(payload:dict):
+    try:
+        return review.submit(payload.get("codes"))
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/forecast/jobs/{key}")
+def forecast_status(key:str):
+    if key not in review.progress: raise HTTPException(404,"任务不存在或已过期")
+    return review.progress[key]
+
+@app.get("/api/forecast/validation")
+def forecast_validation():
+    return review.validation()
+
+@app.get("/api/reports/daily")
+def close_review(day:str=""):
+    return review.daily(day or str(now_beijing().date()))
+
+@app.post("/api/trade-plans/{code}/evaluate")
+def evaluate_preview(code:str):
+    try:
+        return trade_plan.request_snapshot(code)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
 @app.get("/api/trade-plans/{code}")
 def plan_snapshot(code:str):
     try:
-        return trade_plan.assessment(code)
+        return trade_plan.published(code)
     except ValueError as exc:
         raise HTTPException(400,str(exc))
 

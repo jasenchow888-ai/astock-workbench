@@ -29,7 +29,15 @@ const chartCoach=(()=>{
  async function refresh(code,generation){
    const sequence=++serial;
    try{
-     const v=await api("/api/trade-plans/"+code);
+     await api("/api/trade-plans/"+code+"/evaluate",{method:"POST",body:{}});
+     let v;
+     for(let i=0;i<16;i++){
+       if(sequence!==serial||generation!==chartGeneration)return;
+       v=await api("/api/trade-plans/"+code);
+       if(v.status!=="waiting")break;
+       await new Promise(done=>setTimeout(done,150));
+     }
+     if(!v.snapshot_id)throw new Error("计划待核");
      if(sequence!==serial||generation!==chartGeneration||code!==state.currentCode||v.code!==code)return;
      if(view?.snapshot_id!==v.snapshot_id)emphasis=[];
      view=v;render(v);
@@ -66,7 +74,7 @@ const chartCoach=(()=>{
    ${v.coach.facts.map(x=>`<p>${["ma20","high20","low5"].includes(x.key)?`<button class="btn btn-sm" onclick="chartCoach.highlight('${x.key}')">${x.key}</button>`:x.key} ${fmt(x.observed,3)} · ${esc(x.explanation)}。${esc(x.caveat)}。</p>`).join("")}
    MACD 柱 ×2 ${fmt(f.macd,3)} · RSI14 ${fmt(f.rsi14)} · ATR14 ${fmt(f.atr14)} · K/D/J ${fmt(f.k)}/${fmt(f.d)}/${fmt(f.j)} · BOLL ${fmt(f.boll_low)}–${fmt(f.boll_high)}
    <p>均线与 MACD 相关，触轨、金叉或超卖都不能独自确认买点。板块、点时公告及分钟缺失时保留未知。</p></details>
-   <details><summary>次日预判 · 暂无可靠概率</summary>${v.coach.next.map(esc).join("<br>")}<br>未通过样本外验证，形态强弱不能替代盈利概率。<div id="forecastSaved"></div></details>`;
+   <details><summary>次日预判 · 暂无可靠概率</summary>${v.coach.next.map(esc).join("<br>")}<br>未通过样本外验证，形态强弱不能替代盈利概率。<div id="forecastSaved"></div><button class="btn btn-sm" onclick="chartCoach.save()">更新收盘证据</button></details>`;
    api("/api/stocks/"+v.code+"/forecast").then(x=>{
      if(view===v&&x.record)el("forecastSaved").textContent=`历史快照 ${x.record.day} → ${x.record.target} · 收盘 ${x.record.close} · 次日开盘 ${x.outcome?.open??"待核"}`;
    }).catch(()=>{});
@@ -88,5 +96,19 @@ const chartCoach=(()=>{
      if(view?.code===v.code)alert(`仅作等量试算，新买仍需终审。买费 ${r.buy_fee}，卖费 ${r.sell_fee}，最小价差 ${r.min_gap}，净改善 ${r.improvement} 元。摊薄 ${fmt(r.diluted,5)}，锁定 ${r.locked} 股。\n先买需 ${r.buy_first_cash} 元，卖不出余 ${r.only_buy} 股。先卖若未回补余 ${r.only_sell} 股，按试算价回补另需 ${r.sell_first_cash} 元。`);
    }catch(e){toast(e.message)}
  }
- return {clear,lines,refresh,highlight,trial,fill};
+ async function save(){
+   const code=view.code;
+   try{
+     const job=await api("/api/forecast/jobs",{method:"POST",body:{codes:[code]}});
+     for(let i=0;i<12;i++){
+       await new Promise(resolve=>setTimeout(resolve,600));
+       if(view?.code!==code)return;
+       const v=await api("/api/forecast/jobs/"+job.id);
+       if(v.status==="queued")continue;
+       return toast(v.saved?"已核对当日收盘快照":"缺少已确认收盘或任务失败，保留历史结果");
+     }
+     toast("任务仍在后台处理");
+   }catch(e){toast(e.message)}
+ }
+ return {clear,lines,refresh,highlight,trial,fill,save};
 })();

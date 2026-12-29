@@ -136,6 +136,18 @@ def run():
         page.evaluate("openStockChart('600701')")
         page.wait_for_function("state.currentDetail?.code==='600701'")
         assert page.locator("#calcHardStop").input_value() == "9.38"
+        page.wait_for_function("document.getElementById('planCard').innerText.includes('600701')")
+        import os
+        if os.environ.get("ASTOCK_CAPTURE_FIXTURE"):
+            location=ROOT/"docs/reports/v180"
+            location.mkdir(exist_ok=True)
+            page.screenshot(path=str(location/"chart-fixture.png"))
+            page.locator("#nav-operations").click()
+            page.wait_for_function("document.getElementById('dailyExplanation').innerText.includes('分钟')")
+            page.screenshot(path=str(location/"operations-fixture.png"))
+            page.locator("#nav-chart").click()
+            page.evaluate("openStockChart('600701')")
+            page.wait_for_function("state.currentDetail?.code==='600701'")
         page.locator("#calcHardStop").fill("9.45")
         page.wait_for_timeout(750)
         assert (

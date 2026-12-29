@@ -296,3 +296,61 @@ def assessment(code, now=None):
         {k: v for k, v in result.items() if k not in ("age", "as_of")}
     )
     return result
+
+
+# A read only returns a published assessment. Pages share work for the same security.
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
+
+_publish_lock = threading.Lock()
+_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="plan-preview")
+_published = OrderedDict()
+_pending = set()
+
+
+def request_snapshot(code):
+    code = db.valid_code(code)
+    with _publish_lock:
+        cached = _published.get(code)
+        if cached and time.monotonic() - cached[0] < 2:
+            return {"status": "cached", "code": code}
+        if code in _pending:
+            return {"status": "queued", "code": code}
+        if len(_pending) >= 12:
+            raise ValueError("计划任务繁忙，请稍后刷新")
+        _pending.add(code)
+
+    def calculate():
+        try:
+            data = assessment(code)
+        except Exception:
+            data = {"status": "failed", "code": code}
+        finally:
+            with _publish_lock:
+                _published[code] = (time.monotonic(), data)
+                _published.move_to_end(code)
+                if len(_published) > 128:
+                    _published.popitem(last=False)
+                _pending.discard(code)
+
+    _pool.submit(calculate)
+    return {"status": "queued", "code": code}
+
+
+def published(code):
+    code = db.valid_code(code)
+    with _publish_lock:
+        item = _published.get(code)
+        if code in _pending or not item:
+            return {"status": "waiting", "code": code}
+        age = time.monotonic() - item[0]
+        data = item[1]
+        if age > 15 or (data.get("fresh") and age + data["age"] > 30):
+            return {
+                "status": "stale",
+                "code": code,
+                "source_time": data.get("source_time"),
+            }
+        return dict(data, cache_age_sec=round(age, 2))

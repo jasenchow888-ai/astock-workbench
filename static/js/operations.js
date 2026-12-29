@@ -45,6 +45,11 @@ const workbenchLog = (() => {
         <details><summary>缺失与异常时段 · 日志写入丢弃 ${r.lost} 条</summary>${c.missing.map(x=>esc(x.join(" "))).join("<br>")||"无记录"}</details>`;
       node("logRows").innerHTML=r.events.map(e=>`<tr><td>${esc(e.ts)}</td><td>${e.source==="auto"?"系统":"手动"}</td><td>${esc(jobs[e.job]||e.job)}</td><td>${esc(e.symbol)}</td><td class="${e.severity==="error"?"up":""}">${esc(labels[e.reason]||e.reason)}</td><td>${e.duration??"—"}</td></tr>`).join("")||'<tr><td colspan="6">此范围未采集到事件</td></tr>';
       node("logNext").disabled=r.events.length<50;
+      const v=await api("/api/reports/daily?day="+r.day);
+      if(v.day===node("logDate").value){
+        const b=v.body;
+        node("digest").textContent=b?[b.summary,"未有效观察 "+b.unobserved_seconds+" 秒 · 当日实盘成交记录 "+b.executions+" 笔",...b.positions.map(x=>x.code+" · 锁定 "+x.locked+" 股 · 周期收盘估计 "+(x.pnl??"待核")+" · 批次保护 "+x.hard.join(" / ")),b.next,"报告通道 "+(Object.entries(v.channels).map(x=>x.join(" ")).join(" / ")||"未发送")].join("\n"):"没有当日报告，需交易日 16:30 后运行后台。";
+      }
       node("logPrevious").disabled=!page;
     } catch(e){toast(e.message);}
   }
@@ -53,6 +58,12 @@ const workbenchLog = (() => {
     node("checkBackend").onclick=async()=>{
       try {const h=await api("/api/healthz",{signal:AbortSignal.timeout(4000)});node("backendDetail").textContent="本地心跳 "+h.heartbeat+" · "+(h.ready?"账本就绪":"待核对");}
       catch {node("backendDetail").textContent="本地探活失败，检查服务窗口与 127.0.0.1 代理绕过规则";}
+    };
+    node("pushDigest").checked=!!state.settings?.schedule?.report_push;
+    node("pushDigest").onchange=async e=>{
+      if(e.target.checked&&!confirm("允许在交易日向已启用的通道外发收盘汇总？")){e.target.checked=false;return;}
+      try{const r=await api("/api/settings",{method:"PUT",body:{schedule:{report_push:e.target.checked}}});state.settings=r.settings;toast("复盘开关已保存");}
+      catch(err){e.target.checked=!e.target.checked;toast(err.message);}
     };
     node("observeRed").checked=!!state.settings?.schedule?.watch_red;
     node("observeRed").onchange=async e=>{

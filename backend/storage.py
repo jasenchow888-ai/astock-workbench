@@ -379,7 +379,8 @@ class Store:
             check(c)
             version=c.execute("PRAGMA user_version").fetchone()[0]
         if version==173:
-            self.backup()
+            saved=self.backup()
+            atomic(self.home/"rollback-v173.json",dict(binding=self.data,backup=str(saved)))
             with closing(connect(self.root/DB,"rw")) as c,c:
                 c.row_factory=sqlite3.Row
                 c.execute("BEGIN IMMEDIATE")

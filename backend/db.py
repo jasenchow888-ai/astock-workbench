@@ -53,6 +53,8 @@ DEFAULT_SETTINGS = {
         },
     },
     "schedule": {
+        "report_push": False,
+        "watch_red": False,
         "auto_scan_enabled": False,
         "auto_scan_time": "16:30",
         "scan_interval_days": 1,

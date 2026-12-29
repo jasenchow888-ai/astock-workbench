@@ -11,6 +11,11 @@ from . import db
 from .market_data import now_beijing
 
 SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS forecast_records(code TEXT,day TEXT,target TEXT,version TEXT,as_of TEXT,snapshot TEXT,PRIMARY KEY(code,day,version))""",
+    """CREATE TABLE IF NOT EXISTS forecast_outcomes(code TEXT,day TEXT,version TEXT,result TEXT,PRIMARY KEY(code,day,version),
+        FOREIGN KEY(code,day,version) REFERENCES forecast_records(code,day,version))""",
+    """CREATE TABLE IF NOT EXISTS daily_reviews(day TEXT PRIMARY KEY,body TEXT,created_at TEXT)""",
+    """CREATE TABLE IF NOT EXISTS review_delivery(day TEXT,channel TEXT,status TEXT,PRIMARY KEY(day,channel))""",
     """CREATE TABLE IF NOT EXISTS fills (
  id INTEGER PRIMARY KEY, account_type TEXT NOT NULL, account TEXT NOT NULL, market TEXT NOT NULL,
  code TEXT NOT NULL, day TEXT NOT NULL, clock TEXT NOT NULL, side TEXT NOT NULL,

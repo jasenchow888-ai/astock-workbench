@@ -176,6 +176,11 @@ def _expire_sessions():
 def _configuration():
     global _signature
     proxies = urllib.request.getproxies()
+    # On Windows a process-only NO_PROXY produces a nonempty mapping
+    # and urllib would otherwise omit Internet Settings entirely.
+    registry=getattr(urllib.request,"getproxies_registry",None)
+    if registry and not any(proxies.get(k) for k in ("http","https","all")):
+        proxies={**registry(),**proxies}
     try:
         interfaces = tuple(socket.if_nameindex())
     except (AttributeError, OSError):
