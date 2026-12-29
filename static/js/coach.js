@@ -61,7 +61,7 @@ const chartCoach=(()=>{
    最新 ${fmt(v.price)} · 卖一 ${fmt(v.ask)} · 买一 ${fmt(v.bid)}<br>
    ${held||entry}
    <div>本地估计现金余 ${fmt(v.cash)} 元 · 占位 ${fmt(v.reserved)} 元<br>预算 ${v.budget} 元 · 最低净比 ${v.min_rr}</div>
-   <b>${held?"加买":"正式入场"} 0 股 · ${labels[v.phase]}</b>
+   <b>${held?"加买":"正式入场"} ${v.formal_shares||0} 股 · ${v.plan_status||labels[v.phase]}${v.plan_version?` · 计划版本 ${v.plan_version}`:""}</b>
    <details><summary>为什么不能入场</summary>${esc(blocks)}<p>盘中观察以当日低点暂算。正式候选另按已完成分钟低点、指数、公告、账户及额度终审。新仓 T+1，跳空、跌停可能超预算。</p>${a?`上次终审记录 · ${esc(a.status)} · ${esc(a.created_at)}，${a.shares} 股，最迟 ${esc(a.payload.expires)} 失效。仅供复盘。`:""}</details>
    ${p?.eligible?'<button class="btn btn-sm" onclick="chartCoach.fill()">加载到计算器</button>':""}
    <button class="btn btn-sm" onclick="chartCoach.highlight()">显示 / 隐藏结构线</button>

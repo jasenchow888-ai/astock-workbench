@@ -28,5 +28,6 @@ A股一体化选股与盯盘工作台（浅色个人版）—— 快速上手
 Windows 默认数据目录是 %LOCALAPPDATA%\AStockWorkbench\storage。
 在【设置与 AI】查看实际路径、账本 ID、最近备份并执行立即备份。
 可另选一个固定磁盘做完整备份。完整备份含本机私密资料，请妥善保管。
-脱敏 JSON 可用于部分数据交接。迁移和恢复优先用完整备份目录。
+完整备份排除 operations.sqlite 与 telemetry 技术日志，详见 docs/reports/ops-v180-stage1.md。
+脱敏 JSON 只覆盖部分数据，不含成交事实全表，不能当作全量备份。迁移和恢复优先用完整备份目录。
 升级、异常恢复和回退的完整步骤在 docs/reports/v1.7.3-acceptance.md。

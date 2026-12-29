@@ -80,5 +80,34 @@ const positionsView = (() => {
    if(!amount||!confirm(`确认记录 ${day} 金额 ${amount} 元？`))return;
    await post("transfer",{amount,day,request_id:crypto.randomUUID()});await refresh();
  }
- return {time,fee,render,open,add:i=>openBuyModal(state.overview.positions[i]),sell:run(sell),importFile:run(importFile),fills:run(fills),reverse:run(reverse),transfer:run(transfer)};
+ async function snapshot(){
+   const cash=Number(prompt("券商可用资金（元），只作对账，不自动改账"));
+   if(!Number.isFinite(cash))return;
+   const frozen=Number(prompt("券商冻结资金（元）","0")||0);
+   const r=await post("snapshot/preview",{cash,frozen_cash:frozen,day:today(),request_id:crypto.randomUUID()});
+   if(!confirm(`本地估计 ${r.local_cash??"待核"}，券商 ${r.broker_cash}，差额 ${r.cash_diff??"待核"}。确认保存快照？不会改账本。`))return;
+   await post("snapshot/confirm",{cash,frozen_cash:frozen,day:today(),request_id:crypto.randomUUID()});
+   toast(r.matched?"快照与本地估计一致":"已记录差异，请继续核对成交和出入金");
+ }
+ async function freeze(){
+   const code=prompt("冻结股份代码，仅冻资金可留空")||"";
+   const qty=Number(prompt("冻结股数","0")||0);
+   const cash=Number(prompt("冻结资金（元）","0")||0);
+   const body={code,qty,cash,day:today(),request_id:crypto.randomUUID()};
+   const r=await post("freeze/preview",body);
+   if(!confirm(`确认登记冻结 ${r.qty} 股 / ${r.cash} 元？`))return;
+   await post("freeze/confirm",body);await refresh();
+ }
+ async function corporate(){
+   const code=prompt("证券代码");if(!code)return;
+   const kind=prompt("类型 dividend / bonus / split","dividend");
+   const cash=Number(prompt("现金分红总额，送转填 0","0")||0);
+   const qty_num=Number(prompt("送转或拆合分子","0")||0);
+   const qty_den=Number(prompt("分母","1")||1);
+   const body={code,kind,cash,qty_num,qty_den,day:today(),request_id:crypto.randomUUID()};
+   const r=await post("corporate/preview",body);
+   if(!confirm(`预览后 ${r.before} → ${r.after} 股，现金 ${r.cash}。确认登记？`))return;
+   await post("corporate/confirm",body);await refresh();
+ }
+ return {time,fee,render,open,add:i=>openBuyModal(state.overview.positions[i]),sell:run(sell),importFile:run(importFile),fills:run(fills),reverse:run(reverse),transfer:run(transfer),snapshot:run(snapshot),freeze:run(freeze),corporate:run(corporate)};
 })();

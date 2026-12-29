@@ -8,7 +8,10 @@ import re
 import sqlite3
 import threading
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
+
+correlation_id = ContextVar("correlation_id", default=None)
 
 from . import db
 from .storage import TEST, VERSION, store
@@ -49,6 +52,14 @@ LABELS = {
     "PLATFORM_ACCEPTED": "平台接受",
     "DELIVERY_FAILED": "投递失败",
     "DELIVERY_UNKNOWN": "投递结果未知",
+    "PHONE_PENDING": "平台已接受，手机实收待确认",
+    "PHONE_RECEIVED": "用户确认手机已收到",
+    "PAUSED": "主动暂停",
+    "NOT_RUNNING": "未运行",
+    "EXPIRED": "计划过期",
+    "PLAN_CHANGED": "手工变更后计划失效",
+    "WAKE": "挂起后唤醒",
+    "REVERIFY": "恢复后重验门禁",
     "OBSERVED": "仅到价观察",
     "LOCAL_ONLY": "本地生成",
     "UNVERIFIED": "未核验",
@@ -175,7 +186,7 @@ def event(
         symbol if re.fullmatch("[0-9]{6}", str(symbol)) else "",
         elapsed,
         VERSION,
-        correlation or uuid.uuid4().hex,
+        correlation or correlation_id.get() or uuid.uuid4().hex,
     )
     try:
         if TEST:
@@ -250,13 +261,72 @@ def audit_action(path, method, success):
         event("app", action if success else "FAILED", manual=True)
 
 
-def coverage(rows, day, regular, tail):
+GATE_ORDER = (
+    "USER_DISABLED",
+    "NOT_RUNNING",
+    "PAUSED",
+    "WINDOW_CLOSED",
+    "MARKET_RED",
+    "MARKET_UNCONFIRMED",
+    "UNIVERSE_DATA_MISSING",
+    "QUOTE_STALE",
+    "LOW_COVERAGE",
+    "RATE_LIMIT",
+    "M1_MISSING",
+    "STAGE_SKIPPED",
+    "NOT_IN_ENTRY_ZONE",
+    "WAIT_STABILIZE",
+    "VOIDED",
+    "ANN_INCOMPLETE",
+    "ANN_RISK",
+    "STOP_TOO_WIDE",
+    "RR_BELOW_MIN",
+    "RISK_BUDGET",
+    "CASH_OR_POSITION",
+    "DEDUP",
+    "QUOTA",
+    "SHADOW_ONLY",
+    "CHANNEL_NOT_CONFIGURED",
+    "QUEUED",
+    "PLATFORM_ACCEPTED",
+    "DELIVERY_FAILED",
+    "DELIVERY_UNKNOWN",
+)
+
+
+def first_and_all(codes):
+    known = [c for c in GATE_ORDER if c in codes]
+    extra = sorted(c for c in codes if c not in GATE_ORDER)
+    all_known = known + extra
+    first = all_known[0] if all_known else None
+    later_unknown = bool(first) and first in {
+        "WINDOW_CLOSED",
+        "MARKET_RED",
+        "MARKET_UNCONFIRMED",
+        "LOW_COVERAGE",
+        "RATE_LIMIT",
+        "STAGE_SKIPPED",
+        "USER_DISABLED",
+        "PAUSED",
+        "NOT_RUNNING",
+    }
+    return first, all_known, later_unknown
+
+
+def coverage(rows, day, regular, tail, *, lifecycle=None, events=None, paused=False):
     """Count slots once. Missing records have unknown cause, including start/end gaps."""
     day = date.fromisoformat(day).isoformat()
     slots = {}
     reasons = Counter()
     funnel = Counter()
     symbols = {}
+    first_blocks = Counter()
+    all_blocks = Counter()
+    unknown_later = 0
+    life = lifecycle or []
+    started = any(r.get("event") in ("startup", "scanner_start") for r in life)
+    paused_marks = [r for r in life if r.get("event") in ("scanner_pause", "scanner_stop")]
+    resume_marks = [r for r in life if r.get("event") in ("scanner_start", "startup")]
     if db.is_valid_cn_trading_date(day):
         for start, stop, step in (
             (570, 690, regular),
@@ -264,7 +334,7 @@ def coverage(rows, day, regular, tail):
             (870, 900, tail),
         ):
             for sec in range(start * 60, stop * 60, step):
-                slots[sec] = [min(step, stop * 60 - sec), False, False, False]
+                slots[sec] = [min(step, stop * 60 - sec), False, False, False, ""]
     for r in rows:
         ts = datetime.fromisoformat(r["ts"])
         sec = ts.hour * 3600 + ts.minute * 60 + ts.second
@@ -278,6 +348,15 @@ def coverage(rows, day, regular, tail):
             codes.add("LOW_COVERAGE")
         if "reasons" not in r:
             codes.add("UNVERIFIED")
+        first, known, later = first_and_all(codes)
+        if r.get("first_block"):
+            first = r["first_block"]
+        if r.get("all_known_blocks"):
+            known = list(r["all_known_blocks"])
+        if first:
+            first_blocks[first] += 1
+        all_blocks.update(known)
+        unknown_later += int(later or r.get("unknown_later") or 0)
         reasons.update(codes)
         if matched:
             matched[1] = True
@@ -298,11 +377,31 @@ def coverage(rows, day, regular, tail):
                 symbols.setdefault(k, set()).update(values)
     if not rows:
         reasons["NO_AUTO_ROUNDS"] = 1
+        if paused:
+            reasons["PAUSED"] = 1
+        elif not started:
+            reasons["NOT_RUNNING"] = 1
     gaps = []
-    for sec, (length, seen, valid, evaluated) in slots.items():
+    paused_seconds = not_running_seconds = 0
+    for sec, (length, seen, valid, evaluated, _) in slots.items():
         if valid:
             continue
-        state = "异常" if seen else "未采集"
+        stamp = f"{day} {sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}"
+        in_pause = paused or any(
+            p.get("ts", "") <= stamp
+            and not any(s.get("ts", "") > p.get("ts", "") and s.get("ts", "") <= stamp for s in resume_marks)
+            for p in paused_marks
+        )
+        if seen:
+            state = "异常"
+        elif in_pause:
+            state = "暂停"
+            paused_seconds += length
+        elif not started and not rows:
+            state = "未运行"
+            not_running_seconds += length
+        else:
+            state = "未采集"
         if gaps and gaps[-1][1] == sec and gaps[-1][2] == state:
             gaps[-1][1] += length
         else:
@@ -311,13 +410,23 @@ def coverage(rows, day, regular, tail):
     def fmt(sec):
         return f"{sec // 3600:02d}:{sec // 60 % 60:02d}:{sec % 60:02d}"
 
+    by_source = {}
+    for ev in events or []:
+        src = ev.get("job") or "app"
+        by_source.setdefault(src, Counter())[ev.get("reason") or "UNVERIFIED"] += 1
     return dict(
         expected_seconds=sum(v[0] for v in slots.values()),
         observed_seconds=sum(v[0] for v in slots.values() if v[1]),
         effective_seconds=sum(v[0] for v in slots.values() if v[2]),
         evaluated_seconds=sum(v[0] for v in slots.values() if v[3]),
+        paused_seconds=paused_seconds,
+        not_running_seconds=not_running_seconds,
         missing=[[fmt(a), fmt(b), state] for a, b, state in gaps],
         reason_counts=dict(reasons),
+        first_block=dict(first_blocks),
+        all_known_blocks=dict(all_blocks),
+        unknown_later=unknown_later,
         funnel=dict(funnel),
+        funnel_by_source={k: dict(v) for k, v in by_source.items()},
         distinct={k: len(v) for k, v in symbols.items()},
     )

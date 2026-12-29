@@ -172,6 +172,8 @@ def reset_scanner_runtime_state() -> None:
         SCANNER_STATE["degrade_reason"] = ""
         SCANNER_STATE["auto_health"] = "not_started"
         SCANNER_STATE["auto_health_message"] = "全市场盘中机会监控尚未启动"
+        SCANNER_STATE["needs_reverify"] = False
+        SCANNER_STATE["stop_timeout"] = False
         SCANNER_STATE["dual_freshness_stats"] = {
             "strict_pass": 0,
             "strict_reject_wide_pass": 0,
@@ -188,6 +190,13 @@ def reset_scanner_runtime_state() -> None:
             "ann_reqs": 0,
             "failures": 0,
         }
+
+
+def _block_fields(blocks):
+    from backend.operations import first_and_all
+
+    first, known, later = first_and_all(set(blocks))
+    return dict(first_block=first, all_known_blocks=known, unknown_later=later)
 
 
 def _session_bucket_for_time(now_dt: dt.datetime) -> tuple[bool, str, str]:
@@ -1402,6 +1411,11 @@ def audit_and_dispatch_candidate(
         },
         "created_at": now_str,
     }
+    try:
+        from backend.trade_plan import freeze
+        freeze(dict(ev_payload, status="READY", expires=expires.isoformat()))
+    except Exception:
+        pass
 
     # 10) SINGLE ATOMIC BEGIN IMMEDIATE transaction for quota + per-code dedup + shared-cash & cap mutex!
     resv = reserve_opportunity_event(ev_payload, consume_quota=True, shadow_mode=is_shadow, check_cash_mutex=True)
@@ -1893,7 +1907,10 @@ def run_discovery_round(
         strict_ok_round = 0
         wide_ok_round = 0
 
-        if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_live.get("v1_eligible", False):
+        if SCANNER_STATE.get("needs_reverify"):
+            degrade_reasons.append("恢复后须重新核验行情、分钟、公告与时间窗")
+            event("dynamic", "REVERIFY", at=now_dt)
+        if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_live.get("v1_eligible", False) and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:
                 c = cand["code"]
                 if time.monotonic()>_ROUND_CONTEXT.deadline or (threading.current_thread() is _SCANNER_THREAD and _SCANNER_STOP_EVENT.is_set()):
@@ -1973,6 +1990,7 @@ def run_discovery_round(
                 SCANNER_STATE["auto_success_total"] = int(SCANNER_STATE.get("auto_success_total") or 0) + 1
                 SCANNER_STATE["consecutive_auto_failures"] = 0
                 SCANNER_STATE["last_auto_error"] = ""
+                SCANNER_STATE["needs_reverify"] = False
                 if prev_fail > 0:
                     record_lifecycle_event("auto_recover", now_bj=now_dt, detail=f"连续失败 {prev_fail} 轮后自动扫描已恢复")
             else:
@@ -2040,7 +2058,8 @@ def run_discovery_round(
             event("dynamic",reason,manual=round_source=="manual",elapsed=dur*1000,at=completed)
         record_scanner_round(
             evaluation=dict(reasons=sorted(set(blocks)),evaluated=evaluated,distinct=distinct,
-                            stabilized=len(distinct["stabilized"]),passed=len(distinct["passed"])),
+                            stabilized=len(distinct["stabilized"]),passed=len(distinct["passed"]),
+                            **_block_fields(blocks)),
             now_bj=now_dt,
             source=round_source,
             ok=round_ok,
@@ -2155,11 +2174,20 @@ def _start_scanner(*,poll_wait_override=None):
     _SCANNER_STOP_EVENT.clear()
     SCANNER_STATE["generation"]=SCANNER_STATE.get("generation",0)+1
     SCANNER_STATE["running"] = True
+    SCANNER_STATE["needs_reverify"] = True
+    SCANNER_STATE["stop_timeout"] = False
+    record_lifecycle_event("scanner_start", detail="scanner generation start")
 
     def _loop():
+        last_mono = time.monotonic()
         while not _SCANNER_STOP_EVENT.is_set():
             SCANNER_STATE["heartbeat"]=now_beijing().isoformat(timespec="seconds")
             started=time.monotonic()
+            gap = started - last_mono
+            last_mono = started
+            if gap > max(90, 3 * int(SCANNER_STATE.get("effective_poll_sec") or 60)):
+                SCANNER_STATE["needs_reverify"] = True
+                record_lifecycle_event("wake", detail="suspend or stall recovered")
             try:
                 if bool(get_settings().get("discovery", {}).get("enabled", True)):
                     run_discovery_round(force=False, source="auto")
@@ -2203,8 +2231,15 @@ def stop_scanner() -> dict:
     t = _SCANNER_THREAD
     if t is not None and t.is_alive() and t is not threading.current_thread():
         t.join(timeout=2.0)
-    SCANNER_STATE["running"] = False
-    SCANNER_STATE["last_summary"] = "全市场盘中发现已暂停（当日作废、额度及实盘持仓风控照常有效）"
+    alive = bool(t is not None and t.is_alive())
+    SCANNER_STATE["stop_timeout"] = alive
+    SCANNER_STATE["running"] = alive
+    SCANNER_STATE["last_summary"] = (
+        "停止超时，旧扫描线程仍在退出，禁止重叠启动"
+        if alive
+        else "全市场盘中发现已暂停（当日作废、额度及实盘持仓风控照常有效）"
+    )
+    record_lifecycle_event("scanner_pause" if not alive else "scanner_stop", detail=SCANNER_STATE["last_summary"])
     return get_scanner_status()
 
 

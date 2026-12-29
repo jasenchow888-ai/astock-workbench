@@ -2098,7 +2098,7 @@ function bindEvents() {
               <span class="muted" style="font-size:11px">${a.created_at}</span>
             </div>
             <div style="font-size:13px;color:var(--text-sub);margin-top:4px">${esc(a.message)}</div><small>本地已生成 · ${Object.entries(a.delivery || {}).map(([ch,status]) =>
-              esc(ch)+" "+({platform_accepted:"平台接受",unknown:"结果未知",failed:"失败"}[status] || "待核")).join(" / ")} · ${a.confirmed ? "用户确认收到 "+esc(a.confirmed) :
+              esc(ch)+" "+({platform_accepted:"平台已接受，手机待确认",unknown:"结果未知",failed:"失败"}[status] || "待核")).join(" / ")} · ${a.confirmed ? "用户确认收到 "+esc(a.confirmed) :
                 `<button class="btn btn-sm" data-receipt="${Number(a.id)}">我已在手机收到</button>`}</small>
           </div>`
         )

@@ -732,10 +732,13 @@ def ledger_cash(cfg, conn=None):
     with (nullcontext(conn) if conn is not None else get_conn()) as c:
         rows = c.execute("SELECT * FROM trades WHERE account_type='real'").fetchall()
         flows = float(cfg.get("net_transfers") or 0)
-        flows += c.execute("SELECT COALESCE(SUM(cents),0) FROM cashflows WHERE kind='transfer' AND account_type='real'").fetchone()[0]/100
+        flows += c.execute("SELECT COALESCE(SUM(cents),0) FROM cashflows WHERE kind='transfer' AND account_type='real' AND account='default'").fetchone()[0]/100
+        flows += c.execute("SELECT COALESCE(SUM(cents),0) FROM cashflows WHERE kind='dividend' AND account_type='real' AND account='default'").fetchone()[0]/100
         verified = not rows or bool(cfg.get("ledger_complete"))
-        if c.execute("SELECT 1 FROM current_fills WHERE account_type='real' AND account!='default' LIMIT 1").fetchone():
-            verified=False
+        try:
+            frozen = c.execute("SELECT COALESCE(SUM(cash),0) FROM frozen_holds WHERE active=1 AND account_type='real' AND account='default'").fetchone()[0]/100
+        except Exception:
+            frozen = 0.0
         cost = realized = 0.0
         for r in rows:
             if not r["buy_price"] or not r["shares"] or r["buy_fee"] is None:
@@ -748,9 +751,10 @@ def ledger_cash(cfg, conn=None):
                 realized += r["sell_price"] * r["shares"] - r["sell_fee"] - spent
             else:
                 verified = False
-        balance = round(float(cfg["total_asset"]) + flows + realized - cost, 2)
+        balance = round(float(cfg["total_asset"]) + flows + realized - cost - frozen, 2)
         return dict(verified=verified, cash=balance if verified else None,
-                    realized=round(realized,2), open_cost=round(cost,2), net_transfers=flows)
+                    realized=round(realized,2), open_cost=round(cost,2), net_transfers=flows,
+                    frozen_cash=round(frozen, 2), estimate="local")
 
 
 def real_cash_limit(cfg, conn=None):
@@ -1260,6 +1264,10 @@ def export_backup(include_secrets: bool = False) -> dict:
         "watchlist": list_watchlist(),
         "trades": list_trades(),
         "alerts": list_alerts(200),
+        "backup_kind": "json_partial",
+        "includes_fills": False,
+        "includes_cashflows": False,
+        "full_backup": False,
     }
 
 

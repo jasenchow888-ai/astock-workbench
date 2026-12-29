@@ -11,6 +11,81 @@ def version(data):
     return hashlib.sha256(ledger.dump(data).encode()).hexdigest()[:16]
 
 
+def freeze(payload):
+    """Persist an immutable plan version shared by stars, dynamic candidates and alerts."""
+    day = payload["trade_date"]
+    code = db.valid_code(payload["code"])
+    plan_id = payload.get("plan_id") or ("计划-" + version([code, day, payload.get("source")]))
+    fingerprint = version(
+        [
+            code,
+            day,
+            payload.get("source"),
+            payload.get("shares"),
+            payload.get("buy_price"),
+            payload.get("max_buy_price"),
+            payload.get("hard_stop"),
+            payload.get("target_price"),
+        ]
+    )
+    with db.get_conn() as c:
+        last = c.execute(
+            "SELECT MAX(version) FROM trade_plan_versions WHERE plan_id=?", (plan_id,)
+        ).fetchone()[0]
+        ver = int(last or 0) + 1
+        c.execute(
+            """INSERT INTO trade_plan_versions
+               (plan_id,version,code,trade_date,source,status,shares,buy_price,max_buy,hard_stop,target,fingerprint,expires,created)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                plan_id,
+                ver,
+                code,
+                day,
+                payload.get("source") or "dynamic",
+                payload.get("status") or "READY",
+                int(payload.get("shares") or 0),
+                None if payload.get("buy_price") is None else ledger.cents(payload["buy_price"]),
+                None if payload.get("max_buy_price") is None else ledger.cents(payload["max_buy_price"]),
+                None if payload.get("hard_stop") is None else ledger.cents(payload["hard_stop"]),
+                None if payload.get("target_price") is None else ledger.cents(payload["target_price"]),
+                fingerprint,
+                payload.get("expires"),
+                payload.get("created") or md.now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+    return dict(plan_id=plan_id, version=ver, fingerprint=fingerprint, shares=int(payload.get("shares") or 0))
+
+
+def current_version(code, day, now=None):
+    try:
+        with db.get_conn() as c:
+            row = c.execute(
+                """SELECT * FROM trade_plan_versions WHERE code=? AND trade_date=?
+                   ORDER BY created DESC, rowid DESC LIMIT 1""",
+                (code, day),
+            ).fetchone()
+    except Exception:
+        return None
+    return dict(row) if row else None
+
+
+def revoke(plan_id, ver, status):
+    with db.get_conn() as c:
+        c.execute(
+            "UPDATE trade_plan_versions SET status=? WHERE plan_id=? AND version=? AND status NOT IN ('VOIDED','EXPIRED','PLAN_CHANGED')",
+            (status, plan_id, ver),
+        )
+
+
+def watch_changed(code, frozen):
+    item = next((w for w in db.list_watchlist() if w["code"] == code), None)
+    if not item or not frozen.get("buy_price"):
+        return False
+    plan = float(item.get("buy_plan_price") or 0)
+    return bool(plan) and ledger.cents(plan) != frozen["buy_price"]
+
+
 def t_trial(pos, p, cfg):
     q = ledger.quantity(p["shares"])
     if q % 100 or q > pos["sellable"]:
@@ -250,8 +325,29 @@ def assessment(code, now=None):
                 "payload",
             )
         }
+    frozen = current_version(code, day, now)
+    formal = 0
+    plan_status = None
+    if frozen:
+        plan_status = frozen["status"]
+        if frozen["status"] in ("READY", "SENT", "OBSERVED", "DELIVERY_UNKNOWN") and not held:
+            expires = (frozen.get("expires") or "").replace("T", " ")[:19]
+            if expires and now.strftime("%Y-%m-%d %H:%M:%S") > expires:
+                revoke(frozen["plan_id"], frozen["version"], "EXPIRED")
+                blocks.append("EXPIRED")
+                plan_status = "EXPIRED"
+            elif watch_changed(code, frozen):
+                revoke(frozen["plan_id"], frozen["version"], "PLAN_CHANGED")
+                blocks.append("PLAN_CHANGED")
+                plan_status = "PLAN_CHANGED"
+            else:
+                formal = int(frozen["shares"] or 0)
     revision = version([inventory, cash, items, cfg])
-    identity = active.get("plan_id") if active and not after else None
+    identity = (
+        frozen["plan_id"]
+        if frozen
+        else (active.get("plan_id") if active and not after else None)
+    )
     result = dict(
         code=code,
         plan_id=identity or "观察-" + version([code, cutoff, zone]),
@@ -283,9 +379,11 @@ def assessment(code, now=None):
         holdings=held,
         structure=zone,
         plan=plan,
-        formal_shares=0,
+        formal_shares=formal,
+        plan_version=None if not frozen else frozen["version"],
+        plan_status=plan_status,
         last_audit=audit,
-        executable=False,
+        executable=bool(formal and not blocks and frozen and frozen["status"] == "READY"),
         features=f,
         confirmed_close=final == expected and bool(f),
         coach=coach(f, gate, blocks),

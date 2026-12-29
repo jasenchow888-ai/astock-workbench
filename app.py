@@ -114,6 +114,8 @@ async def _no_store_api_cache(request: Request, call_next):
                 return JSONResponse({"detail":"仅限本机使用"}, 403)
             if request.headers.get("origin", str(request.base_url).rstrip("/")) != str(request.base_url).rstrip("/"):
                 return JSONResponse({"detail":"禁止跨站请求"}, 403)
+        token = operations.correlation_id.set(uuid.uuid4().hex)
+        request.state.correlation = operations.correlation_id.get()
         if path not in ("/api/healthz","/api/live-status") and not path.startswith("/api/storage") and (not TEST or store.lock):
             if store.active:
                 try:
@@ -147,6 +149,7 @@ def _on_startup():
             store.needs_upgrade=True
             return
         store.activate()
+        db.init_db()
         try:
             windows.validated_start()
         except Exception:
@@ -804,6 +807,42 @@ def transfer(payload:dict):
     except (ValueError,TypeError,KeyError,ArithmeticError):
         raise HTTPException(400,"资金变动日期、请求号或金额无效")
 
+@app.post("/api/ledger/snapshot/{action}")
+def broker_balance(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.broker_snapshot(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/freeze/{action}")
+def freeze_assets(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.freeze_hold(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/corporate/{action}")
+def corporate(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.apply_corporate_action(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/correct/{action}")
+def correct(action:str,payload:dict):
+    if action not in ("preview","confirm"):
+        raise HTTPException(404)
+    try:
+        return ledger.correct_fill(payload, action=="confirm")
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
 @app.get("/api/ledger/fills")
 def executions(account_type:str="real"):
     with db.get_conn() as c:
@@ -969,6 +1008,12 @@ def api_list_alerts(after: int | None = None, history: bool = False):
             for a in alerts:
                 a["confirmed"] = receipts.get(a["id"])
                 a["delivery"] = by_id.get(a["id"],{})
+                channel_receipts = dict(c.execute("SELECT channel,confirmed_at FROM alert_channel_receipts WHERE alert_id=?", (a["id"],)))
+                a["phone"] = {
+                    ch: ("phone_received" if ch in channel_receipts or a["confirmed"] else
+                         "pending_confirmation" if outcome=="platform_accepted" else outcome)
+                    for ch, outcome in a["delivery"].items()
+                }
     return {
         "alerts": alerts, "unread": db.unread_count(),
         "ledger": store.data.get("id", "test"), "instance": store.data.get("revision", ""),
@@ -976,12 +1021,19 @@ def api_list_alerts(after: int | None = None, history: bool = False):
 
 
 @app.post("/api/alerts/{alert_id}/received")
-def confirm_receipt(alert_id: int):
+def confirm_receipt(alert_id: int, payload: dict | None = Body(default=None)):
+    stamp = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+    channel = (payload or {}).get("channel")
     with db.get_conn() as c:
         c.execute("""INSERT OR IGNORE INTO alert_receipts
                      SELECT id,? FROM alerts WHERE id=?""",
-                  (now_beijing().strftime("%Y-%m-%d %H:%M:%S"),alert_id))
-    return {"ok":True}
+                  (stamp, alert_id))
+        channels = [channel] if channel else [r[0] for r in c.execute("SELECT channel FROM alert_delivery WHERE alert_id=?", (alert_id,))]
+        for ch in channels:
+            if ch:
+                c.execute("INSERT OR IGNORE INTO alert_channel_receipts VALUES(?,?,?)", (alert_id, ch, stamp))
+    operations.event("notification", "PHONE_RECEIVED", manual=True)
+    return {"ok":True, "phone":"user_confirmed", "note":"用户确认收到，仍须与真机实收区分；平台接受不等于手机到达"}
 
 
 @app.post("/api/alerts/read-all")

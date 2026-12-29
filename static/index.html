@@ -642,6 +642,9 @@
             <button class="btn" onclick="positionsView.importFile()">预览交割单</button>
             <button class="btn" onclick="positionsView.fills()">核对实盘成交</button>
             <button class="btn" onclick="positionsView.transfer()">记录出入金</button>
+            <button class="btn" onclick="positionsView.snapshot()">核对券商余额快照</button>
+            <button class="btn" onclick="positionsView.freeze()">登记冻结资金或股份</button>
+            <button class="btn" onclick="positionsView.corporate()">登记分红送转或拆合股</button>
             <div id="brokerRows" style="max-height:280px;overflow:auto"></div>
           </details>
           <div class="card-head" style="margin-bottom:14px;flex-wrap:wrap">
@@ -967,7 +970,7 @@
                 <div style="width:100%;overflow-wrap:anywhere">
                   <h3>本机完整备份与恢复</h3>
                   <p id="storageStatus"></p>
-                  <p>含账本及私密配置，仅限本人本机保管。JSON 仅作部分数据交换。</p>
+                  <p>含账本及私密配置，仅限本人本机保管。完整备份排除技术日志。JSON 仅作部分数据交换，不是全量备份。</p>
                   <input id="extraBackup" placeholder="可选异盘备份父目录">
                   <button class="btn" id="backupNow">立即完整备份</button>
                   <button class="btn" id="openStorage">打开数据文件夹</button>

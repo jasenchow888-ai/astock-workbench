@@ -945,7 +945,28 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 )
                 if not resv.get("ok"):
                     continue
-                msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元），请人工核对大盘、分时与仓位纪律后再决定。"
+                shared = None
+                try:
+                    from backend.trade_plan import current_version, freeze
+                    shared = current_version(c, today_str)
+                    if not shared or shared.get("status") in ("EXPIRED", "PLAN_CHANGED", "VOIDED"):
+                        shared = freeze(dict(
+                            plan_id=f"星标-{today_str}-{c}",
+                            code=c,
+                            trade_date=today_str,
+                            source="star",
+                            status="READY",
+                            shares=0,
+                            buy_price=buy_plan,
+                            max_buy_price=buy_plan,
+                            hard_stop=hard_stop,
+                            target_price=float(w.get("target_price") or 0.0),
+                            expires=now_str,
+                        ))
+                except Exception:
+                    shared = None
+                shares_txt = f"，正式计划 {shared['plan_id']} v{shared['version']} · {shared.get('shares', 0)} 股" if shared else ""
+                msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元）{shares_txt}，请人工核对大盘、分时与仓位纪律后再决定。"
                 em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
                 try:
                     if em_res in ("delivered","partial"):

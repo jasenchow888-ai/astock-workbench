@@ -338,7 +338,19 @@ def smart_get(
                 else:
                     req = urllib.request.Request(url, headers=hdrs)
                     with opener.open(req, timeout=t) as response:
-                        raw = response.read()
+                        parts = []
+                        while True:
+                            _remaining(deadline)
+                            chunk = response.read(65536)
+                            if not chunk:
+                                break
+                            if not isinstance(chunk, (bytes, bytearray)):
+                                parts = [chunk]
+                                break
+                            parts.append(chunk)
+                            if len(chunk) < 65536:
+                                break
+                        raw = b"".join(parts)
                 _remaining(deadline)
                 body = raw.decode(encoding, errors="replace").strip()
                 if (

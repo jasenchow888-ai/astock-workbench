@@ -132,6 +132,11 @@ def files(root):
             if name in names:
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("数据目录包含非常规文件")
+                rel = p.relative_to(root)
+                if rel.parts and rel.parts[0] == "telemetry":
+                    continue
+                if name.startswith("summary_") and name.endswith(".json"):
+                    continue
                 yield p
 
 

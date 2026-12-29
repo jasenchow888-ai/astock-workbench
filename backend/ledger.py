@@ -31,6 +31,25 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS reversals(fill_id INTEGER PRIMARY KEY REFERENCES fills(id), audit_id INTEGER REFERENCES ledger_audit(id))""",
     """CREATE TABLE IF NOT EXISTS ledger_review(id INTEGER PRIMARY KEY,trade_id INTEGER,issue TEXT, resolved INTEGER DEFAULT 0)""",
     """CREATE VIEW IF NOT EXISTS current_fills AS SELECT * FROM fills WHERE id NOT IN (SELECT fill_id FROM reversals)""",
+    """CREATE TABLE IF NOT EXISTS broker_snapshots(
+        id INTEGER PRIMARY KEY, account_type TEXT NOT NULL, account TEXT NOT NULL, day TEXT NOT NULL,
+        cash INTEGER NOT NULL, frozen_cash INTEGER NOT NULL, market_value INTEGER, total_asset INTEGER,
+        captured_at TEXT NOT NULL, request TEXT UNIQUE)""",
+    """CREATE TABLE IF NOT EXISTS frozen_holds(
+        id INTEGER PRIMARY KEY, account_type TEXT NOT NULL, account TEXT NOT NULL, code TEXT NOT NULL,
+        qty INTEGER NOT NULL, cash INTEGER NOT NULL, reason TEXT, request TEXT UNIQUE, active INTEGER DEFAULT 1)""",
+    """CREATE TABLE IF NOT EXISTS corporate_actions(
+        id INTEGER PRIMARY KEY, account_type TEXT NOT NULL, account TEXT NOT NULL, code TEXT NOT NULL,
+        day TEXT NOT NULL, kind TEXT NOT NULL, cash INTEGER NOT NULL, qty_num INTEGER NOT NULL,
+        qty_den INTEGER NOT NULL, request TEXT UNIQUE, created TEXT DEFAULT CURRENT_TIMESTAMP)""",
+    """CREATE TABLE IF NOT EXISTS trade_plan_versions(
+        plan_id TEXT NOT NULL, version INTEGER NOT NULL, code TEXT NOT NULL, trade_date TEXT NOT NULL,
+        source TEXT NOT NULL, status TEXT NOT NULL, shares INTEGER NOT NULL, buy_price INTEGER,
+        max_buy INTEGER, hard_stop INTEGER, target INTEGER, fingerprint TEXT NOT NULL,
+        expires TEXT, created TEXT NOT NULL, PRIMARY KEY(plan_id, version))""",
+    """CREATE TABLE IF NOT EXISTS alert_channel_receipts(
+        alert_id INTEGER NOT NULL, channel TEXT NOT NULL, confirmed_at TEXT NOT NULL,
+        PRIMARY KEY(alert_id, channel))""",
 )
 
 
@@ -287,9 +306,16 @@ def sell(c, p, cfg, *, commit=False, specific=None):
     available = sum(r["shares"] for r in allowed)
     if specific is not None:
         allowed = [r for r in allowed if r["id"] == specific]
-    if qty > sum(r["shares"] for r in allowed):
+    frozen_qty = 0
+    try:
+        frozen_qty = frozen_shares(acct, code, kind, conn=c)
+    except sqlite3.OperationalError:
+        frozen_qty = 0
+    available = max(0, available - frozen_qty)
+    allowed_qty = max(0, sum(r["shares"] for r in allowed) - frozen_qty)
+    if qty > allowed_qty:
         raise ValueError(
-            f"T+1 可卖数量不足，当日可卖 {available} 股。请核对成交日期和历史流水"
+            f"T+1 可卖数量不足，当日可卖 {available} 股。请核对成交日期、冻结和历史流水"
         )
     if qty % 100 and qty % 100 != available % 100:
         raise ValueError("零股余量须一次卖出")
@@ -503,7 +529,9 @@ def positions(day=None, quotes=None, kind="real"):
             if not q:
                 cycle = []
                 base = realized = 0
-            sign = 1 if row["side"] == "buy" else -1
+            sign = 1 if row["side"] in ("buy", "bonus", "split") else -1
+            if row["side"] == "split_out":
+                sign = -1
             q += sign * row["qty"]
             base += sign * row["qty"] * row["price"] + row["fee"]
             realized += row["realized"]
@@ -515,6 +543,8 @@ def positions(day=None, quotes=None, kind="real"):
             for r in records
             if r["side"] == "buy" and r["legacy_id"] in lots
         ]
+        frozen_qty = frozen_shares(acct, code, kind)
+        dividends = dividend_cash(acct, code, kind, day)
         if sum(t["shares"] for t in batches) != q:
             raise ValueError("批次余额与成交流水不一致，请核对日期")
         available = sum(
@@ -528,15 +558,17 @@ def positions(day=None, quotes=None, kind="real"):
         price = cents(quote["price"]) if quote.get("price") else None
         previous = cents(quote["prev_close"]) if quote.get("prev_close") else None
         delta = sum(
-            (1 if r["side"] == "buy" else -1) * r["qty"]
+            (1 if r["side"] in ("buy", "bonus", "split") else -1) * r["qty"]
             for r in cycle
             if r["day"] == day
         )
         paid = sum(
-            (1 if r["side"] == "buy" else -1) * r["qty"] * r["price"] + r["fee"]
+            (1 if r["side"] in ("buy", "bonus", "split") else -1) * r["qty"] * r["price"]
+            + r["fee"]
             for r in cycle
             if r["day"] == day
         )
+        base -= dividends
         out.append(
             dict(
                 account_id=acct,
@@ -544,8 +576,9 @@ def positions(day=None, quotes=None, kind="real"):
                 code=code,
                 name=batches[0]["name"],
                 total=q,
-                sellable=available,
-                locked=q - available,
+                sellable=max(0, available - frozen_qty),
+                locked=q - max(0, available - frozen_qty),
+                frozen=frozen_qty,
                 raw=money(raw) / q,
                 lot_cost=money(cost) / q,
                 diluted=money(base) / q,
@@ -561,36 +594,10 @@ def positions(day=None, quotes=None, kind="real"):
                 batches=batches,
                 cycle=cycle,
                 sell_fee=money(fee(q * price, True, cfg)) if price else None,
-                review=cost - realized != base,
+                review=cost - realized != base + dividends,
             )
         )
     return out
-
-
-def cash_entry(p):
-    value = cents(p["amount"])
-    day = str(p.get("day", ""))
-    if (
-        not p.get("request_id")
-        or not value
-        or not day
-        or dt.date.fromisoformat(day) > now_beijing().date()
-    ):
-        raise ValueError("核对日期和金额，入金为正，出金为负")
-    with db.get_conn() as c:
-        c.execute("BEGIN IMMEDIATE")
-        c.execute(
-            """INSERT OR IGNORE INTO cashflows(account_type,account,day,kind,cents,request)
-            VALUES('real','default',?,'transfer',?,?)""",
-            (day, value, p["request_id"]),
-        )
-        if tuple(
-            c.execute(
-                "SELECT day,cents FROM cashflows WHERE request=?", (p["request_id"],)
-            ).fetchone()
-        ) != (day, value):
-            raise ValueError("请求号已使用")
-        return dict(ok=True)
 
 
 def broker_csv(text, confirmation=None):
@@ -690,3 +697,267 @@ def broker_csv(text, confirmation=None):
         else:
             audit(c, "交割单导入", {}, result)
         return dict(rows=result, preview_id=token)
+
+
+def frozen_shares(account_id, code, kind="real", conn=None):
+    with (db.get_conn() if conn is None else __import__("contextlib").nullcontext(conn)) as c:
+        try:
+            row = c.execute(
+                """SELECT COALESCE(SUM(qty),0) FROM frozen_holds
+                   WHERE active=1 AND account_type=? AND account=? AND code=?""",
+                (kind, account_id, code),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return 0
+        return int(row[0] or 0)
+
+
+def frozen_cash(account_id="default", kind="real", conn=None):
+    with (db.get_conn() if conn is None else __import__("contextlib").nullcontext(conn)) as c:
+        try:
+            row = c.execute(
+                """SELECT COALESCE(SUM(cash),0) FROM frozen_holds
+                   WHERE active=1 AND account_type=? AND account=?""",
+                (kind, account_id),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return 0
+        return int(row[0] or 0)
+
+
+def dividend_cash(account_id, code, kind, day, conn=None):
+    with (db.get_conn() if conn is None else __import__("contextlib").nullcontext(conn)) as c:
+        try:
+            row = c.execute(
+                """SELECT COALESCE(SUM(cash),0) FROM corporate_actions
+                   WHERE account_type=? AND account=? AND code=? AND day<=? AND kind='dividend'""",
+                (kind, account_id, code, day),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return 0
+        return int(row[0] or 0)
+
+
+def _request(p):
+    key = str(p.get("request_id") or "")
+    if not key:
+        raise ValueError("须提供请求号")
+    return key
+
+
+def broker_snapshot(p, confirm=False):
+    acct = account(p)
+    day = str(p.get("day") or now_beijing().date())
+    if not day or dt.date.fromisoformat(day) > now_beijing().date():
+        raise ValueError("快照日期无效")
+    cash = cents(p["cash"])
+    frozen = cents(p.get("frozen_cash") or 0)
+    mv = None if p.get("market_value") in (None, "") else cents(p["market_value"])
+    total = None if p.get("total_asset") in (None, "") else cents(p["total_asset"])
+    key = _request(p)
+    captured = str(p.get("captured_at") or now_beijing().strftime("%Y-%m-%d %H:%M:%S"))
+    local = db.ledger_cash(db.get_settings()["account"])
+    local_cash = None if local["cash"] is None else cents(local["cash"])
+    frozen_local = frozen_cash(acct)
+    diff = None if local_cash is None else local_cash - cash
+    result = dict(
+        account_id=acct,
+        day=day,
+        broker_cash=money(cash),
+        broker_frozen_cash=money(frozen),
+        local_cash=None if local_cash is None else money(local_cash),
+        local_frozen_cash=money(frozen_local),
+        cash_diff=None if diff is None else money(diff),
+        matched=diff == 0 and frozen_local == frozen,
+        note="本地账本估计，须与券商余额人工核对；不会自动改账。",
+    )
+    if not confirm:
+        return dict(result, preview_id=hashlib.sha256(dump([p, result]).encode()).hexdigest())
+    with db.get_conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT OR IGNORE INTO broker_snapshots
+               (account_type,account,day,cash,frozen_cash,market_value,total_asset,captured_at,request)
+               VALUES('real',?,?,?,?,?,?,?,?)""",
+            (acct, day, cash, frozen, mv, total, captured, key),
+        )
+        audit(c, "券商余额快照", {}, result, key)
+    if diff:
+        with db.get_conn() as c:
+            c.execute(
+                "INSERT INTO ledger_review(trade_id,issue) VALUES(NULL,?)",
+                ("券商可用资金与本地估计不一致",),
+            )
+    return result
+
+
+def freeze_hold(p, confirm=False):
+    acct = account(p)
+    code = db.valid_code(p.get("code") or "000001") if p.get("code") else ""
+    qty = int(p.get("qty") or 0)
+    cash = cents(p.get("cash") or 0)
+    if qty < 0 or cash < 0 or (qty == 0 and cash == 0):
+        raise ValueError("冻结数量或资金无效")
+    if qty and not code:
+        raise ValueError("冻结股份须提供代码")
+    key = _request(p)
+    preview = dict(account_id=acct, code=code, qty=qty, cash=money(cash), reason=p.get("reason") or "手工冻结")
+    if not confirm:
+        return dict(preview, preview_id=hashlib.sha256(dump(preview).encode()).hexdigest())
+    with db.get_conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT INTO frozen_holds(account_type,account,code,qty,cash,reason,request,active)
+               VALUES('real',?,?,?,?,?,?,1)""",
+            (acct, code or "", qty, cash, preview["reason"], key),
+        )
+        audit(c, "冻结资金股份", {}, preview, key)
+    return preview
+
+
+def apply_corporate_action(p, confirm=False):
+    acct = account(p)
+    code = db.valid_code(p["code"])
+    day = str(p.get("day") or "")
+    kind = str(p.get("kind") or "")
+    if kind not in ("dividend", "bonus", "split") or not trading(day):
+        raise ValueError("公司行动类型或日期待核")
+    cash = cents(p.get("cash") or 0)
+    num, den = int(p.get("qty_num") or 0), int(p.get("qty_den") or 1)
+    if den <= 0 or (kind != "dividend" and num <= 0):
+        raise ValueError("送转或拆合比例无效")
+    key = _request(p)
+    pos = next((x for x in positions(day) if x["code"] == code and x["account_id"] == acct), None)
+    if not pos:
+        raise ValueError("当前账户无该证券持仓，不能登记公司行动")
+    preview = dict(
+        account_id=acct,
+        code=code,
+        day=day,
+        kind=kind,
+        cash=money(cash),
+        qty_num=num,
+        qty_den=den,
+        before=pos["total"],
+    )
+    if kind == "bonus":
+        preview["after"] = pos["total"] + pos["total"] * num // den
+    elif kind == "split":
+        preview["after"] = pos["total"] * num // den
+    else:
+        preview["after"] = pos["total"]
+    if not confirm:
+        return dict(preview, preview_id=hashlib.sha256(dump(preview).encode()).hexdigest())
+    with db.get_conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT INTO corporate_actions
+               (account_type,account,code,day,kind,cash,qty_num,qty_den,request)
+               VALUES('real',?,?,?,?,?,?,?,?)""",
+            (acct, code, day, kind, cash, num, den, key),
+        )
+        if kind == "dividend" and cash:
+            c.execute(
+                """INSERT INTO cashflows(account_type,account,day,kind,cents,request)
+                   VALUES('real',?,?,'dividend',?,?)""",
+                (acct, day, cash, "div_" + key),
+            )
+        lots = [
+            dict(r)
+            for r in c.execute(
+                """SELECT t.*,l.remaining,l.buy_id FROM trades t JOIN lots l ON t.id=l.trade_id
+                   JOIN current_fills f ON l.buy_id=f.id
+                   WHERE t.status='open' AND t.account_type='real' AND f.account=? AND t.code=?""",
+                (acct, code),
+            )
+        ]
+        for lot in lots:
+            old = lot["remaining"]
+            if kind == "bonus":
+                new = old + old * num // den
+            elif kind == "split":
+                new = old * num // den
+            else:
+                new = old
+            delta = new - old
+            if delta:
+                c.execute("UPDATE lots SET remaining=? WHERE trade_id=?", (new, lot["id"]))
+                c.execute("UPDATE trades SET shares=? WHERE id=?", (new, lot["id"]))
+                old_cost = cents(lot["buy_price"]) * old + cents(lot["buy_fee"])
+                new_price = money((old_cost - cents(lot["buy_fee"])) // new) if new else 0
+                c.execute(
+                    "UPDATE trades SET buy_price=? WHERE id=?",
+                    (new_price, lot["id"]),
+                )
+                c.execute(
+                    """INSERT INTO fills(account_type,account,market,code,day,clock,side,qty,price,fee,basis,origin,strategy,legacy_id,note,broker_id,request)
+                       VALUES('real',?,?,?,?,?,?,?,?,0,'confirmed',?,?,?,?, '',?)""",
+                    (
+                        acct,
+                        "SH" if code.startswith("6") else "SZ",
+                        code,
+                        day,
+                        "",
+                        "bonus" if kind == "bonus" else ("split" if delta > 0 else "split_out"),
+                        abs(delta),
+                        0,
+                        "corporate_" + kind,
+                        lot.get("strategy_id", ""),
+                        lot["id"],
+                        kind,
+                        key + "_" + str(lot["id"]),
+                    ),
+                )
+        audit(c, "公司行动", {}, preview, key)
+    return preview
+
+
+def correct_fill(p, confirm=False):
+    """Preview a historical fill correction. Original facts stay until explicit confirm."""
+    fid = int(p["fill_id"])
+    key = _request(p)
+    with db.get_conn() as c:
+        row = c.execute("SELECT * FROM current_fills WHERE id=?", (fid,)).fetchone()
+        if not row:
+            raise ValueError("成交不存在或已冲销")
+        later = c.execute(
+            """SELECT 1 FROM current_fills WHERE account=? AND code=? AND id>? AND side='sell'""",
+            (row["account"], row["code"], fid),
+        ).fetchone()
+        if later:
+            raise ValueError("存在后续卖出，请先冲销后再更正")
+        preview = dict(
+            fill_id=fid,
+            before=dict(row),
+            after={k: p[k] for k in ("qty", "price", "fee", "day", "clock") if k in p},
+        )
+    if not confirm:
+        return dict(preview, preview_id=hashlib.sha256(dump(preview).encode()).hexdigest())
+    raise ValueError("复杂历史更正须先冲销原成交再按新事实重录，禁止直接改写历史行")
+
+
+def cash_entry(p):
+    value = cents(p["amount"])
+    day = str(p.get("day", ""))
+    acct = account(p)
+    if (
+        not p.get("request_id")
+        or not value
+        or not day
+        or dt.date.fromisoformat(day) > now_beijing().date()
+    ):
+        raise ValueError("核对日期和金额，入金为正，出金为负")
+    with db.get_conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(
+            """INSERT OR IGNORE INTO cashflows(account_type,account,day,kind,cents,request)
+            VALUES('real',?,?,'transfer',?,?)""",
+            (acct, day, value, p["request_id"]),
+        )
+        if tuple(
+            c.execute(
+                "SELECT day,cents FROM cashflows WHERE request=?", (p["request_id"],)
+            ).fetchone()
+        ) != (day, value):
+            raise ValueError("请求号已使用")
+        return dict(ok=True, account_id=acct)

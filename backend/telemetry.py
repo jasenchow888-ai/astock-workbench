@@ -316,8 +316,15 @@ def get_daily_telemetry_summary(trade_date: str | None = None, *, write_snapshot
                     longest_outage_sec = out_sec
                 err_start_ts = None
 
-    from .operations import coverage
-    observation=coverage(auto_rows,t_date,regular,tail)
+    from .operations import coverage, records as operation_records
+    paused = not bool(cfg.get("enabled", True))
+    try:
+        op_rows = operation_records(t_date, export=True)
+    except Exception:
+        op_rows = []
+    observation=coverage(
+        auto_rows, t_date, regular, tail, lifecycle=life_rows, events=op_rows, paused=paused
+    )
     if err_start_ts:
         end = min(now_beijing(),dt.datetime.fromisoformat(t_date+" 15:00:00").replace(tzinfo=BJ_TZ))
         remaining=_trading_seconds_between(err_start_ts,end)
