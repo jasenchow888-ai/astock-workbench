@@ -15,7 +15,7 @@ import uuid
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-VERSION = "1.7.3"
+VERSION = "1.8.0"
 BASE = Path(__file__).resolve().parents[1]
 TEST = os.environ.get("ASTOCK_TEST_ROOT")
 if TEST is not None:
@@ -89,7 +89,7 @@ def identity(con):
 
 
 def check(con):
-    if con.execute("PRAGMA user_version").fetchone()[0] > 173:
+    if con.execute("PRAGMA user_version").fetchone()[0] > 180:
         raise ValueError("数据库来自更新版本，已停止降级")
     if con.execute("PRAGMA integrity_check").fetchone() != ("ok",):
         raise ValueError("数据库完整性检查失败")
@@ -126,7 +126,7 @@ def files(root):
             if (
                 name in names
                 and p.parent == root
-                and name in (DB, DB + "-wal", DB + "-shm", DB + "-journal")
+                and name in (DB, DB + "-wal", DB + "-shm", DB + "-journal","operations.sqlite","operations.sqlite-wal","operations.sqlite-shm","operations.sqlite-journal")
             ):
                 continue
             if name in names:
@@ -369,6 +369,27 @@ class Store:
             if identity(c) != self.data["id"]:
                 raise ValueError("账本 ID 不匹配，已停止启动")
 
+    def upgrade(self):
+        """Schema-only migration. Retain ledger identity and all original rows."""
+        from .ledger import migrate
+        if self.data.get("version")!="1.7.3" or self.active or not self.lock or self.problem:
+            raise ValueError("未确认旧版绑定")
+        self.verify()
+        with closing(connect(self.root/DB)) as c:
+            check(c)
+            version=c.execute("PRAGMA user_version").fetchone()[0]
+        if version==173:
+            self.backup()
+            with closing(connect(self.root/DB,"rw")) as c,c:
+                c.row_factory=sqlite3.Row
+                c.execute("BEGIN IMMEDIATE")
+                if identity(c)!=self.data["id"]: raise ValueError("账本 ID 异常")
+                migrate(c)
+                if c.execute("SELECT count(*) FROM trades").fetchone()[0]!=c.execute("SELECT count(*) FROM lots").fetchone()[0]:
+                    raise ValueError("批次核对失败")
+                c.execute("PRAGMA user_version=180")
+        self.publish(self.root,self.data["id"])
+
     def activate(self):
         if self.problem or not self.lock or self.lock.closed:
             raise ValueError("尚未获取可用绑定")
@@ -386,10 +407,10 @@ class Store:
                 "opportunity_events",
                 "alert_delivery",
                 "trade_requests",
-                "alert_receipts",
+                "alert_receipts","fills","lots","allocations","ledger_audit","cashflows",
             ):
                 c.execute(f"SELECT 1 FROM {table} LIMIT 0")
-            if c.execute("PRAGMA user_version").fetchone()[0] != 173:
+            if c.execute("PRAGMA user_version").fetchone()[0] != 180:
                 raise ValueError("数据库版本异常")
         self.active = True
 
@@ -524,7 +545,7 @@ class Store:
                     c.execute(
                         "INSERT OR IGNORE INTO ledger_identity VALUES (?)", (ledger,)
                     )
-                    c.execute("PRAGMA user_version=173")
+                    c.execute("PRAGMA user_version=180")
                 if src:
                     compare(src, stage)
                 inspect(stage)
@@ -551,7 +572,7 @@ class Store:
             check(c)
             if (
                 identity(c) != ledger
-                or c.execute("PRAGMA user_version").fetchone()[0] != 173
+                or c.execute("PRAGMA user_version").fetchone()[0] != 180
             ):
                 raise ValueError("账本标识或版本不匹配")
         data = dict(

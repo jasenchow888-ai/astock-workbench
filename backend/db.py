@@ -533,6 +533,8 @@ def init_db(connection=None, *, preserve=False):
                     (st["tag"], st["summary"], st["id"], st["id"]),
                 )
 
+        from . import ledger
+        ledger.migrate(conn)
         # v1.6.2: 禁用无确认自动从相邻旧项目迁入持仓，并清理孤立的 watchlist.holding 状态
         if not preserve:
             _reconcile_watchlist_holdings_conn(conn, now)
@@ -728,7 +730,10 @@ def ledger_cash(cfg, conn=None):
     with (nullcontext(conn) if conn is not None else get_conn()) as c:
         rows = c.execute("SELECT * FROM trades WHERE account_type='real'").fetchall()
         flows = float(cfg.get("net_transfers") or 0)
+        flows += c.execute("SELECT COALESCE(SUM(cents),0) FROM cashflows WHERE kind='transfer' AND account_type='real'").fetchone()[0]/100
         verified = not rows or bool(cfg.get("ledger_complete"))
+        if c.execute("SELECT 1 FROM current_fills WHERE account_type='real' AND account!='default' LIMIT 1").fetchone():
+            verified=False
         cost = realized = 0.0
         for r in rows:
             if not r["buy_price"] or not r["shares"] or r["buy_fee"] is None:
@@ -893,11 +898,12 @@ def list_trades(status: str | None = None, account_type: str | None = None) -> l
             params.append(account_type)
         where_sql = (" WHERE " + " AND ".join(conds)) if conds else ""
         order_sql = "ORDER BY buy_date DESC, id DESC" if status else "ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, buy_date DESC, id DESC"
-        rows = conn.execute(f"SELECT * FROM trades{where_sql} {order_sql}", tuple(params)).fetchall()
+        rows = conn.execute(f"""SELECT *,COALESCE((SELECT account FROM lots JOIN current_fills ON current_fills.id=lots.buy_id WHERE trade_id=trades.id),"default") AS account_id FROM trades{where_sql} {order_sql}""", tuple(params)).fetchall()
         return [dict(r) for r in rows]
 
 
-def create_trade(payload: dict) -> dict:
+def create_trade(payload: dict,*,connection=None) -> dict:
+    from . import ledger
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cfg = get_settings()["account"]
     code = valid_code(payload.get("code"))
@@ -917,7 +923,7 @@ def create_trade(payload: dict) -> dict:
     if key:
         if not re.fullmatch(r"[A-Za-z0-9_-]{8,100}",key):
             raise ValueError("请求号无效")
-        existing = find_request(key,fingerprint=fingerprint)
+        existing = find_request(key,connection,fingerprint=fingerprint)
         if existing:
             return existing
 
@@ -939,6 +945,7 @@ def create_trade(payload: dict) -> dict:
         buy_fee = calc_a_share_fee(buy_amt, False, cfg["commission_wan"], cfg["min_commission_5"])
 
     buy_fee = valid_price(buy_fee, True)
+    if any(ledger.cents(v)!=ledger.Decimal(str(v))*100 for v in (buy_price,buy_fee)):raise ValueError("成交价及费用最多两位小数")
     # Paper account independent cash verification (do not let paper trades exceed simulated cash)
     if account_type == "paper" and not payload.get("skip_cash_check"):
         paper_open = list_trades("open", account_type="paper")
@@ -962,8 +969,9 @@ def create_trade(payload: dict) -> dict:
     loss = buy_amt + buy_fee - hard * shares + calc_a_share_fee(hard*shares,True,cfg["commission_wan"],cfg["min_commission_5"])
     if account_type == "real" and loss > cfg["max_risk_yuan"] + 0.005:
         warning = f"手工记录已成交，按硬止损估算风险超预算 {loss-cfg['max_risk_yuan']:.2f} 元"
-    with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with (nullcontext(connection) if connection is not None else get_conn()) as conn:
+        if connection is None:
+            conn.execute("BEGIN IMMEDIATE")
         if key:
             existing = find_request(key,conn,fingerprint)
             if existing:
@@ -1011,6 +1019,10 @@ def create_trade(payload: dict) -> dict:
             if warning:
                 conn.execute("UPDATE trades SET buy_reason=? WHERE id=?",(warning+" "+str(row["buy_reason"]),tid))
                 row = conn.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
+        ledger.record_buy(conn,row,payload)
+        if account_type=="real" and payload.get("signal_id"):
+            conn.execute("""UPDATE opportunity_events SET cash_released=1 WHERE signal_id=? AND trade_date=? AND code=?
+            AND cash_released=0 AND shares<=?""",(payload["signal_id"],buy_date,code,shares))
     return dict(row,budget_warning=warning)
 
 
@@ -1032,70 +1044,17 @@ def update_trade_peak_price(trade_id: int, observed_price: float) -> float:
 
 
 def close_trade(trade_id: int, payload: dict) -> dict | None:
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    cfg = get_settings()["account"]
+    from . import ledger
+    cfg=get_settings()["account"]
     with get_conn() as conn:
-        row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
-        if not row:
-            return None
-        if row["status"] != "open":
-            raise ValueError("该笔交易已平仓，不可重复平仓")
-
-        sell_price = valid_price(payload.get("sell_price"))
-        if sell_price <= 0:
-            raise ValueError("卖出价格必须大于 0")
-
-        sell_date = str(payload.get("sell_date") or dt.date.today().strftime("%Y-%m-%d")).strip()[:10]
-        try:
-            d_sell = dt.date.fromisoformat(sell_date)
-            d_buy = dt.date.fromisoformat(str(row["buy_date"])[:10])
-        except Exception:
-            raise ValueError(f"日期格式无效：buy={row['buy_date']}, sell={sell_date}")
-
-        if d_sell < d_buy:
-            raise ValueError(f"卖出日期（{sell_date}）不能早于买入日期（{row['buy_date']}）")
-        if d_sell == d_buy:
-            raise ValueError(f"普通 A 股实行 T+1 制度，不可与买入日（{row['buy_date']}）同日平仓")
-
-        acct_type = row["account_type"] or "real"
-        if acct_type == "paper" and not is_valid_cn_trading_date(sell_date):
-            raise ValueError(f"模拟盘卖出日期 {sell_date} 不是有效 A 股交易日（周末或节假日）")
-
-        shares = int(row["shares"])
-        sell_amt = sell_price * shares
-        sell_fee = payload.get("sell_fee")
-        if sell_fee is None:
-            sell_fee = calc_a_share_fee(sell_amt, True, cfg["commission_wan"], cfg["min_commission_5"])
-        sell_fee = valid_price(sell_fee,True)
-        buy_cost = float(row["buy_price"]) * shares + float(row["buy_fee"])
-        net_pnl = round(sell_amt - float(sell_fee) - buy_cost, 2)
-        net_pnl_pct = round((net_pnl / buy_cost) * 100.0, 2) if buy_cost > 0 else 0.0
-
-        cur = conn.execute(
-            """
-            UPDATE trades SET status='closed', sell_date=?, sell_price=?, sell_fee=?,
-                sell_reason=?, net_pnl=?, net_pnl_pct=?, review_note=?, updated_at=?
-            WHERE id=? AND status='open'
-            """,
-            (
-                sell_date,
-                sell_price,
-                float(sell_fee),
-                payload.get("sell_reason", ""),
-                net_pnl,
-                net_pnl_pct,
-                payload.get("review_note", ""),
-                now,
-                trade_id,
-            ),
-        )
-        if cur.rowcount != 1:
-            raise ValueError("该笔交易已平仓，不可重复平仓")
-
-        updated = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
-        if acct_type == "real":
-            _reconcile_watchlist_holdings_conn(conn, now)
-        return dict(updated)
+        conn.execute("BEGIN IMMEDIATE")
+        row=conn.execute("""SELECT t.*,f.account FROM trades t JOIN lots l ON t.id=l.trade_id
+              JOIN current_fills f ON f.id=l.buy_id WHERE t.id=?""",(trade_id,)).fetchone()
+        if not row: return None
+        if row["status"]!="open":raise ValueError("该笔交易已平仓，不可重复平仓")
+        p=dict(payload,code=row["code"],account_id=row["account"],account_type=row["account_type"],shares=row["shares"])
+        ledger.sell(conn,p,cfg,commit=True,specific=trade_id)
+        return dict(conn.execute("SELECT * FROM trades WHERE id=?",(trade_id,)).fetchone())
 
 
 def update_trade_note(trade_id: int, payload: dict) -> dict | None:
@@ -1126,7 +1085,10 @@ def update_trade_note(trade_id: int, payload: dict) -> dict | None:
                 trade_id,
             ),
         )
-        return dict(conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone())
+        from . import ledger
+        updated=dict(conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone())
+        ledger.audit(conn,"保护计划与备注",dict(row),updated)
+        return updated
 
 
 def delete_trade(trade_id: int) -> bool:
@@ -1135,6 +1097,8 @@ def delete_trade(trade_id: int) -> bool:
         row = conn.execute("SELECT id, code, account_type FROM trades WHERE id = ?", (trade_id,)).fetchone()
         if not row:
             return False
+        from . import ledger
+        ledger.retire_legacy(conn,trade_id)
         cur = conn.execute("DELETE FROM trades WHERE id = ?", (trade_id,))
         if cur.rowcount > 0 and (row["account_type"] or "real") == "real":
             _reconcile_watchlist_holdings_conn(conn, now)
@@ -1287,7 +1251,7 @@ def export_backup(include_secrets: bool = False) -> dict:
     settings_out = raw_settings if include_secrets else _redact_settings_secrets(raw_settings)
     return {
         "exported_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "version": "1.7.3",
+        "version": "1.8.0",
         "secrets_redacted": not include_secrets,
         "settings": settings_out,
         "strategies": list_strategies(),
@@ -1436,6 +1400,8 @@ def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
             restored.setdefault("account",{})["ledger_complete"] = False
             conn.execute("UPDATE settings SET value_json=? WHERE key='app_settings'",
                          (json.dumps(restored,ensure_ascii=False),))
+            from . import ledger
+            ledger.retire_legacy(conn)
             conn.execute("DELETE FROM trades")
             for t, c, acct_type, bp, sh in validated_trades:
                 conn.execute(
@@ -1482,6 +1448,8 @@ def import_backup(data: dict, legacy_account_type: str | None = None) -> dict:
                     ),
                 )
 
+        if validated_trades is not None:
+            ledger.migrate(conn)
         # Ensure watchlist holding states stay strictly consistent with restored real open trades
         _reconcile_watchlist_holdings_conn(conn, now)
 

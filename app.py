@@ -7,7 +7,7 @@ import argparse
 import asyncio
 import uuid
 import sqlite3
-from backend import net, operations
+from backend import net, operations, ledger
 import json
 from backend.storage import store, TEST, MUTEX, atomic
 from backend import windows, db
@@ -101,7 +101,7 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.7.3")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.8.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -143,8 +143,8 @@ def _on_startup():
         store.verify()
         if str(store.root) != os.path.dirname(db.DB_PATH):
             raise ValueError("绑定已变化，请重启")
-        if store.data["version"] != "1.7.3":
-            store.problem = "需升级，请先将原账本迁移到新目录"
+        if store.data["version"] != "1.8.0":
+            store.needs_upgrade=True
             return
         store.activate()
         try:
@@ -161,7 +161,7 @@ def _on_startup():
     operations.event("app","START")
     threading.Thread(target=_publish_loop,daemon=True,name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.7.3 started")
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.8.0 started")
     except Exception:
         pass
     if not get_latest_scan():
@@ -271,12 +271,13 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.7.3",
+        "version": "1.8.0",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
         "used_mv": round(used_mv, 2),
         "ledger": cash,
+        "positions":ledger.positions(today.isoformat(),{h["code"]:quotes[h["code"]] for h in holdings_enriched if h["quote_valid"]}),
         "holdings": holdings_enriched,
         "watchlist_counts": {
             "total": len(watchlist),
@@ -361,7 +362,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.7.3",
+        "version": "1.8.0",
         "instance":_instance,
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market_display(market,now_bj),
@@ -702,10 +703,53 @@ def api_create_trade(payload: dict):
                     payload = {**payload, "market_level": get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False).get("level", "")}
                 except Exception:
                     pass
+        if payload.get("account_type","real")=="real":
+            d=payload.get("buy_date") or now_beijing().date().isoformat()
+            if not ledger.trading(d) or d>now_beijing().date().isoformat():
+                raise ValueError("买入日期不在已知交易日历内，请核对")
+            if ledger.quantity(payload.get("shares"))%100:raise ValueError("普通主板买入须为 100 股整数倍")
         return {"trade": create_trade(payload)}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
+
+@app.post("/api/ledger/sales/{action}")
+def record_sale(action:str,payload:dict):
+    if action not in ("preview","confirm"):raise HTTPException(404)
+    try:
+        return ledger.sale(payload,action=="confirm")
+    except (TypeError,ValueError) as e:
+        raise HTTPException(400,str(e))
+
+@app.post("/api/ledger/reverse/{sid}")
+def reverse(sid:int,payload:dict):
+    try:
+        return ledger.reverse_sale(sid,payload.get("confirmed") is True)
+    except ValueError as e:
+        raise HTTPException(400,str(e))
+
+@app.post("/api/ledger/import")
+def import_csv(payload:dict):
+    try:
+        with MUTEX:
+            token=payload.get("preview_id")
+            if token and not TEST: store.backup()
+            return ledger.broker_csv(payload["text"],token)
+    except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+        raise HTTPException(400,str(exc))
+
+@app.post("/api/ledger/transfer")
+def transfer(payload:dict):
+    try:
+        return ledger.cash_entry(payload)
+    except (ValueError,TypeError,KeyError,ArithmeticError):
+        raise HTTPException(400,"资金变动日期、请求号或金额无效")
+
+@app.get("/api/ledger/fills")
+def executions(account_type:str="real"):
+    with db.get_conn() as c:
+        return dict(fills=[dict(r) for r in c.execute("SELECT * FROM current_fills WHERE account_type=? ORDER BY day DESC,clock DESC,id DESC",(account_type,))],
+            review=[dict(r) for r in c.execute("SELECT * FROM ledger_review WHERE resolved=0")])
 
 @app.post("/api/trades/{trade_id}/close")
 def api_close_trade(trade_id: int, payload: dict):
@@ -1062,7 +1106,7 @@ def storage_status():
         task = windows.query()
     except Exception:
         task = {"status": "读取失败，请核实旧任务"}
-    return dict(active=store.active, reason=store.problem, path=str(store.root),
+    return dict(active=store.active, upgrade=store.data.get("version")=="1.7.3" and not store.problem, reason="先备份并升级已绑定账本" if getattr(store,"needs_upgrade",False) else store.problem, path=str(store.root),
                 default=str(store.default), id=store.data.get("id"), backup=last, task=task,
                 pending=store.pending.exists(), restart=getattr(store, "restart", False))
 
@@ -1073,7 +1117,10 @@ def storage_action(action: str, payload: dict):
         with MUTEX:
             if action == "preview":
                 return {"items": store.discover(payload.get("source"))}
-            if action == "bind" and not store.active and not getattr(store, "restart", False):
+            if action=="upgrade" and payload.get("confirmed") is True and not getattr(store,"restart",False):
+                store.upgrade()
+                store.restart=True
+            elif action == "bind" and not store.active and not getattr(store, "restart", False):
                 if payload.get("confirmed") is not True:
                     raise ValueError("请确认旧版已退出及原账本信息")
                 store.bind(payload.get("source"), payload.get("target"),

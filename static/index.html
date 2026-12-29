@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.7.3</title>
+  <title>A股一体化选股与盯盘工作台 v1.8.0</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.7.3" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.8.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.7.3 数据安全与稳定性修复版</div>
+        <div class="brand-sub">浅色个人版 · v1.8.0 数据安全与稳定性修复版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -109,7 +109,7 @@
             <div id="dashMarketAdvice" style="font-size:13px;color:var(--text-sub)">--</div>
           </div>
 
-          <!-- v1.7.3 全市场盘中机会监控 1 行精简状态条（后端未确认前开关保持未知禁用） -->
+          <!-- v1.8.0 全市场盘中机会监控 1 行精简状态条（后端未确认前开关保持未知禁用） -->
           <div id="discoveryStatusBar" class="card" style="padding:10px 14px;margin-bottom:14px">
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12.5px">
@@ -172,12 +172,12 @@
                 <thead>
                   <tr>
                     <th>股票</th>
-                    <th>成本 / 现价</th>
-                    <th>浮盈亏</th>
-                    <th>持有天数</th>
-                    <th>尾盘软止损 / 硬止损</th>
-                    <th>止盈目标</th>
-                    <th>卖出四问状态</th>
+                    <th>总股数 / 可卖 / 锁定</th>
+                    <th>摊薄成本 / 现价</th>
+                    <th>今日 / 周期盈亏</th>
+                    <th>权重 / 整仓保本</th>
+                    <th>软 / 硬保护 · 目标</th>
+                    <th>批次风险</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -628,6 +628,16 @@
 
         <!-- ==================== 4. 操盘日记与晚间复盘（实盘 / 模拟盘双账本隔离） ==================== -->
         <section id="page-journal" class="page-view">
+          <details class="panel" style="padding:14px;margin-bottom:14px"><summary>成交核对 · 实盘交割单与出入金</summary>
+            <p>仅本机处理。请先将交割单映射为以下列，使用账户别名，主账户填 default。请逐笔核对已分摊的实际费用，勿与无成交编号的手工记录重复导入。</p>
+            <code>账户别名,市场,代码,日期,时间,方向,价格,数量,总费用,成交编号</code>
+            <p>SH 或 SZ · YYYY-MM-DD · HH:MM:SS 或空 · 买入或卖出 · 按时间升序</p>
+            <input type="file" accept=".csv" id="brokerFile"><select id="fileEncoding"><option>UTF-8</option><option>GB18030</option></select>
+            <button class="btn" onclick="positionsView.importFile()">预览交割单</button>
+            <button class="btn" onclick="positionsView.fills()">核对实盘成交</button>
+            <button class="btn" onclick="positionsView.transfer()">记录出入金</button>
+            <div id="brokerRows" style="max-height:280px;overflow:auto"></div>
+          </details>
           <div class="card-head" style="margin-bottom:14px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
               <div class="ledger-tabs" role="tablist" aria-label="双账本切换">
@@ -988,6 +998,10 @@
           <div class="field"><label>股票代码（输 6 位自动识别）</label><input id="b_code" type="text" placeholder="例如 600872" /></div>
           <div class="field"><label>股票名称</label><input id="b_name" type="text" placeholder="例如 中炬高新" /></div>
           <div class="field"><label>买入日期（支持选历史日期）</label><input id="b_date" type="date" /></div>
+          <div class="field"><label>成交时间（未知留空）</label><input id="b_time" type="time" step="1"></div>
+          <div class="field"><label>实际买费（留空估算）</label><input id="b_fee" type="number" min="0" step="0.01"></div>
+          <div class="field"><label>成交来源</label><select id="b_origin"><option>自主判断</option><option>系统提示</option></select></div>
+          <div class="field"><label>本地账户别名</label><input id="b_alias" value="default"></div>
           <div class="field"><label>所用打法</label><select id="b_strategy"></select></div>
           <div class="field"><label>成交买入价 (元)</label><input id="b_price" type="number" step="0.01" /></div>
           <div class="field"><label>买入股数</label><input id="b_shares" type="number" step="100" value="100" /></div>
@@ -1019,6 +1033,9 @@
         <input id="sell_trade_id" type="hidden" />
         <div class="grid-2" style="gap:10px">
           <div class="field"><label>卖出日期</label><input id="sell_date" type="date" /></div>
+          <div class="field"><label>成交时间（未知留空）</label><input id="sell_time" type="time" step="1"></div>
+          <div class="field"><label>实际卖出股数</label><input id="sell_qty" type="number" min="1"></div>
+          <div class="field"><label>实际卖费（留空估算）</label><input id="sell_fee" type="number" min="0" step="0.01"></div>
           <div class="field"><label>成交卖出价 (元)</label><input id="sell_price" type="number" step="0.01" /></div>
         </div>
         <div class="field" style="margin-top:10px">
@@ -1130,8 +1147,9 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.7.3"></script>
+  <script src="/static/js/chart.js?v=1.8.0"></script>
   <script src="/static/js/operations.js"></script>
-  <script src="/static/js/app.js?v=1.7.3"></script>
-<script src="/static/js/storage.js?v=1.7.3"></script></body>
+  <script src="/static/js/ledger.js?v=1.8.0"></script>
+  <script src="/static/js/app.js?v=1.8.0"></script>
+<script src="/static/js/storage.js?v=1.8.0"></script></body>
 </html>

@@ -500,7 +500,7 @@ async function loadOverview() {
 
     // KPI Cards (strictly real ledger)
     const totalAsset = Number(data.account.total_asset || 7700);
-    const posPct = totalAsset > 0 ? ((data.used_mv / totalAsset) * 100).toFixed(1) : "0.0";
+    const posPct = data.ledger.net_value > 0 ? ((data.used_mv / data.ledger.net_value) * 100).toFixed(1) : "待核";
     $("kpiAsset").textContent = `${totalAsset.toLocaleString()} 元`;
     const ledger = data.ledger;
     $("kpiPosSub").textContent = (ledger.valuation_ok ? `市值 ${data.used_mv.toFixed(2)}（${posPct}%）` : "估值待核")
@@ -510,7 +510,7 @@ async function loadOverview() {
     $("kpiUnrealized").textContent = (data.holdings.length && !hasUnr) ? "--（待有效行情）" : `${fmtSigned(totalUnr)} 元`;
     $("kpiUnrealized").className = `stat-val num ${hasUnr ? chgCls(totalUnr) : ""}`;
     const ps = data.paper_summary || {};
-    $("kpiHoldCount").textContent = `实盘持有 ${data.holdings.length} 只 · 模拟盘测试 ${ps.open_count || 0} 持/${ps.closed_count || 0} 平`;
+    $("kpiHoldCount").textContent = `实盘持有 ${data.positions.length} 只 · 模拟盘测试 ${ps.open_count || 0} 持/${ps.closed_count || 0} 平`;
 
     const js = data.journal_summary;
     $("kpiClosedPnl").textContent = `${fmtSigned(js.total_net_pnl)} 元`;
@@ -521,46 +521,7 @@ async function loadOverview() {
     $("kpiAlertSub").textContent = `观察池共 ${data.watchlist_counts.total} 只 · 未读预警 ${unread} 条`;
 
     // Holdings Table (strictly real ledger)
-    const hBody = $("dashHoldingsBody");
-    if (!data.holdings.length) {
-      hBody.innerHTML = `<tr><td colspan="8" class="muted" style="text-align:center;padding:22px">暂无实盘持仓，点击右上角「+ 记一笔新买入」即可开启卖出四问自动盯盘（模拟盘测试单在「操盘日记 → 模拟盘账本」中独立统计）。</td></tr>`;
-    } else {
-      hBody.innerHTML = data.holdings
-        .map((h) => {
-          const q = h.q4 || {};
-          const qValid = h.quote_valid !== false && h.current_price != null;
-          let statusBadge = `<span class="badge badge-green">持有观察</span>`;
-          if (!qValid) statusBadge = `<span class="badge badge-yellow" title="${esc(h.quote_reason || "行情失效或演示数据")}">⚠ 行情异常/待更新</span>`;
-          else if (q.hit_hard_stop) statusBadge = `<span class="badge badge-red">⚠ 触及硬止损</span>`;
-          else if (q.hit_soft_stop) statusBadge = `<span class="badge badge-yellow">进入软止损区</span>`;
-          else if (q.hit_target) statusBadge = `<span class="badge badge-blue">🎯 达止盈目标</span>`;
-          else if (q.over_days) statusBadge = `<span class="badge badge-yellow">超计划周期</span>`;
-
-          const curPriceTxt = qValid ? Number(h.current_price).toFixed(2) : "--";
-          const unrTxt = qValid && h.unrealized_pnl != null
-            ? `<b>${fmtSigned(h.unrealized_pnl)}元</b><div>${fmtSigned(h.unrealized_pct, "%")}</div>`
-            : `<span class="muted">--</span>`;
-          const sellRef = qValid ? h.current_price : h.buy_price;
-
-          return `
-            <tr>
-              <td><span class="stock-link" onclick="jumpToChart('${h.code}',${h.id})">${esc(h.name)}</span><div class="num muted" style="font-size:11px">${h.code} · ${h.shares}股</div></td>
-              <td class="num">${h.buy_price.toFixed(2)} / <b>${curPriceTxt}</b></td>
-              <td class="num ${qValid ? chgCls(h.unrealized_pnl) : ""}">${unrTxt}${qValid ? "<div>卖出后净盈亏 "+fmtSigned(h.net_if_sold)+" 元</div>" : ""}</td>
-              <td class="num">${q.hold_days ?? 0} / ${h.planned_hold_days}天</td>
-              <td class="num"><span class="warn-text">${h.soft_stop.toFixed(2)}</span> / <span class="up">${h.hard_stop.toFixed(2)}</span></td>
-              <td class="num down">${h.target_price.toFixed(2)}</td>
-              <td>${statusBadge}</td>
-              <td>
-                <button class="btn btn-sm" onclick="jumpToChart('${h.code}',${h.id})">看图</button>
-                <button class="btn btn-sm" onclick="openEditTradeModal(${h.id})">调止损</button>
-                <button class="btn btn-sm btn-danger" onclick="openSellModal(${h.id}, '${esc(h.name)}', ${sellRef})">卖出</button>
-              </td>
-            </tr>`;
-        })
-        .join("");
-    }
-
+    positionsView.render(data);
     // Latest Scan Preview with 30-day risk badge & preliminary filter
     renderDashCandidates();
   } catch (e) {
@@ -1589,6 +1550,9 @@ window.openBuyModal = async function (prefill = null) {
   const extraOpts = hasCustomShort ? "" : `<option value="custom_ultrashort">自定义超短</option>`;
   $("b_strategy").innerHTML = state.strategies.map((s) => `<option value="${s.id}">${esc(s.name)}</option>`).join("") + extraOpts;
   const todayIso = new Date().toISOString().slice(0, 10);
+  $("b_time").value = $("b_fee").value = "";
+  $("b_alias").value = prefill?.account_id || "default";
+  $("b_origin").selectedIndex=0;
   $("b_date").max = todayIso;
   $("b_date").value = (prefill && prefill.buy_date) || todayIso;
   if (prefill) {
@@ -1616,14 +1580,7 @@ window.openBuyModal = async function (prefill = null) {
   openModal("buyModalBackdrop");
 };
 
-window.openSellModal = function (id, name, refPrice) {
-  $("sell_trade_id").value = id;
-  $("sellModalTitle").textContent = `记录卖出平仓 · ${name}`;
-  $("sell_date").value = new Date().toISOString().slice(0, 10);
-  $("sell_price").value = Number(refPrice || 0).toFixed(2);
-  $("sell_review").value = "";
-  openModal("sellModalBackdrop");
-};
+window.openSellModal = id => positionsView.open(id);
 
 window.removeTrade = async function (id) {
   if (!confirm("确定删除这条交易记录吗？")) return;
@@ -2598,6 +2555,8 @@ function bindEvents() {
         code,
         name: $("b_name").value.trim() || code,
         buy_date: $("b_date").value,
+        account_id: $("b_alias").value.trim(), origin: $("b_origin").value,
+        execution_time: positionsView.time("b_time"), buy_fee: positionsView.fee("b_fee"),
         strategy_id: sel.value,
         strategy_name: stName,
         buy_price: buyPrice,
@@ -2626,28 +2585,7 @@ function bindEvents() {
     loadWatchlist();
   });
 
-  $("btnConfirmSell").addEventListener("click", async () => {
-    const id = $("sell_trade_id").value;
-    const sellPrice = Number($("sell_price").value || 0);
-    if (sellPrice <= 0) {
-      toast("请填好成交卖出价");
-      return;
-    }
-    const res = await api(`/api/trades/${id}/close`, {
-      method: "POST",
-      body: {
-        sell_date: $("sell_date").value,
-        sell_price: sellPrice,
-        sell_reason: $("sell_reason").value,
-        review_note: $("sell_review").value.trim(),
-      },
-    });
-    closeModal("sellModalBackdrop");
-    toast(`已平仓结算：净盈亏 ${fmtSigned(res.trade.net_pnl)} 元`);
-    loadOverview();
-    if (state.page === "journal") loadJournalPage();
-    loadWatchlist();
-  });
+  $("btnConfirmSell").addEventListener("click", () => positionsView.sell());
 
   $("btnConfirmEditTrade").addEventListener("click", async () => {
     const id = $("et_trade_id").value;
@@ -3107,7 +3045,7 @@ async function queryLive(forceVisible, signal) {
         badge.className = "badge badge-red";
         badge.textContent = "⚠ 接口缺失(404)·请强刷/核对版本";
       }
-      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.7.3");
+      setDiscoveryUnknown("只读状态接口 /api/live-status 返回 404，请核对后端版本是否已重启到 v1.8.0");
     } else if (err.status >= 500) {
       if (badge) {
         badge.className = "badge badge-red";

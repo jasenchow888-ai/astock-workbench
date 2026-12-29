@@ -86,5 +86,16 @@
     });
     return status.restart ? restart : "找到 " + items.length + " 个候选，未自动选择。";
   });
+  if (status.upgrade) {
+    const upgrade=document.createElement("button");
+    upgrade.className="btn btn-primary";
+    upgrade.textContent="备份并升级已绑定账本";
+    el("status").after(upgrade);
+    upgrade.onclick=()=>run(async()=>{
+      if(!confirm("已退出旧版，确认在完整备份后升级绑定账本？"+status.path))return "已取消";
+      await request("upgrade",{confirmed:true});
+      return restart;
+    });
+  }
   el("preview").click();
 })();
