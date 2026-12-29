@@ -2,7 +2,7 @@
 
 **接手位置**　仅使用 `jasenchow888-ai/astock-workbench` 的 `dev/v1.7.3-data-safety`。源码版本仍为 v1.8.0。PR #1 保持草稿，目标 main 仍为 v1.7.2（`14445a62d9690cf9e98b2a00187417d9ff92611d`）。暂不合并 main。
 
-本阶段从 `15ec341f148925e24e500661e20f1e527e98756f` 继续。可运行代码提交：`e362c9015cb1eb7994df4b25abd087854362bfa1`。
+本阶段从 `15ec341f148925e24e500661e20f1e527e98756f` 继续。第三阶段可运行代码提交：`e362c9015cb1eb7994df4b25abd087854362bfa1`。其后独立审计修复提交：`03eb827dd8c9daa001d7c1faf29fdf0fb5f24423`。
 
 ## 八项优先级实现状态
 
@@ -26,16 +26,18 @@
 
 环境：Linux 云主机。Playwright Chromium 以 `chromium` 名称加入测试 PATH。隔离临时库，无真实账本、凭据或外发。
 
+第三阶段提交后的复跑：100 项 unittest 通过。其后分支收到独立审计修复 `03eb827`，已重新复跑：
+
 | 命令 | 结果 | 耗时 |
 |---|---|---|
-| `python -B -m unittest discover -s tests -v` | 通过，100 项 | 31.460 秒 |
-| `python -B -m tests.upgrade_v173` | 通过 | 6.372 秒 |
-| `python -B -m tests.upgrade_v180` | 通过 | 8.966 秒 |
-| `python -B -m tests.local_routes` | 通过 | 1.827 秒 |
-| `python -B -m tests.browser_v173` | 通过 | 19.648 秒 |
-| `python -B -m tests.patrol_load --coach` | 通过，P50=69.2ms P95=174.6ms max=184.3ms | 4.900 秒 |
+| `python -B -m unittest discover -s tests -v` | 通过，106 项 | 36.105 秒 |
+| `python -B -m tests.upgrade_v173` | 通过 | 7.896 秒 |
+| `python -B -m tests.upgrade_v180` | 通过 | 9.348 秒 |
+| `python -B -m tests.local_routes` | 通过 | 1.614 秒 |
+| `python -B -m tests.browser_v173` | 通过 | 23.030 秒 |
+| `python -B -m tests.patrol_load --coach` | 通过，P50=87.8ms P95=143.9ms max=167.7ms | 5.602 秒 |
 
-巡检负载是 Linux 临时 SQLite 测量。本轮 P95 高于前两阶段，但仍低于 500ms 对照目标；未重测旧版同负载基线，也不能代表 Windows 真机。
+巡检负载是 Linux 临时 SQLite 测量，仍低于 500ms 对照目标；未重测旧版同负载基线，也不能代表 Windows 真机。审计修复覆盖计划联动、公司行动、研究回放、预测回填和巡检负载，详见 `tests/test_v180_audit_fixes.py`。
 
 ## 剩余待办与环境限制
 
