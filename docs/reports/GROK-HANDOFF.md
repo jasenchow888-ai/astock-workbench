@@ -2,7 +2,7 @@
 
 **接手位置**　仅使用 `jasenchow888-ai/astock-workbench` 的 `dev/v1.7.3-data-safety`。本阶段从交接提交 `f33efc11dc731bdaad842990068ef1cdff26eb5b` 继续，源码版本仍为 v1.8.0。PR #1 保持草稿，目标 main 仍为 v1.7.2（`14445a62d9690cf9e98b2a00187417d9ff92611d`）。暂不合并 main。
 
-本阶段最新提交：`c35b0d662e41a010b3078ff8ac82e1eeeb68d855`。其后若仅回填本哈希，以包含该哈希的文档提交为准。
+本阶段可运行代码提交：`c35b0d662e41a010b3078ff8ac82e1eeeb68d855`。交接说明回填提交：`be7ee7a9fc3d2e8b82e74f236a184aea21dadaba`。
 
 ## 此前已完成、本阶段保留
 
