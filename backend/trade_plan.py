@@ -3,7 +3,8 @@
 import hashlib
 from statistics import fmean
 from . import db, ledger, quotes, market_data as md, strategies as st
-from .forecast_features import features, confirmed, coach
+from .forecast_features import features, confirmed, coach, missing_states, weekly
+from . import portfolio_risk
 from .intraday_scanner import _session_bucket_for_time
 
 
@@ -389,11 +390,85 @@ def assessment(code, now=None):
         coach=coach(f, gate, blocks),
         next_day=ledger.next_day(day),
         reasons=blocks,
+        missing=missing_states(f, bars),
+        weekly=weekly(rows, cutoff),
+        cash_trust=portfolio_risk.cash_trust(cfg),
+        portfolio=portfolio_risk.snapshot(day),
+        expiry=portfolio_risk.expiry(day),
+        exit_plan=portfolio_risk.exit_preview(code, day=day) if held else None,
+        add_preview=None,
     )
+    if held and q.get("ask1") and cash is not None:
+        try:
+            result["add_preview"] = portfolio_risk.add_preview(
+                code, 100, q["ask1"], day=day
+            )
+        except ValueError:
+            result["add_preview"] = None
     result["snapshot_id"] = version(
         {k: v for k, v in result.items() if k not in ("age", "as_of")}
     )
+    remember(result)
     return result
+
+
+def remember(result):
+    if not result.get("snapshot_id") or not result.get("code"):
+        return
+    try:
+        with db.get_conn() as c:
+            c.execute(
+                "INSERT OR IGNORE INTO coach_snapshots VALUES(?,?,?,?)",
+                (
+                    result["code"],
+                    result.get("as_of") or "",
+                    result["snapshot_id"],
+                    ledger.dump(
+                        {
+                            k: result.get(k)
+                            for k in (
+                                "code",
+                                "as_of",
+                                "plan_id",
+                                "plan_version",
+                                "formal_shares",
+                                "phase",
+                                "reasons",
+                                "price",
+                                "missing",
+                                "coach",
+                            )
+                        }
+                    ),
+                ),
+            )
+            c.execute(
+                """DELETE FROM coach_snapshots WHERE code=? AND snapshot_id NOT IN (
+                    SELECT snapshot_id FROM coach_snapshots WHERE code=? ORDER BY as_of DESC LIMIT 30)""",
+                (result["code"], result["code"]),
+            )
+    except Exception:
+        pass
+
+
+def history(code, as_of=""):
+    code = db.valid_code(code)
+    with db.get_conn() as c:
+        if as_of:
+            row = c.execute(
+                "SELECT body FROM coach_snapshots WHERE code=? AND as_of<=? ORDER BY as_of DESC LIMIT 1",
+                (code, as_of),
+            ).fetchone()
+            return dict(code=code, mode="history", record=None if not row else __import__("json").loads(row[0]))
+        rows = c.execute(
+            "SELECT as_of,snapshot_id,body FROM coach_snapshots WHERE code=? ORDER BY as_of DESC LIMIT 30",
+            (code,),
+        ).fetchall()
+    return dict(
+        code=code,
+        mode="live",
+        records=[dict(as_of=r[0], snapshot_id=r[1], body=__import__("json").loads(r[2])) for r in rows],
+    )
 
 
 # A read only returns a published assessment. Pages share work for the same security.

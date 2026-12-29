@@ -688,6 +688,12 @@ function renderScanResults(res) {
   const list = greenOnly ? allRows.filter((r) => isAllGreenCandidate(r)) : allRows;
   const hiddenCnt = allRows.length - list.length;
 
+  if ($("scanRejectBox")) {
+    const counts = res.reject_counts || {};
+    $("scanRejectBox").textContent = Object.keys(counts).length
+      ? "逐股过滤：" + Object.entries(counts).map(([k,n]) => k + " " + n + " 只").join(" · ")
+      : (res.results?.length ? "本次命中股票均已通过当前策略门槛。" : "");
+  }
   $("scanResultBadge").textContent = greenOnly
     ? `${res.strategy_name} · 盈亏比与公告初筛通过 ${list.length}/${allRows.length} 只${res.is_demo ? "（样例池）" : ""}`
     : `${res.strategy_name} · 命中 ${allRows.length} 只${res.is_demo ? "（样例池）" : ""}`;
@@ -699,7 +705,10 @@ function renderScanResults(res) {
     const emptyMsg = res.data_warning
       ? `数据条件未就绪或严格筛选后零命中（共扫描 ${res.scanned_count || 0} 只；不自动放宽风控条件）。`
       : `当前严格条件下零命中（共扫描 ${res.scanned_count || 0} 只）；允许连续几天空仓等待，绝不自动放宽风控门槛。`;
-    body.innerHTML = warnRow + `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">${emptyMsg}</td></tr>`;
+    const rejectHint = (res.reject_counts && Object.keys(res.reject_counts).length)
+      ? " 过滤原因：" + Object.entries(res.reject_counts).map(([k,n]) => k + " " + n).join("，")
+      : "";
+    body.innerHTML = warnRow + `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">${emptyMsg}${esc(rejectHint)}</td></tr>`;
     return;
   }
   if (!list.length) {

@@ -65,10 +65,18 @@ const chartCoach=(()=>{
    <details><summary>为什么不能入场</summary>${esc(blocks)}<p>盘中观察以当日低点暂算。正式候选另按已完成分钟低点、指数、公告、账户及额度终审。新仓 T+1，跳空、跌停可能超预算。</p>${a?`上次终审记录 · ${esc(a.status)} · ${esc(a.created_at)}，${a.shares} 股，最迟 ${esc(a.payload.expires)} 失效。仅供复盘。`:""}</details>
    ${p?.eligible?'<button class="btn btn-sm" onclick="chartCoach.fill()">加载到计算器</button>':""}
    <button class="btn btn-sm" onclick="chartCoach.highlight()">显示 / 隐藏结构线</button>
-   <div class="muted">${esc(v.plan_id)} · 快照 ${v.snapshot_id}</div>`;
+   <div class="muted">${esc(v.plan_id)} · 快照 ${v.snapshot_id}</div>
+   ${v.cash_trust?`<div>资金可信度：${esc(v.cash_trust.label)}</div>`:""}
+   ${v.portfolio?.warnings?.length?`<div>组合提示：${esc(v.portfolio.warnings.join("；"))}</div>`:""}
+   ${v.exit_plan?`<div>FIFO 可卖 ${v.exit_plan.sellable} · 锁定 ${v.exit_plan.locked}${v.exit_plan.split_more_expensive?" · 分批费用高于整笔":""}</div>`:""}
+   ${v.add_preview?`<div>加仓对照：现 ${v.add_preview.before.total} 股 → 若加 100 股摊薄 ${fmt(v.add_preview.after.diluted,5)}，新买锁定 ${v.add_preview.after.locked_new}。${esc(v.add_preview.note)}</div>`:""}
+   ${v.expiry?.length?`<div>持有期到期 ${v.expiry.length} 笔，请人工复核。</div>`:""}`;
    el("coachTitle").textContent=`看图教练 · 日线 ${v.coach.trend} · ${labels[v.phase]} · ${reasons[v.reasons[0]]||"待核"}`;
    const open=el("coachLearn")?.open;
    el("coachBody").innerHTML=`<div>${esc(f.date||"日线未知")} · ${v.confirmed_close?"已确认收盘":"收盘或日线完整性待核"} · ${f.n||0} 根 · 盘中累计 VWAP ${fmt(v.vwap)}。其他周期单独看图。</div>
+   <div>缺失状态：日线 ${esc(v.missing?.daily||"待核")} · 成交量 ${esc(v.missing?.volume||"待核")} · MACD ${esc(v.missing?.macd||"待核")} · RSI ${esc(v.missing?.rsi||"待核")} · BOLL ${esc(v.missing?.boll||"待核")}</div>
+   <div>周线近况：${(v.weekly||[]).slice(-3).map(w=>`${w.start}~${w.end} 收 ${fmt(w.close)} ${w.complete?"已完成":"形成中"}`).join("；")||"周线不足"}</div>
+   <button class="btn btn-sm" onclick="chartCoach.history()">历史回看</button>
    ${z?`V1 的 MA${z.n} 参考 ${fmt(z.ma)}，前五日低点 ${fmt(z.low)}，前 60 日高点 ${fmt(z.high)}。前低需企稳确认。`:"缺少连续历史，无法确认压力与支撑。"}
    <details id="coachLearn" ${open?"open":""}><summary>学习模式 · 指标、依据与反例</summary>
    ${v.coach.facts.map(x=>`<p>${["ma20","high20","low5"].includes(x.key)?`<button class="btn btn-sm" onclick="chartCoach.highlight('${x.key}')">${x.key}</button>`:x.key} ${fmt(x.observed,3)} · ${esc(x.explanation)}。${esc(x.caveat)}。</p>`).join("")}
@@ -110,5 +118,13 @@ const chartCoach=(()=>{
      toast("任务仍在后台处理");
    }catch(e){toast(e.message)}
  }
- return {clear,lines,refresh,highlight,trial,fill,save};
+ async function history(){
+   const code=view?.code;if(!code)return;
+   try{
+     const r=await api("/api/trade-plans/"+code+"/history");
+     const last=r.records?.[0];
+     toast(last?`历史快照 ${last.as_of} · ${last.body.phase} · 正式 ${last.body.formal_shares||0} 股`:"尚无保存的教练快照");
+   }catch(e){toast(e.message)}
+ }
+ return {clear,lines,refresh,highlight,trial,fill,save,history};
 })();

@@ -7,7 +7,7 @@ import argparse
 import asyncio
 import uuid
 import sqlite3
-from backend import net, operations, ledger, quotes as shared_quotes, trade_plan, review
+from backend import net, operations, ledger, quotes as shared_quotes, trade_plan, review, portfolio_risk
 import json
 from backend.storage import store, TEST, MUTEX, atomic
 from backend import windows, db
@@ -508,6 +508,31 @@ def plan_snapshot(code:str):
         return trade_plan.published(code)
     except ValueError as exc:
         raise HTTPException(400,str(exc))
+
+@app.get("/api/trade-plans/{code}/history")
+def plan_history(code:str, as_of:str=""):
+    try:
+        return trade_plan.history(code, as_of)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+
+@app.get("/api/portfolio/risk")
+def portfolio_snapshot():
+    return portfolio_risk.snapshot()
+
+@app.post("/api/portfolio/add-preview")
+def add_preview(payload:dict):
+    try:
+        return portfolio_risk.add_preview(payload["code"], payload["shares"], payload["price"], payload.get("hard_stop"))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/portfolio/exit-preview")
+def exit_preview(payload:dict):
+    try:
+        return portfolio_risk.exit_preview(payload["code"], payload.get("shares"))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
 
 @app.post("/api/trade-plans/{code}/preview")
 def trial(code:str,payload:dict):

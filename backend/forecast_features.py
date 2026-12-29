@@ -1,5 +1,6 @@
 """Point-in-time daily evidence. No voting, orders, network or hidden imputation."""
 
+from datetime import date
 from math import isfinite
 from statistics import fmean, pstdev
 from .ledger import next_day, trading
@@ -142,6 +143,52 @@ def features(rows, cutoff):
     if len(c) >= 35:
         out.update(dif=dif, dea=dea, macd=hist, macd_change=hist - previous)
     return out
+
+
+def missing_states(f, bars):
+    last = bars[-1] if bars else {}
+    return dict(
+        daily="已确认" if f else "日线缺失或未确认",
+        volume="已确认" if last.get("volume") else "成交量缺失",
+        macd="已计算" if f.get("macd") is not None else "MACD 样本不足",
+        rsi="已计算" if f.get("rsi14") is not None else "RSI 样本不足",
+        boll="已计算" if f.get("boll_high") is not None else "BOLL 样本不足",
+        atr="已计算" if f.get("atr14") is not None else "ATR 样本不足",
+        kdj="已计算" if f.get("k") is not None else "KDJ 样本不足",
+    )
+
+
+def weekly(bars, cutoff):
+    done = confirmed(bars, cutoff)
+    weeks = []
+    current = None
+    for bar in done:
+        stamp = bar["date"]
+        key = stamp[:8] + str((int(stamp[8:10]) - 1) // 7)
+        if current is None or current["key"] != key:
+            if current:
+                weeks.append(current)
+            current = dict(
+                key=key,
+                start=stamp,
+                end=stamp,
+                open=bar["open"],
+                high=bar["high"],
+                low=bar["low"],
+                close=bar["close"],
+                volume=bar["volume"],
+                complete=False,
+            )
+        else:
+            current["end"] = stamp
+            current["high"] = max(current["high"], bar["high"])
+            current["low"] = min(current["low"], bar["low"])
+            current["close"] = bar["close"]
+            current["volume"] += bar["volume"]
+    if current:
+        current["complete"] = date.fromisoformat(current["end"]).weekday() == 4 or current["end"] != cutoff
+        weeks.append(current)
+    return weeks[-8:]
 
 
 def coach(f, gate, blocks):

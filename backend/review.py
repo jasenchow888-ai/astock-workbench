@@ -235,6 +235,42 @@ def generate(now):
                     hard=[x["hard_stop"] for x in p["batches"]],
                 )
             )
+        plans = []
+        diffs = []
+        try:
+            plans = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT plan_id,version,code,source,status,shares,buy_price FROM trade_plan_versions WHERE trade_date=?",
+                    (day,),
+                )
+            ]
+            fills = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT code,side,qty,price,origin FROM current_fills WHERE account_type='real' AND day=?",
+                    (day,),
+                )
+            ]
+            planned = {p["code"]: p for p in plans}
+            for fill in fills:
+                plan = planned.get(fill["code"])
+                if not plan:
+                    diffs.append(dict(code=fill["code"], kind="人工操作无对应计划", fill=fill))
+                elif fill["side"] == "buy" and plan.get("shares") and fill["qty"] != plan["shares"]:
+                    diffs.append(
+                        dict(
+                            code=fill["code"],
+                            kind="成交股数与计划不一致",
+                            plan_shares=plan["shares"],
+                            fill_qty=fill["qty"],
+                        )
+                    )
+            for plan in plans:
+                if plan["code"] not in {f["code"] for f in fills}:
+                    diffs.append(dict(code=plan["code"], kind="有计划但当日无成交", plan_id=plan["plan_id"]))
+        except Exception:
+            diffs = [dict(kind="计划对照待核")]
         body = dict(
             summary=phone,
             reasons=reasons,
@@ -243,6 +279,8 @@ def generate(now):
             delivery=summary["delivery_summary"],
             unobserved_seconds=summary["coverage"]["expected_seconds"]
             - summary["coverage"]["effective_seconds"],
+            plans=plans,
+            plan_diffs=diffs,
             next="复核最新公告、均价与完整分钟。行业扩散、策略期望、次日概率待核。",
         )
         if not c.execute(

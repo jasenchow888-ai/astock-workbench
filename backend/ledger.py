@@ -50,6 +50,9 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS alert_channel_receipts(
         alert_id INTEGER NOT NULL, channel TEXT NOT NULL, confirmed_at TEXT NOT NULL,
         PRIMARY KEY(alert_id, channel))""",
+    """CREATE TABLE IF NOT EXISTS coach_snapshots(
+        code TEXT NOT NULL, as_of TEXT NOT NULL, snapshot_id TEXT NOT NULL, body TEXT NOT NULL,
+        PRIMARY KEY(code, snapshot_id))""",
 )
 
 

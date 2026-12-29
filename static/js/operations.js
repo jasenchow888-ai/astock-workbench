@@ -50,7 +50,7 @@ const workbenchLog = (() => {
       const v=await api("/api/reports/daily?day="+r.day);
       if(v.day===node("logDate").value){
         const b=v.body;
-        node("digest").textContent=b?[b.summary,"未有效观察 "+b.unobserved_seconds+" 秒 · 当日实盘成交记录 "+b.executions+" 笔",...b.positions.map(x=>x.code+" · 锁定 "+x.locked+" 股 · 周期收盘估计 "+(x.pnl??"待核")+" · 批次保护 "+x.hard.join(" / ")),b.next,"报告通道 "+(Object.entries(v.channels).map(x=>x.join(" ")).join(" / ")||"未发送")].join("\n"):"没有当日报告，需交易日 16:30 后运行后台。";
+        node("digest").textContent=b?[b.summary,"未有效观察 "+b.unobserved_seconds+" 秒 · 当日实盘成交记录 "+b.executions+" 笔",...(b.plan_diffs||[]).map(x=>(x.code||"")+" · "+x.kind),...b.positions.map(x=>x.code+" · 锁定 "+x.locked+" 股 · 周期收盘估计 "+(x.pnl??"待核")+" · 批次保护 "+x.hard.join(" / ")),b.next,"报告通道 "+(Object.entries(v.channels).map(x=>x.join(" ")).join(" / ")||"未发送")].join("\n"):"没有当日报告，需交易日 16:30 后运行后台。";
       }
       node("logPrevious").disabled=!page;
     } catch(e){toast(e.message);}

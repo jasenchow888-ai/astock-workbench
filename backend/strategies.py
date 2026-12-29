@@ -1102,14 +1102,24 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
 
     # Step 1: Load & compute real indicators for all candidates
     analyzed = []
+    rejects = []
+
+    def drop(code, reason, name="", sector=""):
+        if len(rejects) < 400:
+            rejects.append(
+                dict(code=code, name=name or code, sector=sector, reason=reason, first_block=reason)
+            )
+
     for c in codes:
         bars, is_demo_bar = load_stock_bars(c, limit=120)
+        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         if has_real and is_demo_bar:
+            drop(c, "演示或缺失日线", meta.get("name"), meta.get("sector"))
             continue
         if len(bars) < 60:
+            drop(c, "历史日线不足60根", meta.get("name"), meta.get("sector"))
             continue
         ind = compute_indicators(bars, float_shares=float_map.get(c))
-        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         fund = f_map.get(c, {})
         analyzed.append((c, meta, fund, ind))
 
@@ -1146,49 +1156,64 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
 
     # Step 3: Filter non-turnover gates & strategy patterns
     pre_candidates = []
+    if missing_fundamentals:
+        for c, meta, fund, ind in analyzed:
+            drop(c, "财务门槛已启用但本地资料未核验", meta.get("name"), fund.get("sector") or meta.get("sector"))
     if not missing_fundamentals:
         for c, meta, fund, ind in analyzed:
             sector_name = fund.get("sector") or meta.get("sector", "沪深主板")
             if inc_sectors and sector_name not in inc_sectors:
+                drop(c, "不在纳入行业", meta.get("name"), sector_name)
                 continue
             if exc_sectors and any(ex in sector_name for ex in exc_sectors):
+                drop(c, "行业被排除", meta.get("name"), sector_name)
                 continue
 
             close = ind["close"]
             if not (params.get("min_price", 0) <= close <= params.get("max_price", 9999)):
+                drop(c, "价格不在策略区间", meta.get("name"), sector_name)
                 continue
             if min_amt > 0:
                 if ind["amt20_yi"] is None or ind["amt20_yi"] < min_amt:
+                    drop(c, "成交额不足或未知", meta.get("name"), sector_name)
                     continue
             if not (params.get("min_day_chg", -20) <= ind["chg_pct"] <= params.get("max_day_chg", 20)):
+                drop(c, "当日涨跌幅超出范围", meta.get("name"), sector_name)
                 continue
             if params.get("require_above_ma60", True) and close < ind["ma60"]:
+                drop(c, "收盘低于MA60", meta.get("name"), sector_name)
                 continue
             if ind["vol20_pct"] > params.get("max_vol20_pct", 100):
+                drop(c, "波动超出上限", meta.get("name"), sector_name)
                 continue
 
             vr = ind["v_ratio"]
             if max_vr < 99.0:
                 if vr is None or vr > max_vr:
+                    drop(c, "量比超限或未知", meta.get("name"), sector_name)
                     continue
 
             dist_h = ind["dist_to_high_pct"]
             if min_dist > 0:
                 if dist_h is None or dist_h < min_dist:
+                    drop(c, "距前高空间不足或未知", meta.get("name"), sector_name)
                     continue
 
             rps = rps_lookup.get(c, 50.0)
             if rps < params.get("min_rps", 0):
+                drop(c, "RPS低于门槛", meta.get("name"), sector_name)
                 continue
 
             # Strict fundamental gates: NEVER bypass when cache empty or unverified
             if need_ocf:
                 ocf_v = fund.get("ocf")
                 if ocf_v is None or ocf_v <= 0:
+                    drop(c, "经营现金流未核验或不为正", meta.get("name"), sector_name)
                     continue
             if need_deduct_yoy:
                 yoy_v = fund.get("deduct_yoy")
                 if (not fund.get("deduct_verified")) or yoy_v is None or yoy_v < min_yoy:
+                    drop(c, "扣非同比未核验或低于门槛", meta.get("name"), sector_name)
                     continue
 
             # Exact MA mapping (07): 5 -> ma5, 10 -> ma10, 20 -> ma20
@@ -1204,8 +1229,10 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             score = 60.0
             if engine_type == "v1_ultrashort":
                 if vr is None:
+                    drop(c, "V1量比未知", meta.get("name"), sector_name)
                     continue
                 if not (ind["ma20"] >= ind["ma60"] * 0.98 and (near_ma or vr <= 1.05)):
+                    drop(c, "V1回踩形态不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = "突破后缩量回踩" if vr < 0.9 else "上升趋势回踩企稳"
                 score = 70 + max(0.0, 1.2 - vr) * 20 + dist_score
@@ -1214,11 +1241,13 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
                 hi20_p = ind.get("hi20_prev")
                 is_mode_b = (hi20_p is not None) and (close > hi20_p) and (vr is not None) and (1.2 <= vr <= 2.5)
                 if not (is_mode_a or is_mode_b):
+                    drop(c, "V2.1形态不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = "模式A·低波回踩(主力)" if is_mode_a else "模式B·温和突破(辅)"
                 score = (88 if is_mode_a else 78) - ind["vol20_pct"] * 5
             elif engine_type == "minervini_vcp":
                 if ind["vcp_ratio"] > 0.85 or ind["ma20"] < ind["ma60"]:
+                    drop(c, "VCP收缩或均线不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = f"VCP 收缩比 {ind['vcp_ratio']}"
                 vr_bonus = (1.0 - min(vr, 1.0)) * 20 if vr is not None else 0.0
@@ -1226,12 +1255,14 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             elif engine_type == "rps_leader_dip":
                 # Keep RPS original rule: MA10 >= MA20 * 0.98 (do NOT alter RPS design)
                 if ind["ma10"] < ind["ma20"] * 0.98:
+                    drop(c, "RPS均线结构不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = f"RPS {rps:.0f} 强势低吸"
                 vr_bonus = max(0.0, 1.1 - vr) * 20 if vr is not None else 0.0
                 score = rps * 0.8 + vr_bonus
             else:
                 if not near_ma and vr_num > 1.2:
+                    drop(c, "自定义条件不匹配", meta.get("name"), sector_name)
                     continue
                 pattern_tag = "自定义条件命中"
                 score = 70 + rps * 0.2
@@ -1259,8 +1290,10 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
             real_turnover = ind["turnover"]
         if need_turnover_gate:
             if real_turnover is None:
+                drop(c, "换手率未知", meta.get("name"))
                 continue
             if not (min_turn <= real_turnover <= max_turn):
+                drop(c, "换手率超出范围", meta.get("name"))
                 continue
 
         close = ind["close"]
@@ -1355,6 +1388,16 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         "scanned_count": len(analyzed),
         "matched_count": len(candidates),
         "results": top_candidates,
+        "rejects": rejects,
+        "reject_counts": {k: sum(1 for r in rejects if r["reason"] == k) for k in dict.fromkeys(r["reason"] for r in rejects)},
+        "market_evidence": dict(
+            light=market.get("light"),
+            level=market.get("level"),
+            date=market.get("date"),
+            freshness=market.get("freshness"),
+            as_of=stamp.isoformat(timespec="seconds"),
+        ),
+        "industry_evidence": "点时行业取本地财务/名单缓存，缺失标未知，不回填未来分类",
     }
 
 

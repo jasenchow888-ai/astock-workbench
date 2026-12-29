@@ -780,6 +780,15 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                     risk_alert(c,name,entity,"near_target",str(target_p),"info","接近目标价",f"{name} 现价 {price} 接近目标 {target_p}。"+t1_note,price)
             if not risk_triggered and near_pct and hard_stop<price<=hard_stop*(1+near_pct):
                 risk_alert(c,name,entity,"near_hard",str(hard_stop),"info","接近硬止损",f"{name} 现价 {price} 接近硬止损 {hard_stop}。"+t1_note,price)
+            planned = int(t.get("planned_hold_days") or 0)
+            if planned > 0:
+                try:
+                    held_days = (now_dt.date() - dt.date.fromisoformat(buy_date)).days
+                except Exception:
+                    held_days = 0
+                if held_days >= planned:
+                    risk_alert(c, name, entity, "hold_expiry", str(planned), "info", "计划持有期到期",
+                               f"{name} 已持有 {held_days} 天，达到计划 {planned} 天。请人工复核是否继续持有。{t1_note}", price)
 
         for group in sorted(pending_risk.values(),key=lambda g:g[0][3]!="hard_stop"):
             if len(group)==1:
