@@ -79,12 +79,37 @@ def revoke(plan_id, ver, status):
         )
 
 
-def watch_changed(code, frozen):
-    item = next((w for w in db.list_watchlist() if w["code"] == code), None)
-    if not item or not frozen.get("buy_price"):
+def _is_expired(expires_raw, now):
+    if not expires_raw:
         return False
-    plan = float(item.get("buy_plan_price") or 0)
-    return bool(plan) and ledger.cents(plan) != frozen["buy_price"]
+    try:
+        ts = datetime.fromisoformat(str(expires_raw).replace(" ", "T"))
+        if ts.tzinfo is not None:
+            ts = ts.astimezone(md.BJ_TZ).replace(tzinfo=None)
+        cur = now.astimezone(md.BJ_TZ).replace(tzinfo=None) if getattr(now, "tzinfo", None) else now
+        return cur > ts
+    except Exception:
+        norm = str(expires_raw).replace("T", " ")[:19]
+        return bool(norm) and now.strftime("%Y-%m-%d %H:%M:%S") > norm
+
+
+def watch_changed(code, frozen):
+    if (frozen.get("source") or "") != "star":
+        return False
+    item = next((w for w in db.list_watchlist() if w["code"] == code), None)
+    if not item:
+        return False
+    checks = (
+        ("buy_plan_price", "buy_price"),
+        ("hard_stop_price", "hard_stop"),
+        ("target_price", "target"),
+    )
+    for w_key, f_key in checks:
+        f_val = frozen.get(f_key)
+        w_raw = float(item.get(w_key) or 0)
+        if f_val and w_raw and ledger.cents(w_raw) != f_val:
+            return True
+    return False
 
 
 def t_trial(pos, p, cfg):
@@ -301,7 +326,26 @@ def assessment(code, now=None):
                 )
                 if not plan["eligible"]:
                     blocks.append("NO_LOT")
-    if not held:
+    frozen = current_version(code, day, now)
+    formal = 0
+    plan_status = None
+    dynamic_ready = False
+    if frozen:
+        plan_status = frozen["status"]
+        if frozen["status"] in ("READY", "SENT", "OBSERVED", "DELIVERY_UNKNOWN") and not held:
+            if _is_expired(frozen.get("expires"), now):
+                revoke(frozen["plan_id"], frozen["version"], "EXPIRED")
+                blocks.append("EXPIRED")
+                plan_status = "EXPIRED"
+            elif watch_changed(code, frozen):
+                revoke(frozen["plan_id"], frozen["version"], "PLAN_CHANGED")
+                blocks.append("PLAN_CHANGED")
+                plan_status = "PLAN_CHANGED"
+            else:
+                formal = int(frozen["shares"] or 0)
+                if frozen["status"] == "READY" and formal > 0 and (frozen.get("source") or "") == "dynamic":
+                    dynamic_ready = True
+    if not held and not dynamic_ready:
         blocks.extend(["M1_UNVERIFIED", "ANN_INCOMPLETE"])
     # A preserved audit is shown separately. Never revive an old notification on refresh.
     audit = next(
@@ -326,23 +370,6 @@ def assessment(code, now=None):
                 "payload",
             )
         }
-    frozen = current_version(code, day, now)
-    formal = 0
-    plan_status = None
-    if frozen:
-        plan_status = frozen["status"]
-        if frozen["status"] in ("READY", "SENT", "OBSERVED", "DELIVERY_UNKNOWN") and not held:
-            expires = (frozen.get("expires") or "").replace("T", " ")[:19]
-            if expires and now.strftime("%Y-%m-%d %H:%M:%S") > expires:
-                revoke(frozen["plan_id"], frozen["version"], "EXPIRED")
-                blocks.append("EXPIRED")
-                plan_status = "EXPIRED"
-            elif watch_changed(code, frozen):
-                revoke(frozen["plan_id"], frozen["version"], "PLAN_CHANGED")
-                blocks.append("PLAN_CHANGED")
-                plan_status = "PLAN_CHANGED"
-            else:
-                formal = int(frozen["shares"] or 0)
     revision = version([inventory, cash, items, cfg])
     identity = (
         frozen["plan_id"]
@@ -412,17 +439,27 @@ def assessment(code, now=None):
     return result
 
 
+_last_remembered = {}
+
+
 def remember(result):
     if not result.get("snapshot_id") or not result.get("code"):
         return
+    code = result["code"]
+    snap_id = result["snapshot_id"]
+    now_mono = time.monotonic()
+    prev = _last_remembered.get(code)
+    if prev and prev[0] == snap_id and now_mono - prev[1] < 30.0:
+        return
+    _last_remembered[code] = (snap_id, now_mono)
     try:
         with db.get_conn() as c:
             c.execute(
                 "INSERT OR IGNORE INTO coach_snapshots VALUES(?,?,?,?)",
                 (
-                    result["code"],
+                    code,
                     result.get("as_of") or "",
-                    result["snapshot_id"],
+                    snap_id,
                     ledger.dump(
                         {
                             k: result.get(k)
@@ -445,7 +482,7 @@ def remember(result):
             c.execute(
                 """DELETE FROM coach_snapshots WHERE code=? AND snapshot_id NOT IN (
                     SELECT snapshot_id FROM coach_snapshots WHERE code=? ORDER BY as_of DESC LIMIT 30)""",
-                (result["code"], result["code"]),
+                (code, code),
             )
     except Exception:
         pass

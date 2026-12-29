@@ -201,6 +201,16 @@ def _configuration():
     return proxies
 
 
+class _FallbackSession:
+    def __init__(self):
+        self.trust_env = False
+        self.proxies = {}
+        self.verify = True
+
+    def close(self):
+        pass
+
+
 def _session(group, route, opener):
     if getattr(_TLS, "generation", None) != _generation:
         for session in getattr(_TLS, "sessions", {}).values():
@@ -209,7 +219,7 @@ def _session(group, route, opener):
         _TLS.sessions = {}
     key = group, route
     if key not in _TLS.sessions:
-        s = _requests_mod.Session()
+        s = _requests_mod.Session() if _requests_mod is not None else _FallbackSession()
         s.trust_env = False
         s.proxies = getattr(opener, "mapped_proxies", {})
         s.verify = (

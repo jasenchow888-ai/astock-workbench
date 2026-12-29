@@ -164,7 +164,8 @@ def weekly(bars, cutoff):
     current = None
     for bar in done:
         stamp = bar["date"]
-        key = stamp[:8] + str((int(stamp[8:10]) - 1) // 7)
+        iso = date.fromisoformat(stamp).isocalendar()
+        key = f"{iso[0]}-W{iso[1]:02d}"
         if current is None or current["key"] != key:
             if current:
                 weeks.append(current)

@@ -520,6 +520,26 @@ def positions(day=None, quotes=None, kind="real"):
                 "SELECT * FROM trades WHERE status='open' AND account_type=?", (kind,)
             )
         }
+        frozen_map = {}
+        try:
+            for r in c.execute(
+                """SELECT account, code, COALESCE(SUM(qty),0) FROM frozen_holds
+                   WHERE active=1 AND account_type=? GROUP BY account, code""",
+                (kind,),
+            ):
+                frozen_map[(r[0], r[1])] = int(r[2] or 0)
+        except sqlite3.OperationalError:
+            pass
+        div_map = {}
+        try:
+            for r in c.execute(
+                """SELECT account, code, COALESCE(SUM(cash),0) FROM corporate_actions
+                   WHERE account_type=? AND kind='dividend' AND day<=? GROUP BY account, code""",
+                (kind, day),
+            ):
+                div_map[(r[0], r[1])] = int(r[2] or 0)
+        except sqlite3.OperationalError:
+            pass
     out = []
     for (acct, market, code), records in grouped.items():
         unknown = {r["day"] for r in records if not r["clock"]}
@@ -546,8 +566,8 @@ def positions(day=None, quotes=None, kind="real"):
             for r in records
             if r["side"] == "buy" and r["legacy_id"] in lots
         ]
-        frozen_qty = frozen_shares(acct, code, kind)
-        dividends = dividend_cash(acct, code, kind, day)
+        frozen_qty = frozen_map.get((acct, code), 0)
+        dividends = div_map.get((acct, code), 0)
         if sum(t["shares"] for t in batches) != q:
             raise ValueError("批次余额与成交流水不一致，请核对日期")
         available = sum(
@@ -885,12 +905,23 @@ def apply_corporate_action(p, confirm=False):
             delta = new - old
             if delta:
                 c.execute("UPDATE lots SET remaining=? WHERE trade_id=?", (new, lot["id"]))
-                c.execute("UPDATE trades SET shares=? WHERE id=?", (new, lot["id"]))
                 old_cost = cents(lot["buy_price"]) * old + cents(lot["buy_fee"])
-                new_price = money((old_cost - cents(lot["buy_fee"])) // new) if new else 0
+                new_price = money(round((old_cost - cents(lot["buy_fee"])) / new)) if new else 0
+                ratio = old / new if new else 1.0
+                def _adj(v):
+                    return round(float(v) * ratio, 2) if v else v
                 c.execute(
-                    "UPDATE trades SET buy_price=? WHERE id=?",
-                    (new_price, lot["id"]),
+                    """UPDATE trades SET shares=?, buy_price=?, soft_stop=?, hard_stop=?, target_price=?, peak_price=?
+                       WHERE id=?""",
+                    (
+                        new,
+                        new_price,
+                        _adj(lot.get("soft_stop")),
+                        _adj(lot.get("hard_stop")),
+                        _adj(lot.get("target_price")),
+                        _adj(lot.get("peak_price")),
+                        lot["id"],
+                    ),
                 )
                 c.execute(
                     """INSERT INTO fills(account_type,account,market,code,day,clock,side,qty,price,fee,basis,origin,strategy,legacy_id,note,broker_id,request)

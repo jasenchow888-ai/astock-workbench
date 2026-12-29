@@ -1103,8 +1103,10 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
     # Step 1: Load & compute real indicators for all candidates
     analyzed = []
     rejects = []
+    reject_counts = {}
 
     def drop(code, reason, name="", sector=""):
+        reject_counts[reason] = reject_counts.get(reason, 0) + 1
         if len(rejects) < 400:
             rejects.append(
                 dict(code=code, name=name or code, sector=sector, reason=reason, first_block=reason)
@@ -1389,7 +1391,7 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
         "matched_count": len(candidates),
         "results": top_candidates,
         "rejects": rejects,
-        "reject_counts": {k: sum(1 for r in rejects if r["reason"] == k) for k in dict.fromkeys(r["reason"] for r in rejects)},
+        "reject_counts": reject_counts,
         "market_evidence": dict(
             light=market.get("light"),
             level=market.get("level"),

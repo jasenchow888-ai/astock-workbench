@@ -43,12 +43,21 @@ def cash_trust(cfg=None):
     )
 
 
+_sector_cache = {"ts": 0.0, "fund": {}, "uni": {}}
+
+
 def _sector(code):
     try:
+        import time
         from .market_data import load_fundamentals_map, load_universe_map
 
-        fund = load_fundamentals_map().get(code) or {}
-        meta = load_universe_map().get(code) or {}
+        now = time.monotonic()
+        if now - _sector_cache["ts"] > 30.0:
+            _sector_cache["fund"] = load_fundamentals_map() or {}
+            _sector_cache["uni"] = load_universe_map() or {}
+            _sector_cache["ts"] = now
+        fund = _sector_cache["fund"].get(code) or {}
+        meta = _sector_cache["uni"].get(code) or {}
         return fund.get("sector") or meta.get("sector") or "行业未知"
     except Exception:
         return "行业未知"

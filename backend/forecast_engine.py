@@ -29,13 +29,14 @@ def overnight_counts(rows):
 
 
 def evaluate(code, now=None, bars=None, minutes=None, raw_history=None):
-    from .market_data import local_holding_bars, now_beijing
+    from .market_data import local_holding_bars, now_beijing, latest_cn_trading_date
 
     now = now or now_beijing()
     day = str(now.date())
     bars = bars if bars is not None else local_holding_bars(code, 180)
     final = db.get_meta("kline_finalized_dates", {}).get(code)
-    cutoff = final or day
+    expected = str(latest_cn_trading_date(now.date(), include_today=now.hour >= 15))
+    cutoff = min(expected, final or expected)
     done = confirmed(bars, cutoff) if cutoff else []
     feat = features(bars, cutoff) if done else {}
     target = ledger.next_day(cutoff) if cutoff else None
@@ -124,9 +125,12 @@ def morning_outcome(open_price, ref_price, minutes, corporate_action=False, exch
     high = low = None
     if minutes:
         window = [m for m in minutes if "09:30" <= str(m.get("time", ""))[:5] <= "09:45"]
-        done = [m for m in window if str(m.get("time", ""))[:5] == "09:45" or m.get("complete")]
-        if done:
-            at_0945 = done[-1].get("close") or done[-1].get("price")
+        exact = [
+            m for m in window
+            if str(m.get("time", ""))[:5] == "09:45" and m.get("complete", True)
+        ]
+        if exact:
+            at_0945 = exact[-1].get("close") or exact[-1].get("price")
         if window:
             highs = [m.get("high") for m in window if m.get("high") is not None]
             lows = [m.get("low") for m in window if m.get("low") is not None]

@@ -964,7 +964,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                             code=c,
                             trade_date=today_str,
                             source="star",
-                            status="READY",
+                            status="OBSERVED",
                             shares=0,
                             buy_price=buy_plan,
                             max_buy_price=buy_plan,
@@ -974,7 +974,11 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                         ))
                 except Exception:
                     shared = None
-                shares_txt = f"，正式计划 {shared['plan_id']} v{shared['version']} · {shared.get('shares', 0)} 股" if shared else ""
+                shares_txt = (
+                    f"，正式计划 {shared['plan_id']} v{shared['version']} · {shared['shares']} 股"
+                    if shared and int(shared.get("shares") or 0) > 0
+                    else "（仅星标到价观察，未做仓位终审）"
+                )
                 msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元）{shares_txt}，请人工核对大盘、分时与仓位纪律后再决定。"
                 em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
                 try:

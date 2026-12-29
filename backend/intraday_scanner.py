@@ -1411,12 +1411,6 @@ def audit_and_dispatch_candidate(
         },
         "created_at": now_str,
     }
-    try:
-        from backend.trade_plan import freeze
-        freeze(dict(ev_payload, status="READY", expires=expires.isoformat()))
-    except Exception:
-        pass
-
     # 10) SINGLE ATOMIC BEGIN IMMEDIATE transaction for quota + per-code dedup + shared-cash & cap mutex!
     resv = reserve_opportunity_event(ev_payload, consume_quota=True, shadow_mode=is_shadow, check_cash_mutex=True)
     if not resv.get("ok"):
@@ -1435,6 +1429,11 @@ def audit_and_dispatch_candidate(
         update_opportunity_delivery(sig_id,status="cancelled",delivery_status="cancelled",
                                     reject_reason="占位期间计划或分钟变化",release_cash=True)
         return dict(ok=False,status="cancelled",reason="占位期间计划或分钟变化")
+    try:
+        from backend.trade_plan import freeze
+        freeze(dict(ev_payload, status="READY", expires=expires.strftime("%Y-%m-%d %H:%M:%S")))
+    except Exception:
+        pass
     _record_freshness_metrics(dual_res, code, now_pre_res, "shadow_ready" if is_shadow else ("local_only" if local_only_live else "live_dispatch"))
 
     # Shadow / Engineering-Observe mode: NEVER push externally!
