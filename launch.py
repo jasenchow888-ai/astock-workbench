@@ -1,8 +1,10 @@
-"""Windows / 跨平台启动引导程序（仅依赖 Python 标准库，确保首次双击自动安装并启动）"""
+"""Windows / 跨平台启动引导程序（仅依赖 Python 标准库，确保首次双击自动安装并稳定启动）"""
 import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
+import traceback
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -18,9 +20,10 @@ def has_pkg(name: str) -> bool:
 
 
 def install_packages(pkgs: list[str], required: bool = True) -> bool:
+    timeout_args = ["--timeout", "15", "--retries", "1"] if not required else ["--timeout", "30"]
     for label, extra in MIRRORS:
         print(f"[自动安装] 正在通过 {label} 安装: {' '.join(pkgs)} ...", flush=True)
-        cmd = [sys.executable, "-m", "pip", "install", *pkgs, *extra]
+        cmd = [sys.executable, "-m", "pip", "install", *pkgs, *timeout_args, *extra]
         res = subprocess.run(cmd)
         if res.returncode == 0:
             return True
@@ -33,7 +36,7 @@ def install_packages(pkgs: list[str], required: bool = True) -> bool:
 def main():
     os.chdir(BASE_DIR)
     print("========================================================", flush=True)
-    print("  A股一体化选股与盯盘工作台（浅色个人版）", flush=True)
+    print("  A股一体化选股与盯盘工作台 v1.9.0（浅色个人版）", flush=True)
     print("========================================================", flush=True)
 
     # 1. 必装核心组件：fastapi + uvicorn
@@ -43,18 +46,30 @@ def main():
         if not install_packages(["fastapi", "uvicorn"], required=True):
             sys.exit(1)
 
-    # 2. 可选全市场名单组件：akshare（若安装失败不影响软件正常启动）
-    if not has_pkg("akshare"):
-        print("[提示] 正在补充安装全市场行情组件 akshare（可选）...", flush=True)
-        install_packages(["akshare"], required=False)
+    # 2. 可选组件：requests / akshare（仅尝试一次，避免每次启动被外网/代理卡住）
+    flag_path = os.path.join(tempfile.gettempdir(), "astock_workbench_opt_pkgs_v190.flag")
+    missing_opt = [p for p in ("requests", "akshare") if not has_pkg(p)]
+    if missing_opt and not os.path.exists(flag_path):
+        print(f"[提示] 正在补充安装可选行情组件 {' '.join(missing_opt)}（失败不影响正常打开）...", flush=True)
+        install_packages(missing_opt, required=False)
+        try:
+            with open(flag_path, "w", encoding="utf-8") as f:
+                f.write("checked\n")
+        except Exception:
+            pass
 
-    print("\n[启动中] 正在启动本地工作台服务，浏览器将自动打开...", flush=True)
-    print("[提示] 使用期间请保持此窗口开启（可最小化），关闭窗口即退出软件。\n", flush=True)
+    print("\n[启动中] 正在启动本地工作台服务，待端口真正就绪后将自动打开浏览器...", flush=True)
+    print("[提示] 使用期间请保持此黑色窗口开启（可最小化），关闭窗口即退出软件。\n", flush=True)
 
-    sys.argv = [os.path.join(BASE_DIR, "app.py"), "--host", "127.0.0.1", "--port", "8765"]
-    import app
+    try:
+        sys.argv = [os.path.join(BASE_DIR, "app.py"), "--host", "127.0.0.1", "--port", "8765"]
+        import app
 
-    app.main()
+        app.main()
+    except Exception:
+        print("\n[启动失败] 程序运行出现异常，请将下方完整报错截图发给我：", flush=True)
+        traceback.print_exc()
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -9,12 +9,13 @@ echo   2. 升级前会自动安全备份旧程序与数据库（失败自动回�
 echo   3. 保留原有 D 盘永久数据目录、持仓、钉钉与定时任务
 echo ========================================================
 set PYCMD=
-where python >nul 2>&1 && set PYCMD=python
-if "%PYCMD%"=="" (where py >nul 2>&1 && set PYCMD=py)
+python -c "import sys" >nul 2>&1 && set PYCMD=python
+if "%PYCMD%"=="" (py -3 -c "import sys" >nul 2>&1 && set PYCMD=py -3)
+if "%PYCMD%"=="" (py -c "import sys" >nul 2>&1 && set PYCMD=py)
 if "%PYCMD%"=="" (
   echo [ERROR] 未找到 Python，请先安装 Python 3.10+。
   pause
   exit /b 1
 )
-%PYCMD% upgrade_inplace.py %*
+%PYCMD% -u upgrade_inplace.py %*
 pause

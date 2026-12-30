@@ -43,21 +43,26 @@ MUTEX = threading.RLock()
 
 
 def private(path):
+    existed = path.exists()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "nt":
-        import subprocess
+        if not existed:
+            import subprocess
 
-        # Backups can contain credentials. Remove inherited grants on new private roots.
-        sid = (
-            subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"])
-            .split(b'"')[-2]
-            .decode("ascii")
-        )
-        subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
-            check=True,
-            capture_output=True,
-        )
+            # Backups can contain credentials. Remove inherited grants on new private roots.
+            try:
+                sid = (
+                    subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"])
+                    .split(b'"')[-2]
+                    .decode("ascii")
+                )
+                subprocess.run(
+                    ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
+                    check=True,
+                    capture_output=True,
+                )
+            except Exception:
+                pass
     else:
         path.chmod(0o700)
     return path

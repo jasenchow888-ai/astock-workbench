@@ -168,26 +168,27 @@ def _on_startup():
         record_lifecycle_event("startup", detail="AStockWorkbench v1.9.0 started")
     except Exception:
         pass
-    def initial_scan():
+    def initial_bootstrap():
+        try:
+            auto_start_if_enabled()
+        except Exception:
+            pass
+        try:
+            auto_start_scanner_if_enabled()
+        except Exception:
+            pass
+        try:
+            from backend.forecast_scheduler import start_forecast_scheduler
+            start_forecast_scheduler()
+        except Exception:
+            pass
         try:
             if not get_latest_scan():
                 run_strategy_scan("v2_slowbull")
         except Exception:
-            operations.event("scanner","FAILED")
-    threading.Thread(target=initial_scan,daemon=True,name="initial-screen").start()
-    try:
-        auto_start_if_enabled()
-    except Exception:
-        pass
-    try:
-        auto_start_scanner_if_enabled()
-    except Exception:
-        pass
-    try:
-        from backend.forecast_scheduler import start_forecast_scheduler
-        start_forecast_scheduler()
-    except Exception:
-        pass
+            operations.event("scanner", "FAILED")
+
+    threading.Thread(target=initial_bootstrap, daemon=True, name="initial-bootstrap").start()
 
 
 @app.on_event("shutdown")
@@ -1541,6 +1542,8 @@ def api_windows_schedule(payload: dict):
 
 
 def main():
+    import socket
+
     parser = argparse.ArgumentParser(description="A股一体化选股与盯盘工作台")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -1550,33 +1553,67 @@ def main():
 
     if args.host not in ("127.0.0.1", "localhost"):
         parser.error("仅允许本机启动")
-    args.host="127.0.0.1"
+    args.host = "127.0.0.1"
     url = f"http://{args.host}:{args.port}"
-    try:
-        store.acquire()
-    except RuntimeError as err:
-        print(err)
-        if not args.no_browser:
-            webbrowser.open(url)
+
+    def _port_listening(p: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.settimeout(0.5)
+            return probe.connect_ex(("127.0.0.1", p)) == 0
+
+    # 若刚关闭旧窗口立刻重开，给操作系统短暂时间释放文件锁
+    lock_err = None
+    for attempt in range(4):
+        try:
+            store.acquire()
+            lock_err = None
+            break
+        except RuntimeError as err:
+            lock_err = err
+            if attempt < 3:
+                time.sleep(0.5)
+
+    if lock_err is not None:
+        print(f"[提示] {lock_err}", flush=True)
+        if _port_listening(args.port):
+            print(f"[提示] 检测到已有工作台正在 {url} 运行，正在为你打开该页面...", flush=True)
+            if not args.no_browser:
+                webbrowser.open(url)
+        else:
+            print(
+                "[提示] 检测到旧进程仍占用锁文件但端口未就绪。"
+                "请先关闭所有旧的黑色命令行窗口（或在任务管理器结束残留的 python.exe）后重新双击启动。",
+                flush=True,
+            )
         return
-    import socket
-    with socket.socket() as probe:
-        if probe.connect_ex(("127.0.0.1", args.port)) == 0:
-            print("端口已有程序，请确认并退出旧版后重试")
-            return
-    print(f"========================================")
-    print(f"  A股一体化选股与盯盘工作台 已启动")
-    print(f"  访问地址: {url}")
-    print(f"  提示: 保持此窗口运行，关闭即停止软件")
-    print(f"========================================")
+
+    if _port_listening(args.port):
+        print(f"[提示] 端口 {args.port} 已被其他程序占用，请确认并退出旧版后重试。", flush=True)
+        return
+
+    print("========================================", flush=True)
+    print("  A股一体化选股与盯盘工作台 v1.9.0", flush=True)
+    print(f"  访问地址: {url}", flush=True)
+    print(f"  备用地址: http://localhost:{args.port}", flush=True)
+    print("  提示: 保持此窗口运行，关闭即停止软件", flush=True)
+    print("========================================", flush=True)
 
     if not args.no_browser:
         def _open():
-            time.sleep(1.2)
+            # 严格等待本地端口真正监听就绪后再弹出浏览器，杜绝 127.0.0.1 拒绝连接 (ERR_CONNECTION_REFUSED)
+            deadline = time.time() + 30.0
+            while time.time() < deadline:
+                if _port_listening(args.port):
+                    break
+                time.sleep(0.2)
+            else:
+                return
+            time.sleep(0.15)
             try:
                 webbrowser.open(url)
             except Exception:
                 pass
+
         threading.Thread(target=_open, daemon=True).start()
 
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
