@@ -304,6 +304,16 @@ def generate(now):
                     diffs.append(dict(code=plan["code"], kind="有计划但当日无成交", plan_id=plan["plan_id"]))
         except Exception:
             diffs = [dict(kind="计划对照待核")]
+        forecast_v19 = {}
+        try:
+            from . import trajectory_engine as te_mod, minute_archive as ma_mod, feature_store as fs_mod
+            forecast_v19 = {
+                "accuracy_breakdown": te_mod.evaluate_accuracy_breakdown(),
+                "minute_archive": ma_mod.archive_stats(),
+                "feature_store": fs_mod.store_stats(),
+            }
+        except Exception:
+            forecast_v19 = {"status": "unavailable"}
         body = dict(
             summary=phone,
             reasons=reasons,
@@ -314,6 +324,7 @@ def generate(now):
             - summary["coverage"]["effective_seconds"],
             plans=plans,
             plan_diffs=diffs,
+            forecast_v19=forecast_v19,
             next="复核最新公告、均价与完整分钟。行业扩散、策略期望、次日概率待核。",
         )
         if not c.execute(

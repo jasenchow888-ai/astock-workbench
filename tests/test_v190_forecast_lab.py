@@ -164,8 +164,11 @@ class V190ForecastLabTest(unittest.TestCase):
 
         bars = _synth_bars(110, 10.0, 0.02)
         day = bars[-1]["date"]
+        d_obj = dt.date.fromisoformat(day)
+        pre_open_bj = dt.datetime(d_obj.year, d_obj.month, d_obj.day, 8, 45, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
         from backend import market_data as md_mod
         with patch.object(md_mod, "load_stock_bars", return_value=(bars, False)), \
+             patch.object(app, "now_beijing", return_value=pre_open_bj), \
              patch.object(app, "_load_similarity_corpus", return_value=sim_mod.build_historical_samples({"600701": bars}, bars[-2]["date"], max_per_stock=20)):
             c1, b1 = _asgi_request(app.app, "POST", "/api/stocks/600701/trajectory/generate", {"version": "V0", "trade_date": day})
             self.assertEqual(c1, 200)

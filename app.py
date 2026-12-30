@@ -101,7 +101,7 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.8.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.0")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -165,7 +165,7 @@ def _on_startup():
     operations.event("app","START")
     threading.Thread(target=_publish_loop,daemon=True,name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.8.0 started")
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.0 started")
     except Exception:
         pass
     def initial_scan():
@@ -181,6 +181,20 @@ def _on_startup():
         pass
     try:
         auto_start_scanner_if_enabled()
+    except Exception:
+        pass
+    try:
+        from backend.forecast_scheduler import start_forecast_scheduler
+        start_forecast_scheduler()
+    except Exception:
+        pass
+
+
+@app.on_event("shutdown")
+def _on_shutdown():
+    try:
+        from backend.forecast_scheduler import stop_forecast_scheduler
+        stop_forecast_scheduler()
     except Exception:
         pass
 
@@ -277,7 +291,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.8.0",
+        "version": "1.9.0",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -368,7 +382,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.8.0",
+        "version": "1.9.0",
         "instance":_instance,
         "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
@@ -503,20 +517,47 @@ def research_status():
 
 @app.get("/api/v19/config")
 def api_v19_config():
-    from backend import model_config, minute_archive
+    from backend import model_config, minute_archive, feature_store, forecast_scheduler
     return {
         "model_config": model_config.config_snapshot(),
         "minute_archive": minute_archive.archive_stats(),
+        "feature_store": feature_store.store_stats(),
+        "scheduler": forecast_scheduler.get_scheduler_status(),
     }
 
-def _load_similarity_corpus(as_of_day: str, target_code: str, max_stocks: int = 80) -> list[dict]:
-    from backend import similarity_engine as sim_mod
+@app.post("/api/v19/feature-store/build")
+def api_v19_build_feature_store():
+    from backend import feature_store, market_data as md_mod
+    def _bg():
+        codes = md_mod.list_local_stock_codes()
+        stock_map = {}
+        for c in codes:
+            bars, is_demo = md_mod.load_stock_bars(c, limit=200)
+            if not is_demo and len(bars) >= 67:
+                stock_map[c] = bars
+        idx_bars, _ = md_mod.load_index_bars("000001", limit=200) if hasattr(md_mod, "load_index_bars") else ([], True)
+        fmap = md_mod.load_fundamentals_map() or {}
+        umap = md_mod.load_universe_map() or {}
+        sec_map = {c: (fmap.get(c) or {}).get("sector") or (umap.get(c) or {}).get("sector") or "" for c in stock_map}
+        feature_store.build_or_update_store(stock_map, index_bars=idx_bars, sector_map=sec_map)
+    threading.Thread(target=_bg, name="v19-feature-store-build", daemon=True).start()
+    return {"ok": True, "status": "started", "feature_store": feature_store.store_stats()}
+
+def _load_similarity_corpus(as_of_day: str, target_code: str, sector: str = "") -> list[dict]:
+    from backend import feature_store, similarity_engine as sim_mod
     from backend.market_data import list_local_stock_codes, load_stock_bars
+    cached = feature_store.query_cached_samples(as_of_day, sector=sector, max_rows=8000)
+    if cached:
+        return cached
+    # Stratified fallback across full code list (never hardcoded to first 80!) if store not yet built
     codes = list_local_stock_codes()
+    if len(codes) > 120:
+        step = max(1, len(codes) // 120)
+        codes = codes[::step][:120]
     if target_code not in codes:
         codes = [target_code] + codes
     stock_map = {}
-    for c in codes[:max_stocks]:
+    for c in codes:
         bars, is_demo = load_stock_bars(c, limit=180)
         if not is_demo and len(bars) >= 67:
             stock_map[c] = bars
@@ -524,7 +565,7 @@ def _load_similarity_corpus(as_of_day: str, target_code: str, max_stocks: int = 
 
 @app.get("/api/stocks/{code}/trajectory")
 def api_stock_trajectory(code: str, trade_date: str = ""):
-    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, market_data as md_mod
+    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, feature_store, forecast_scheduler, market_data as md_mod
     try:
         code = db.valid_code(code)
     except ValueError as exc:
@@ -534,6 +575,7 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
     versions = traj_mod.get_versions(code, day)
     checks = traj_mod.get_node_checks(code, day)
     acc = traj_mod.evaluate_accuracy(code=code)
+    breakdown = traj_mod.evaluate_accuracy_breakdown(code=code)
     bars, is_demo = md_mod.load_stock_bars(code, limit=180)
     ind = ind_mod.compute_all(bars) if bars else {}
     last_close = float(bars[-1]["close"]) if bars else 0.0
@@ -545,9 +587,12 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "versions": versions,
         "node_checks": checks,
         "accuracy": acc,
+        "accuracy_breakdown": breakdown,
         "indicators": ind,
         "gap_stress_100": gap_stress,
         "minute_archive": minute_archive.archive_stats(),
+        "feature_store": feature_store.store_stats(),
+        "scheduler": forecast_scheduler.get_scheduler_status(),
     }
 
 @app.post("/api/stocks/{code}/trajectory/generate")
@@ -559,36 +604,61 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
         raise HTTPException(400, str(exc))
     body = payload or {}
     version = str(body.get("version") or "V0").upper()
+    is_backfill = bool(body.get("is_backfill", False))
     now = now_beijing()
     day = str(body.get("trade_date") or now.date())
     now_str = now.isoformat(timespec="seconds")
-    bars, _ = md_mod.load_stock_bars(code, limit=200)
+    bars, is_demo_bars = md_mod.load_stock_bars(code, limit=200)
     prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
     mkt = get_market_thermometer()
     mkt_level = str(mkt.get("level") or "unknown")
+    fmap = md_mod.load_fundamentals_map() or {}
+    umap = md_mod.load_universe_map() or {}
+    sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
+    stock_name = (umap.get(code) or {}).get("name") or code
     try:
         if version == "V0":
-            samples = _load_similarity_corpus(prior_day, code)
-            res = traj_mod.generate_v0(code, day, bars, samples, created_at=now_str, market_level=mkt_level)
+            samples = _load_similarity_corpus(prior_day, code, sector=sector)
+            res = traj_mod.generate_v0(
+                code, day, bars, samples,
+                created_at=now_str, now_bj=now, is_demo=bool(is_demo_bars), is_backfill=is_backfill,
+                market_level=mkt_level, name=stock_name,
+            )
         elif version == "V1":
             actual_open = float(body.get("actual_open") or 0.0)
+            q_demo = bool(is_demo_bars)
+            q_verified = True
             if actual_open <= 0:
                 q = fetch_realtime_quotes([code]).get(code) or {}
                 actual_open = float(q.get("open") or 0.0)
-            samples = _load_similarity_corpus(prior_day, code)
-            res = traj_mod.generate_v1(code, day, actual_open, bars, samples, created_at=now_str, market_level=mkt_level)
+                q_demo = q_demo or bool(q.get("is_demo"))
+                q_verified = bool(q.get("is_live")) and not bool(q.get("is_demo"))
+            samples = _load_similarity_corpus(prior_day, code, sector=sector)
+            res = traj_mod.generate_v1(
+                code, day, actual_open, bars, samples,
+                created_at=now_str, now_bj=now, is_demo=q_demo, quote_verified=q_verified,
+                is_backfill=is_backfill, market_level=mkt_level, name=stock_name,
+            )
         elif version == "V2":
             mid = float(body.get("midday_price") or 0.0)
             hi = float(body.get("morning_high") or mid)
             lo = float(body.get("morning_low") or mid)
             vwap = body.get("morning_vwap")
+            q_demo = bool(is_demo_bars)
+            q_verified = True
             if mid <= 0:
                 q = fetch_realtime_quotes([code]).get(code) or {}
                 mid = float(q.get("price") or 0.0)
                 hi = float(q.get("high") or mid)
                 lo = float(q.get("low") or mid)
                 vwap = q.get("vwap")
-            res = traj_mod.generate_v2(code, day, mid, hi, lo, vwap, created_at=now_str, market_level=mkt_level)
+                q_demo = q_demo or bool(q.get("is_demo"))
+                q_verified = bool(q.get("is_live")) and not bool(q.get("is_demo"))
+            res = traj_mod.generate_v2(
+                code, day, mid, hi, lo, vwap,
+                created_at=now_str, now_bj=now, is_demo=q_demo, quote_verified=q_verified,
+                is_backfill=is_backfill, market_level=mkt_level,
+            )
         else:
             raise ValueError("版本仅支持 V0 / V1 / V2")
     except ValueError as exc:
@@ -604,9 +674,12 @@ def api_verify_trajectory_node(code: str, payload: dict):
             str(payload.get("trade_date") or now_beijing().date()),
             str(payload.get("version") or "V0").upper(),
             str(payload.get("node_time") or ""),
-            float(payload.get("actual_price") or 0.0),
+            payload.get("actual_price"),
             str(payload.get("source_time") or now_beijing().isoformat(timespec="seconds")),
             scenario=str(payload.get("scenario") or ""),
+            is_demo=bool(payload.get("is_demo", False)),
+            stale=bool(payload.get("stale", False)),
+            backfilled_from_m1=bool(payload.get("backfilled_from_m1", False)),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))

@@ -20,7 +20,7 @@ FEATURE_GROUPS = {
     "volatility": ("atrp", "amplitude_pct", "boll_bw"),
     "volume_turnover": ("rel_vol5", "rel_vol20"),
     "candle_clv": ("clv", "body_ratio", "upper_shadow", "lower_shadow", "chg_pct"),
-    "market": ("mkt_ret5", "mkt_above_ma20"),
+    "market": ("mkt_ret5", "mkt_above_ma20", "mkt_breadth"),
     "sector": ("sector_rs5",),
 }
 
@@ -44,6 +44,7 @@ def extract_feature_vector(
     market_ret5: float | None = None,
     market_above_ma20: float | None = None,
     sector_rs5: float | None = None,
+    market_breadth: float | None = None,
 ) -> dict | None:
     """Extract Chapter 8.1 feature vector at the last bar of `bars`."""
     if len(bars) < SIMILARITY_CONFIG["min_history_bars"]:
@@ -77,6 +78,7 @@ def extract_feature_vector(
         "chg_pct": candle.get("chg_pct"),
         "mkt_ret5": market_ret5,
         "mkt_above_ma20": market_above_ma20,
+        "mkt_breadth": market_breadth,
         "sector_rs5": sector_rs5,
     }
     return {
@@ -101,9 +103,41 @@ def _weighted_quantile(values: list[float], weights: list[float], q: float) -> f
     return pairs[-1][0]
 
 
-def _round_and_clip(price: float, ref_close: float, limit_pct: float = 0.10) -> tuple[float, bool]:
-    lo = round(ref_close * (1.0 - limit_pct), 2)
-    hi = round(ref_close * (1.0 + limit_pct), 2)
+def resolve_limit_bounds(
+    code: str,
+    ref_close: float,
+    *,
+    name: str = "",
+    limit_up: float | None = None,
+    limit_down: float | None = None,
+) -> tuple[float, float, float]:
+    """Return (limit_down, limit_up, limit_pct) respecting security board & ST rules."""
+    if limit_up and limit_down and limit_up > limit_down > 0:
+        pct = round((limit_up / ref_close) - 1.0, 4) if ref_close > 0 else 0.10
+        return round(float(limit_down), 2), round(float(limit_up), 2), pct
+    c = str(code or "")
+    nm = str(name or "").upper()
+    if "ST" in nm:
+        pct = 0.05
+    elif c.startswith(("300", "301", "688", "689")):
+        pct = 0.20
+    elif c.startswith(("8", "4", "92")):
+        pct = 0.30
+    else:
+        pct = 0.10
+    return round(ref_close * (1.0 - pct), 2), round(ref_close * (1.0 + pct), 2), pct
+
+
+def _round_and_clip(
+    price: float,
+    ref_close: float,
+    limit_pct: float = 0.10,
+    *,
+    limit_down: float | None = None,
+    limit_up: float | None = None,
+) -> tuple[float, bool]:
+    lo = limit_down if limit_down is not None else round(ref_close * (1.0 - limit_pct), 2)
+    hi = limit_up if limit_up is not None else round(ref_close * (1.0 + limit_pct), 2)
     p = round(price, 2)
     if p < lo:
         return lo, True
@@ -179,6 +213,10 @@ def match_similar_history(
     *,
     actual_open: float | None = None,
     limit_pct: float = 0.10,
+    code: str = "",
+    name: str = "",
+    limit_up: float | None = None,
+    limit_down: float | None = None,
 ) -> dict:
     """Match Top-K similar historical trading days & compute ATR-normalized next-day distributions.
 
@@ -216,6 +254,13 @@ def match_similar_history(
     if not usable_keys:
         return _insufficient_result(target_feat, "历史样本特征不足以标准化")
 
+    # Track active vs missing feature groups transparently (Section 2)
+    usable_set = set(usable_keys)
+    active_groups = [g for g, ks in FEATURE_GROUPS.items() if any(k in usable_set for k in ks)]
+    missing_groups = [g for g in FEATURE_GROUPS if g not in active_groups]
+    raw_w_sum = sum(f_weights[k] for k in usable_keys)
+    feature_completeness_pct = round(raw_w_sum * 100.0, 1)
+
     # Optional V1 ActualGap feature
     actual_gap = None
     gap_mean = 0.0
@@ -227,7 +272,6 @@ def match_similar_history(
         g_var = sum((x - gap_mean) ** 2 for x in g_vals) / len(g_vals)
         gap_std = sqrt(g_var) if g_var > 1e-12 else 1.0
 
-    raw_w_sum = sum(f_weights[k] for k in usable_keys)
     norm_w = {k: f_weights[k] / raw_w_sum for k in usable_keys}
 
     scored = []
@@ -246,7 +290,8 @@ def match_similar_history(
             w_used += norm_w[k]
         if w_used < 0.5:
             continue
-        sq_sum /= w_used
+        # Penalize missing features so incomplete samples never look artificially closer
+        sq_sum = (sq_sum / w_used) + 0.35 * max(0.0, 1.0 - w_used * raw_w_sum)
         if actual_gap is not None:
             zg_t = (actual_gap - gap_mean) / gap_std
             zg_s = (float(s["g_i"]) - gap_mean) / gap_std
@@ -276,10 +321,11 @@ def match_similar_history(
         and ess >= float(cfg["min_ess"])
     )
     credibility = "research_ok" if meets_gate else "low"
+    miss_note = f"；缺失维度：{','.join(missing_groups)}" if missing_groups else ""
     credibility_note = (
-        f"历史相似样本统计估计（{len(top)}样本 / {distinct_days}交易日 / ESS {ess:.1f}，须样本外校准验证）"
+        f"历史相似样本统计估计（{len(top)}样本 / {distinct_days}交易日 / ESS {ess:.1f} / 维度完整度 {feature_completeness_pct}%{miss_note}）"
         if meets_gate
-        else f"低可信度（仅 {len(top)} 样本 / {distinct_days} 交易日 / ESS {ess:.1f}，未达门槛，不作为可靠概率）"
+        else f"低可信度（仅 {len(top)} 样本 / {distinct_days} 交易日 / ESS {ess:.1f} / 维度完整度 {feature_completeness_pct}%{miss_note}，不作为可靠概率）"
     )
 
     # Chapter 8.5: Next-day open up / flat / down empirical distribution
@@ -287,9 +333,18 @@ def match_similar_history(
     p_down = sum(p for p, (_, _, s) in zip(p_list, top) if round(s["next_open"], 2) < round(s["ref_close"], 2))
     p_flat = max(0.0, 1.0 - p_up - p_down)
 
+    # Historical base-rate frequency baseline over all eligible samples (Section 6)
+    n_elig = len(eligible)
+    base_up = sum(1 for s in eligible if round(s["next_open"], 2) > round(s["ref_close"], 2)) / n_elig
+    base_down = sum(1 for s in eligible if round(s["next_open"], 2) < round(s["ref_close"], 2)) / n_elig
+    base_flat = max(0.0, 1.0 - base_up - base_down)
+
     # Chapter 9.2 & 9.3: ATR-normalized price distribution mapped to current stock
     c0 = float(target_feat["close"])
     a0 = float(target_feat["atr20"])
+    lim_dn, lim_up, resolved_pct = resolve_limit_bounds(
+        code, c0, name=name, limit_up=limit_up, limit_down=limit_down
+    )
     o_stars, h_stars, l_stars, c_stars = [], [], [], []
     for _, _, s in top:
         o_star = float(actual_open) if actual_open is not None else (c0 + a0 * s["g_i"])
@@ -301,11 +356,11 @@ def match_similar_history(
     clip_notes = []
 
     def dist_quantiles(vals, label):
-        p10, c1 = _round_and_clip(_weighted_quantile(vals, p_list, qcfg["lower"]), c0, limit_pct)
-        p50, c2 = _round_and_clip(_weighted_quantile(vals, p_list, qcfg["median"]), c0, limit_pct)
-        p90, c3 = _round_and_clip(_weighted_quantile(vals, p_list, qcfg["upper"]), c0, limit_pct)
+        p10, c1 = _round_and_clip(_weighted_quantile(vals, p_list, qcfg["lower"]), c0, resolved_pct, limit_down=lim_dn, limit_up=lim_up)
+        p50, c2 = _round_and_clip(_weighted_quantile(vals, p_list, qcfg["median"]), c0, resolved_pct, limit_down=lim_dn, limit_up=lim_up)
+        p90, c3 = _round_and_clip(_weighted_quantile(vals, p_list, qcfg["upper"]), c0, resolved_pct, limit_down=lim_dn, limit_up=lim_up)
         if c1 or c2 or c3:
-            clip_notes.append(f"{label}已按当日涨跌停范围裁剪")
+            clip_notes.append(f"{label}已按证券涨跌停范围({lim_dn:.2f}~{lim_up:.2f})裁剪")
         return {"p10": p10, "p50": p50, "p90": p90}
 
     price_dist = {
@@ -328,6 +383,11 @@ def match_similar_history(
         "distinct_codes": distinct_codes,
         "ess": round(ess, 2),
         "avg_distance": round(avg_dist, 4),
+        "active_feature_groups": active_groups,
+        "missing_feature_groups": missing_groups,
+        "feature_completeness_pct": feature_completeness_pct,
+        "limit_bounds": {"limit_down": lim_dn, "limit_up": lim_up, "limit_pct": resolved_pct},
+        "base_rate_open": {"up": round(base_up, 4), "flat": round(base_flat, 4), "down": round(base_down, 4)},
         "open_probabilities": (
             None
             if actual_open is not None
@@ -335,7 +395,7 @@ def match_similar_history(
                 "up": round(p_up, 4),
                 "flat": round(p_flat, 4),
                 "down": round(p_down, 4),
-                "status": "empirical_uncalibrated",
+                "status": "empirical_uncalibrated" if meets_gate else "low_credibility_uncalibrated",
                 "note": "历史相似样本统计估计，未经样本外校准前不作为实盘胜率保证",
             }
         ),
