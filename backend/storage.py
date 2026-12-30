@@ -22,10 +22,21 @@ if TEST is not None:
     if not Path(TEST).is_absolute() or not (Path(TEST) / ".isolated").is_file():
         raise RuntimeError("拒绝在未隔离环境下运行测试")
     HOME = Path(TEST).resolve()
-elif os.name == "nt":
-    HOME = Path(os.environ["LOCALAPPDATA"]) / "AStockWorkbench"
 else:
-    HOME = Path.home() / ".local/share/AStockWorkbench"
+    _custom_home = (os.environ.get("ASTOCK_DATA_HOME") or "").strip()
+    if not _custom_home:
+        _cfg_file = BASE / "data_home.txt"
+        if _cfg_file.is_file():
+            try:
+                _custom_home = _cfg_file.read_text(encoding="utf-8-sig").strip()
+            except OSError:
+                _custom_home = ""
+    if _custom_home:
+        HOME = Path(_custom_home).expanduser().resolve()
+    elif os.name == "nt":
+        HOME = Path(os.environ["LOCALAPPDATA"]) / "AStockWorkbench"
+    else:
+        HOME = Path.home() / ".local/share/AStockWorkbench"
 
 DB = "workbench.db"
 MUTEX = threading.RLock()

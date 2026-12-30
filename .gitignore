@@ -14,3 +14,4 @@ pending.json
 config.local.json
 .DS_Store
 *.log
+data_home.txt
