@@ -501,6 +501,129 @@ def research_status():
         strategies=["v1_ultrashort", "v2_slowbull", "minervini_vcp", "rps_leader_dip"],
     )
 
+@app.get("/api/v19/config")
+def api_v19_config():
+    from backend import model_config, minute_archive
+    return {
+        "model_config": model_config.config_snapshot(),
+        "minute_archive": minute_archive.archive_stats(),
+    }
+
+def _load_similarity_corpus(as_of_day: str, target_code: str, max_stocks: int = 80) -> list[dict]:
+    from backend import similarity_engine as sim_mod
+    from backend.market_data import list_local_stock_codes, load_stock_bars
+    codes = list_local_stock_codes()
+    if target_code not in codes:
+        codes = [target_code] + codes
+    stock_map = {}
+    for c in codes[:max_stocks]:
+        bars, is_demo = load_stock_bars(c, limit=180)
+        if not is_demo and len(bars) >= 67:
+            stock_map[c] = bars
+    return sim_mod.build_historical_samples(stock_map, as_of_day, max_per_stock=20)
+
+@app.get("/api/stocks/{code}/trajectory")
+def api_stock_trajectory(code: str, trade_date: str = ""):
+    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, market_data as md_mod
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    now = now_beijing()
+    day = trade_date or str(now.date())
+    versions = traj_mod.get_versions(code, day)
+    checks = traj_mod.get_node_checks(code, day)
+    acc = traj_mod.evaluate_accuracy(code=code)
+    bars, is_demo = md_mod.load_stock_bars(code, limit=180)
+    ind = ind_mod.compute_all(bars) if bars else {}
+    last_close = float(bars[-1]["close"]) if bars else 0.0
+    gap_stress = traj_mod.gap_stress_test(last_close, 100) if last_close > 0 else []
+    return {
+        "code": code,
+        "trade_date": day,
+        "is_demo": bool(is_demo),
+        "versions": versions,
+        "node_checks": checks,
+        "accuracy": acc,
+        "indicators": ind,
+        "gap_stress_100": gap_stress,
+        "minute_archive": minute_archive.archive_stats(),
+    }
+
+@app.post("/api/stocks/{code}/trajectory/generate")
+def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)):
+    from backend import trajectory_engine as traj_mod, market_data as md_mod
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    body = payload or {}
+    version = str(body.get("version") or "V0").upper()
+    now = now_beijing()
+    day = str(body.get("trade_date") or now.date())
+    now_str = now.isoformat(timespec="seconds")
+    bars, _ = md_mod.load_stock_bars(code, limit=200)
+    prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
+    mkt = get_market_thermometer()
+    mkt_level = str(mkt.get("level") or "unknown")
+    try:
+        if version == "V0":
+            samples = _load_similarity_corpus(prior_day, code)
+            res = traj_mod.generate_v0(code, day, bars, samples, created_at=now_str, market_level=mkt_level)
+        elif version == "V1":
+            actual_open = float(body.get("actual_open") or 0.0)
+            if actual_open <= 0:
+                q = fetch_realtime_quotes([code]).get(code) or {}
+                actual_open = float(q.get("open") or 0.0)
+            samples = _load_similarity_corpus(prior_day, code)
+            res = traj_mod.generate_v1(code, day, actual_open, bars, samples, created_at=now_str, market_level=mkt_level)
+        elif version == "V2":
+            mid = float(body.get("midday_price") or 0.0)
+            hi = float(body.get("morning_high") or mid)
+            lo = float(body.get("morning_low") or mid)
+            vwap = body.get("morning_vwap")
+            if mid <= 0:
+                q = fetch_realtime_quotes([code]).get(code) or {}
+                mid = float(q.get("price") or 0.0)
+                hi = float(q.get("high") or mid)
+                lo = float(q.get("low") or mid)
+                vwap = q.get("vwap")
+            res = traj_mod.generate_v2(code, day, mid, hi, lo, vwap, created_at=now_str, market_level=mkt_level)
+        else:
+            raise ValueError("版本仅支持 V0 / V1 / V2")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "version": version, "data": res}
+
+@app.post("/api/stocks/{code}/trajectory/verify-node")
+def api_verify_trajectory_node(code: str, payload: dict):
+    from backend import trajectory_engine as traj_mod
+    try:
+        res = traj_mod.record_node_check(
+            db.valid_code(code),
+            str(payload.get("trade_date") or now_beijing().date()),
+            str(payload.get("version") or "V0").upper(),
+            str(payload.get("node_time") or ""),
+            float(payload.get("actual_price") or 0.0),
+            str(payload.get("source_time") or now_beijing().isoformat(timespec="seconds")),
+            scenario=str(payload.get("scenario") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not res:
+        raise HTTPException(404, "对应预测版本或核验节点不存在")
+    return {"ok": True, "check": res}
+
+@app.get("/api/stocks/{code}/trajectory/export")
+def api_export_trajectory(code: str, trade_date: str = ""):
+    from backend import trajectory_engine as traj_mod
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    day = trade_date or str(now_beijing().date())
+    return traj_mod.export_sanitized_analysis(code, day)
+
 @app.get("/api/reports/daily")
 def close_review(day:str=""):
     return review.daily(day or str(now_beijing().date()))
