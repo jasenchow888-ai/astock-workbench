@@ -138,37 +138,45 @@ async def _no_store_api_cache(request: Request, call_next):
 
 @app.on_event("startup")
 def _on_startup():
+    if not TEST:
+        print("[启动进度] 1/3 正在校验本地账本...", flush=True)
     store.acquire()
     if store.problem:
+        if not TEST:
+            print(f"[启动进度] 进入恢复/首次引导模式：{store.problem}", flush=True)
         return
     try:
         store.verify()
         if str(store.root) != os.path.dirname(db.DB_PATH):
             raise ValueError("绑定已变化，请重启")
         if store.data["version"] != "1.8.0":
-            store.needs_upgrade=True
+            store.needs_upgrade = True
             return
         store.activate()
         db.init_db()
-        try:
-            windows.validated_start()
-        except Exception:
-            store.problem = "旧计划任务未修复，请在设置中检查"
     except Exception:
         store.active = False
         store.problem = "账本缺失、忙、版本、权限或 ID 异常。已暂停，核对后重启。"
+        if not TEST:
+            print(f"[启动进度] 账本校验未通过，将打开恢复页：{store.problem}", flush=True)
         return
     if TEST:
         return
-    threading.Thread(target=review.worker,daemon=True,name="daily-review").start()
-    net.observe(lambda reason,group: operations.event(group,reason))
-    operations.event("app","START")
-    threading.Thread(target=_publish_loop,daemon=True,name="status-publisher").start()
+    print("[启动进度] 2/3 数据库与账本已就绪，正在开放本地端口...", flush=True)
+    threading.Thread(target=review.worker, daemon=True, name="daily-review").start()
+    net.observe(lambda reason, group: operations.event(group, reason))
+    operations.event("app", "START")
+    threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
         record_lifecycle_event("startup", detail="AStockWorkbench v1.9.0 started")
     except Exception:
         pass
+
     def initial_bootstrap():
+        try:
+            windows.validated_start()
+        except Exception:
+            store.problem = "旧计划任务未修复，请在设置中检查"
         try:
             auto_start_if_enabled()
         except Exception:
@@ -1602,17 +1610,24 @@ def main():
         def _open():
             # 严格等待本地端口真正监听就绪后再弹出浏览器，杜绝 127.0.0.1 拒绝连接 (ERR_CONNECTION_REFUSED)
             deadline = time.time() + 30.0
+            warned = False
+            start_t = time.time()
             while time.time() < deadline:
                 if _port_listening(args.port):
                     break
+                if not warned and time.time() - start_t >= 15.0:
+                    warned = True
+                    print(f"[提示] 端口 {args.port} 仍在初始化，如长时间未打开请手动访问 {url}", flush=True)
                 time.sleep(0.2)
             else:
+                print(f"[警告] 等待端口 {args.port} 就绪超时，请把本窗口全部文字截图发给我排查。", flush=True)
                 return
             time.sleep(0.15)
+            print(f"[启动进度] 3/3 本地服务已就绪，正在打开浏览器 ({url}) ...", flush=True)
             try:
                 webbrowser.open(url)
             except Exception:
-                pass
+                print(f"[提示] 自动打开浏览器失败，请手动复制地址到浏览器打开：{url}", flush=True)
 
         threading.Thread(target=_open, daemon=True).start()
 

@@ -52,7 +52,11 @@ def private(path):
             # Backups can contain credentials. Remove inherited grants on new private roots.
             try:
                 sid = (
-                    subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"])
+                    subprocess.check_output(
+                        ["whoami", "/user", "/fo", "csv", "/nh"],
+                        stdin=subprocess.DEVNULL,
+                        timeout=8,
+                    )
                     .split(b'"')[-2]
                     .decode("ascii")
                 )
@@ -60,6 +64,8 @@ def private(path):
                     ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
                     check=True,
                     capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                    timeout=8,
                 )
             except Exception:
                 pass

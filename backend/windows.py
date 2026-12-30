@@ -16,9 +16,15 @@ CONFIG = HOME / "validated.json"
 def query():
     if os.name != "nt" or TEST:
         return {"status": "非 Windows 或隔离模式"}
-    result = subprocess.run(
-        ["schtasks", "/Query", "/TN", TASK, "/XML"], capture_output=True
-    )
+    try:
+        result = subprocess.run(
+            ["schtasks", "/Query", "/TN", TASK, "/XML"],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=8,
+        )
+    except Exception:
+        return {"status": "读取超时或无法读取"}
     if result.returncode:
         return {"status": "未配置或无法读取"}
     state = parse(result.stdout)
@@ -104,7 +110,13 @@ def schedule(enabled, when, repair=False):
         if not state.get("known"):
             return
         args = ["/Delete", "/TN", TASK, "/F"]
-    subprocess.run(["schtasks", *args], check=True, capture_output=True)
+    subprocess.run(
+        ["schtasks", *args],
+        check=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=8,
+    )
 
 
 def validated_start():
