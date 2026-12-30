@@ -31,7 +31,31 @@ def query():
 
 
 def parse(xml):
-    root = ET.fromstring(xml)
+    if isinstance(xml, (bytes, bytearray)):
+        raw = bytes(xml)
+        text = None
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00<\x00" in raw[:64]:
+            try:
+                text = raw.decode("utf-16")
+            except UnicodeDecodeError:
+                text = None
+        if text is None:
+            for enc in ("utf-8-sig", "gb18030", "utf-8"):
+                try:
+                    text = raw.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+        if text is None:
+            text = raw.decode("utf-8", errors="replace")
+        text = text.lstrip("\ufeff \r\n\t")
+        if text.startswith("<?xml"):
+            end_decl = text.find("?>")
+            if end_decl != -1:
+                text = text[end_decl + 2 :].lstrip()
+        root = ET.fromstring(text)
+    else:
+        root = ET.fromstring(xml)
     command = root.findtext(".//{*}Exec/{*}Command", "").strip('"')
     args = root.findtext(".//{*}Exec/{*}Arguments", "")
     stable = args.strip().strip('"').casefold() == str(ENTRY).casefold()

@@ -1210,7 +1210,9 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     $("calcSoftStop").value = initSoft.toFixed(2);
     $("calcHardStop").value = initHard.toFixed(2);
     $("calcTargetPrice").value = initTarget.toFixed(2);
-    $("calcShares").value = trade ? trade.shares : detail.plan.rec_shares;
+    const initShares = trade ? trade.shares : detail.plan.rec_shares;
+    $("calcShares").value = initShares > 0 ? initShares : "";
+    $("calcShares").placeholder = initShares > 0 ? "100" : "0（无可行手数，按1手试算）";
 
     if (!state.chart) {
       state.chart = new AStockChart($("mainChartCanvas"), $("chartHud"));
@@ -1300,7 +1302,8 @@ async function recalculateAndDrawLines(opts = {}) {
     if (seq !== _calcReqSeq) return; // 丢弃过期的旧请求结果，防止快打数字乱序覆盖
 
     if (autoApplyShares && res.rec_shares != null) {
-      $("calcShares").value = res.rec_shares;
+      $("calcShares").value = res.rec_shares > 0 ? res.rec_shares : "";
+      $("calcShares").placeholder = res.rec_shares > 0 ? "100" : "0（无可行手数，按1手试算）";
     }
     state.lastCalcResult = res;
 
