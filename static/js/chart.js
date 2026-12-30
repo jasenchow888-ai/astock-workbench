@@ -13,10 +13,11 @@ class AStockChart {
     this.mode = "kline"; // 'kline' | 'intraday'
     this.subMode = "vol"; // 'vol' | 'macd'
     this.bars = [];
-    this.ma = { ma5: [], ma10: [], ma20: [], ma60: [], vma5: [], vma10: [] };
+    this.ma = { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
     this.macd = { dif: [], dea: [], hist: [] };
     this.intraday = { prev_close: 0, points: [] };
     this.priceLines = []; // [{ label, price, color, dashed }]
+    this.prediction = null; // [{ time, pred, low, high, frac }]
 
     // Viewport for K-line
     this.visibleCount = 72;
@@ -112,11 +113,16 @@ class AStockChart {
 
   setKlineData(bars, ma, macd) {
     this.bars = bars || [];
-    this.ma = ma || { ma5: [], ma10: [], ma20: [], ma60: [], vma5: [], vma10: [] };
+    this.ma = ma || { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
     this.macd = macd || { dif: [], dea: [], hist: [] };
     this.visibleCount = Math.min(Math.max(this.bars.length, 24), 76);
     this.offsetRight = 0;
     this._resize();
+  }
+
+  setPrediction(traj) {
+    this.prediction = Array.isArray(traj) && traj.length ? traj : null;
+    this.render();
   }
 
   setIntradayData(intraday) {
@@ -269,8 +275,8 @@ class AStockChart {
         ctx.fillRect(cx - candleW / 2, Math.min(midY, yh), candleW, Math.max(1, Math.abs(yh - midY)));
       }
 
-      // DIF & DEA curves
-      for (const [arr, col] of [[difArr, "#2563eb"], [deaArr, "#f59e0b"]]) {
+      // DIF (orange) & DEA (blue) curves — Chapter 3.1 A-share default
+      for (const [arr, col] of [[difArr, "#f97316"], [deaArr, "#2563eb"]]) {
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.25;
         ctx.beginPath();
@@ -320,12 +326,13 @@ class AStockChart {
       ctx.fillText("VOL (黄MA5 / 蓝MA10)", padL + 2, volTop + 10);
     }
 
-    // MA Lines
+    // MA Lines (Chapter 3.1: MA5灰/MA10紫/MA20黄/MA30深蓝/MA60浅蓝)
     const maCfg = [
-      { key: "ma5", color: "#f59e0b" },
-      { key: "ma10", color: "#2563eb" },
-      { key: "ma20", color: "#8b5cf6" },
-      { key: "ma60", color: "#10b981" },
+      { key: "ma5", color: "#6b7280" },
+      { key: "ma10", color: "#9333ea" },
+      { key: "ma20", color: "#eab308" },
+      { key: "ma30", color: "#1d4ed8" },
+      { key: "ma60", color: "#38bdf8" },
     ];
     for (const mc of maCfg) {
       const arr = this.ma[mc.key] || [];
@@ -540,6 +547,47 @@ class AStockChart {
     grad.addColorStop(1, "rgba(37, 99, 235, 0.01)");
     ctx.fillStyle = grad;
     ctx.fill();
+
+    // v1.9.0 Predicted Band (translucent light blue) & Dashed Curve (blue-purple) — strictly dashed!
+    if (!isFiveDay && Array.isArray(this.prediction) && this.prediction.length >= 2) {
+      const slotOf = (hhmm) => {
+        const h = parseInt(hhmm.slice(0, 2), 10) || 9;
+        const m = parseInt(hhmm.slice(3, 5), 10) || 30;
+        const mins = h * 60 + m;
+        if (mins <= 570) return 0;
+        if (mins <= 690) return mins - 570;
+        if (mins < 780) return 120;
+        return Math.min(240, 120 + (mins - 780));
+      };
+      ctx.save();
+      ctx.beginPath();
+      this.prediction.forEach((pt, idx) => {
+        const px = xOf(slotOf(pt.time));
+        const py = yOf(pt.high);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      for (let i = this.prediction.length - 1; i >= 0; i--) {
+        const pt = this.prediction[i];
+        ctx.lineTo(xOf(slotOf(pt.time)), yOf(pt.low));
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(59, 130, 246, 0.14)";
+      ctx.fill();
+
+      ctx.strokeStyle = "#6366f1";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      this.prediction.forEach((pt, idx) => {
+        const px = xOf(slotOf(pt.time));
+        const py = yOf(pt.pred);
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // VWAP Yellow Line (分时均价黄线)
     ctx.strokeStyle = "#f59e0b";

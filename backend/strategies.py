@@ -1022,9 +1022,9 @@ def get_stock_detail(code: str, with_announcements: bool = False, period: str = 
     # Precompute MA, VOL MA5/10, and MACD (12, 26, 9) series for current period bars
     closes = [b["close"] for b in bars]
     vols = [b["volume"] for b in bars]
-    ma_series = {"ma5": [], "ma10": [], "ma20": [], "ma60": [], "vma5": [], "vma10": []}
+    ma_series = {"ma5": [], "ma10": [], "ma20": [], "ma30": [], "ma60": [], "vma5": [], "vma10": []}
     for i in range(len(bars)):
-        for p, key in ((5, "ma5"), (10, "ma10"), (20, "ma20"), (60, "ma60")):
+        for p, key in ((5, "ma5"), (10, "ma10"), (20, "ma20"), (30, "ma30"), (60, "ma60")):
             ma_series[key].append(round(sum(closes[i + 1 - p : i + 1]) / p, 2) if i + 1 >= p else None)
         ma_series["vma5"].append(int(sum(vols[i + 1 - 5 : i + 1]) / 5) if i + 1 >= 5 else None)
         ma_series["vma10"].append(int(sum(vols[i + 1 - 10 : i + 1]) / 10) if i + 1 >= 10 else None)

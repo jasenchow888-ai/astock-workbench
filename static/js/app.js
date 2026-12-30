@@ -1150,6 +1150,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     if (generation !== chartGeneration) return;
     state.currentDetail = detail;
     chartCoach.refresh(detail.code,chartGeneration);
+    if (window.trajectoryView) trajectoryView.load(detail.code);
 
     $("cStockName").textContent = detail.name;
     $("cStockCode").textContent = detail.code;

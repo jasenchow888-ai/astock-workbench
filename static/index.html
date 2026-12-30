@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.8.0</title>
-  <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、分时盯盘、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.8.0" />
+  <title>A股一体化选股与盯盘工作台 v1.9.0</title>
+  <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.9.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.8.0 数据安全与稳定性修复版</div>
+        <div class="brand-sub">浅色个人版 · v1.9.0 智能走势推演与量化验证版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -521,6 +521,10 @@
                   </div>
                 </aside>
               </div>
+              <details id="trajectoryBox" class="coach-box" style="margin-top:8px">
+                <summary id="trajectoryTitle">智能走势推演 · V0/V1/V2 · 三套剧本 · 十节点核验（v1.9）</summary>
+                <div id="trajectoryBody" class="muted">选择股票后可生成盘前 V0 / 竞价 V1 / 午盘 V2 不可变推演。</div>
+              </details>
             </div>
 
             <!-- 右栏：实时联动仓位与盈亏比计算器 -->
@@ -1161,10 +1165,11 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.8.0"></script>
+  <script src="/static/js/chart.js?v=1.9.0"></script>
   <script src="/static/js/operations.js"></script>
   <script src="/static/js/coach.js?v=1.8.0"></script>
+  <script src="/static/js/trajectory.js?v=1.9.0"></script>
   <script src="/static/js/ledger.js?v=1.8.0"></script>
-  <script src="/static/js/app.js?v=1.8.1"></script>
+  <script src="/static/js/app.js?v=1.9.0"></script>
 <script src="/static/js/storage.js?v=1.8.0"></script></body>
 </html>
