@@ -1,0 +1,288 @@
+const quantResearch = (() => {
+  const TARGETS = {
+    open_1d: "下一交易日开盘",
+    close_1d: "下一交易日收盘",
+    close_3d: "第三个交易日收盘",
+    high_1d: "下一交易日最高",
+    low_1d: "下一交易日最低",
+  };
+  const MODELS = {
+    persistence: "沿用收盘价（基准）",
+    momentum: "短期动量",
+    mean_reversion: "均值回归",
+    ridge: "岭回归",
+    knn: "近邻模型",
+    median_trees: "分位数树",
+  };
+  const GROUPS = {
+    near_low_rising_ma_low_volume: "近五日低点＋均线上升＋缩量",
+    near_low_rising_ma_other_volume: "近五日低点＋均线上升＋其余量能",
+    near_low_no_rising_ma: "近五日低点＋均线未上升",
+    outside_near_low: "其他位置",
+  };
+  const FILES = {
+    development: "development.json",
+    final: "final.json",
+    receipt: "final-opened.json",
+  };
+  const IDENTITY = ["protocol", "cohort", "archive_sha256", "manifest_sha256", "code_sha256"];
+  const MAX_FILE_BYTES = 12 * 1024 * 1024;
+  const byId = (id) => document.getElementById(id);
+  const number = new Intl.NumberFormat("zh-CN");
+  const count = (n) => Number.isSafeInteger(n) && n >= 0 ? number.format(n) : "—";
+  const decimal = (n, precision = 4) => Number.isFinite(n) ? n.toFixed(precision) : "—";
+  const percent = (n) => Number.isFinite(n) ? (100 * n).toFixed(2) + "%" : "—";
+  const points = (n) => Number.isFinite(n) ? (100 * n).toFixed(2) : "—";
+  const validDate = (d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d);
+  const range = (dates) => Array.isArray(dates) && dates.length === 2 && dates.every(validDate)
+    ? dates.join(" 至 ") : "—";
+
+  let result;
+  let request = 0;
+  let loading = false;
+
+  function cell(parent, tag, content) {
+    const node = document.createElement(tag);
+    node.textContent = content;
+    parent.append(node);
+    return node;
+  }
+
+  function table(id, headings, rows) {
+    const data = byId(id);
+    data.replaceChildren();
+    const head = data.createTHead().insertRow();
+    headings.forEach((value) => { cell(head, "th", value).scope = "col"; });
+    const body = data.createTBody();
+    for (const [label, ...values] of rows) {
+      const row = body.insertRow();
+      cell(row, "th", label).scope = "row";
+      values.forEach((value) => cell(row, "td", value));
+    }
+  }
+
+  async function checkResults(raw) {
+    const { development, final, receipt } = raw;
+    const dev = JSON.parse(development);
+    const coverage = dev?.coverage;
+    const targets = Object.keys(TARGETS).filter((key) => dev?.targets?.[key]?.development?.persistence);
+    if (dev?.protocol !== "v110-daily-pilot-1" || dev.research_only !== true || !targets.length ||
+        !Array.isArray(coverage?.eligible_codes) || !coverage.coverage_by_symbol ||
+        !validDate(coverage.calendar_first) || !validDate(coverage.calendar_last) ||
+        !Array.isArray(dev.development_folds) || !dev.development_folds.length) {
+      throw new Error("开发期结果格式无效，请选择量化研究工具生成的 development.json。");
+    }
+    if (final === undefined && receipt === undefined) return { dev, targets };
+    if (typeof final !== "string" || typeof receipt !== "string") {
+      throw new Error("查看独立终测时，请同时选择 development.json、final.json 和 final-opened.json。");
+    }
+    const test = JSON.parse(final);
+    const seal = JSON.parse(receipt);
+    if (!test?.research_only || !test.targets || !Array.isArray(test.event_study?.holdout) ||
+        !Array.isArray(test.event_study?.holdout_same_day_comparison) ||
+        range(test.fold?.test) === "—" ||
+        IDENTITY.some((key) => typeof dev[key] !== "string" || test[key] !== dev[key] || seal?.[key] !== dev[key])) {
+      throw new Error("终测、收据和开发结果的研究标识不一致。");
+    }
+    const bytes = new TextEncoder().encode(development);
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    const hash = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    if (hash !== seal.development_sha256) {
+      throw new Error("开发结果与终测收据的校验值不一致，请使用同一批原始结果文件。");
+    }
+    return { dev, test, targets };
+  }
+
+  function renderFacts(coverage) {
+    const cards = byId("researchFacts");
+    cards.replaceChildren();
+    const symbols = coverage.eligible_codes;
+    const tradingDays = coverage.calendar_sessions;
+    const availableBars = symbols.reduce((sum, code) => {
+      const n = coverage.coverage_by_symbol[code]?.positive_volume;
+      return sum + (Number.isSafeInteger(n) && n >= 0 ? n : 0);
+    }, 0);
+    const expectedBars = tradingDays * symbols.length;
+    const facts = [
+      ["日线日期", range([coverage.calendar_first, coverage.calendar_last])],
+      ["纳入股票 / 登记编号", count(symbols.length) + " / " + count(coverage.registered_codes)],
+      ["有效股票日线 / 样本覆盖", count(availableBars) + " / " + percent(expectedBars > 0 ? availableBars / expectedBars : null)],
+      ["归档日线（含指数与预热期）", count(coverage.archive_bars)],
+    ];
+    for (const [label, value] of facts) {
+      const card = document.createElement("div");
+      cell(card, "dt", label);
+      cell(card, "dd", value);
+      cards.append(card);
+    }
+  }
+
+  function renderModels() {
+    const { dev, test } = result;
+    const target = byId("researchTarget").value;
+    const threshold = byId("researchThreshold").value;
+    const stage = byId("researchStage");
+    const final = test?.targets?.[target]?.metrics;
+    stage.options[0].disabled = !final;
+    if (!final) stage.value = "development";
+    const independent = stage.value === "final";
+    const research = dev.targets[target];
+    const baseline = (independent ? final : research.development)?.persistence;
+    const metrics = independent ? final : research.development;
+    const selected = research.selected_pre_holdout;
+    const intervals = dev.development_folds;
+    const trials = independent ? test.targets[target].trials : research.trials;
+    byId("researchRange").textContent = independent
+      ? "独立终测 " + range(test.fold.test) + " · 比较基准与开发期选定模型"
+      : "开发期 " + range([intervals[0]?.test?.[0], intervals.at(-1)?.test?.[1]]) +
+        " · " + count(intervals.length) + " 个前推窗口";
+    const rank = Object.keys(MODELS).filter((key) => metrics?.[key]?.predictions > 0);
+    rank.sort((a, b) => metrics[a].mae_yuan - metrics[b].mae_yuan);
+    const rows = rank.map((model) => {
+      const m = metrics[model];
+      return [
+        MODELS[model] + (model === selected && model !== "persistence" ? "（开发期选定）" : ""),
+        count(m.predictions), count(m.valid_days), percent(m.predictable_fraction),
+        decimal(m.mae_yuan), decimal(m.rmse_yuan), percent(m.skill),
+        percent(m.hit_yuan?.[threshold]), percent(m.interval_coverage), decimal(m.mean_width_yuan),
+        percent(m.direction_accuracy), decimal(m.brier_three_class),
+      ];
+    });
+    table("researchModels",
+      ["模型", "样本", "交易日", "可评估覆盖", "MAE（元）", "RMSE（元）", "较基准改善",
+        "≤ " + threshold + " 元", "区间覆盖", "均宽（元）", "方向准确率", "Brier"], rows);
+    const comparison = byId("researchComparison");
+    const chosen = metrics?.[selected];
+    if (!rank.length) {
+      comparison.textContent = "该评估阶段没有可评分样本。";
+    } else if (selected === "persistence" && baseline) {
+      comparison.textContent = "开发期选择保留收盘价不变基准。此阶段基准平均误差 " +
+        decimal(baseline.mae_yuan) + " 元。";
+    } else if (chosen && baseline && Object.hasOwn(MODELS, selected)) {
+      comparison.textContent = MODELS[selected] + "平均误差 " + decimal(chosen.mae_yuan) + " 元，基准为 " +
+        decimal(baseline.mae_yuan) + " 元。误差在 " + threshold + " 元内的比例为 " +
+        percent(chosen.hit_yuan?.[threshold]) + "，基准为 " + percent(baseline.hit_yuan?.[threshold]) + "。";
+    } else {
+      comparison.textContent = "";
+    }
+    const notable = new Set(["persistence", selected]);
+    const windows = Array.isArray(trials) ? trials.filter((row) =>
+      notable.has(row?.model) && Object.hasOwn(MODELS, row?.model)) : [];
+    table("researchWindows", ["模型 / 测试窗口", "样本", "MAE（元）", "区间均宽（元）", "方向准确率"],
+      windows.map((row) => [MODELS[row.model] + " · " + range(row.dates?.test), count(row.test),
+        decimal(row.metrics?.mae_yuan), decimal(row.metrics?.mean_width_yuan), percent(row.metrics?.direction_accuracy)]));
+    byId("researchWindowDetails").hidden = !windows.length;
+    byId("researchWindowDetails").open = false;
+
+    const regime = rank.flatMap((model) => {
+      const grouped = metrics[model].market_context || {};
+      return ["other_market_volatility", "high_market_volatility"].map((key) => {
+        const part = grouped[key];
+        const description = key === "high_market_volatility" ? "高波动" : "其他波动";
+        return [MODELS[model] + " · " + description, count(part?.predictions ?? 0),
+          decimal(part?.mae_yuan), percent(part?.interval_coverage), decimal(part?.mean_width_yuan)];
+      });
+    });
+    table("researchRegime", ["模型 / 市场环境", "样本", "MAE（元）", "区间覆盖", "均宽（元）"], regime);
+    byId("researchRegimeDetails").hidden = !regime.length;
+    byId("researchRegimeDetails").open = false;
+  }
+
+  function renderEvents() {
+    const horizon = Number(byId("researchHorizon").value);
+    const events = result.test?.event_study;
+    byId("researchHorizon").disabled = !events;
+    const note = byId("researchEventsNote");
+    const rows = events?.holdout.filter((event) => event?.days_ahead === horizon && Object.hasOwn(GROUPS, event.group)) || [];
+    const pair = events?.holdout_same_day_comparison.find((event) => event?.days_ahead === horizon);
+    if (!events) {
+      note.textContent = "打开独立终测结果后可看触价研究。";
+    } else if (!pair?.matched_signal_days) {
+      note.textContent = "该期限没有足够的同日对照样本。";
+    } else {
+      const confidence = pair.block_ci_95;
+      const limits = Array.isArray(confidence) && confidence.length === 2 && confidence.every(Number.isFinite);
+      note.textContent = "缩量组与其他量能组在 " + count(pair.matched_signal_days) + " 个同日比较。" +
+        "+1% 触价率差为 " + points(pair.mean_same_day_difference) + " 个百分点。" +
+        (limits ? "95% 区间为 " + points(confidence[0]) + " 至 " + points(confidence[1]) + " 个百分点。" : "") +
+        (limits && confidence[0] <= 0 && confidence[1] >= 0 ? "现有证据无法确定缩量提高触价率。" : "");
+    }
+    table("researchEvents", ["股票分组", "有效样本", "信号日", "触及 +1%", "触及 +2%", "下行波动 P10"],
+      rows.map((row) => [GROUPS[row.group], count(row.valid), count(row.independent_dates),
+        percent(row.touch_plus_1pct), percent(row.touch_plus_2pct), percent(row.p10_adverse_excursion)]));
+  }
+
+  function render(source) {
+    const target = byId("researchTarget");
+    target.replaceChildren(...result.targets.map((key) => new Option(TARGETS[key], key)));
+    byId("researchStage").value = result.test ? "final" : "development";
+    byId("researchSource").textContent = source;
+    byId("researchResults").hidden = false;
+    renderFacts(result.dev.coverage);
+    renderModels();
+    renderEvents();
+  }
+
+  async function load(read, source) {
+    const run = ++request;
+    loading = true;
+    byId("researchStatus").textContent = "正在读取和核对研究结果…";
+    try {
+      const next = await checkResults(await read());
+      if (run !== request) return;
+      result = next;
+      render(source);
+      byId("researchStatus").textContent = "";
+    } catch (error) {
+      if (run !== request) return;
+      byId("researchStatus").textContent = error instanceof SyntaxError
+        ? "JSON 文件有误，请选用完整的原始研究结果。" : (error?.message || "读取研究结果失败。");
+      if (!result) byId("researchSource").textContent = "研究结果未载入";
+    } finally {
+      if (run === request) {
+        loading = false;
+        byId("researchReset").hidden = source === "内置日线样本" && !byId("researchStatus").textContent;
+      }
+    }
+  }
+
+  function loadBuiltIn() {
+    return load(async () => Object.fromEntries(await Promise.all(
+      Object.keys(FILES).map(async (key) => {
+        const response = await fetch("/api/quant-research/" + key);
+        if (!response.ok) throw new Error("内置结果读取失败。请恢复内置结果重试，或打开本地结果。");
+        return [key, await response.text()];
+      })
+    )), "内置日线样本");
+  }
+
+  const input = byId("researchImport");
+  input.title = "可单选 development.json，也可同时选开发结果、终测和终测收据";
+  input.addEventListener("change", () => {
+    const chosen = Array.from(input.files);
+    input.value = "";
+    if (!chosen.length) return;
+    load(async () => {
+      const find = (name) => chosen.find((file) => file.name === name);
+      if (!(chosen.length === 1 && find(FILES.development)) &&
+          !(chosen.length === 3 && Object.values(FILES).every(find))) {
+        throw new Error("请选择 development.json，或同时选择它、final.json 和 final-opened.json。");
+      }
+      const entries = [];
+      for (const [key, name] of Object.entries(FILES)) {
+        const file = find(name);
+        if (!file) continue;
+        if (file.size > MAX_FILE_BYTES) throw new Error("文件超过 12 MB，请打开研究工具导出的汇总结果。");
+        entries.push([key, await file.text()]);
+      }
+      return Object.fromEntries(entries);
+    }, "本地研究结果");
+  });
+
+  ["researchTarget", "researchStage", "researchThreshold"].forEach((id) =>
+    byId(id).addEventListener("change", renderModels));
+  byId("researchHorizon").addEventListener("change", renderEvents);
+  byId("researchReset").addEventListener("click", loadBuiltIn);
+
+  return { open: () => { if (!result && !loading) loadBuiltIn(); } };
+})();

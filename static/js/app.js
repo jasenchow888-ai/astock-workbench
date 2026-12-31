@@ -35,6 +35,7 @@ const PAGE_TITLES = {
   chart: "看图与盘中盯盘",
   journal: "操盘日记（实盘 / 模拟盘）",
   settings: "设置与 AI 引擎",
+  research: "量化研究中心",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -280,6 +281,7 @@ function switchPage(page) {
   }
   if (page === "journal") loadJournalPage();
   if (page === "settings") loadSettingsPage();
+  if (page === "research") quantResearch.open();
 }
 
 window.switchPage = switchPage;

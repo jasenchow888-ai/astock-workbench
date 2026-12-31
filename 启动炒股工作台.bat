@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title A-Stock Workbench v1.9.0
+title A-Stock Workbench v1.10.0
 set PYCMD=
 python -c "import sys" >nul 2>&1 && set PYCMD=python
 if "%PYCMD%"=="" (py -3 -c "import sys" >nul 2>&1 && set PYCMD=py -3)

@@ -3,9 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.9.4</title>
+  <title>A股一体化选股与盯盘工作台 v1.10.0</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.9.4" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.10.0" />
+  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.0" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +17,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.9.4 智能量化整合版</div>
+        <div class="brand-sub">v1.10.0 · 量化研究中心版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -35,6 +36,10 @@
         <button id="nav-journal" class="nav-item" data-page="journal">
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <span>操盘日记</span>
+        </button>
+        <button id="nav-research" class="nav-item" data-page="research" aria-label="量化研究中心" title="量化研究中心">
+          <span class="research-nav-icon" aria-hidden="true">▥</span>
+          <span>量化研究中心</span>
         </button>
         <button id="nav-operations" class="nav-item" data-page="operations"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行与操作日志</button>
         <button id="nav-settings" class="nav-item" data-page="settings">
@@ -746,7 +751,96 @@
           </div>
         </section>
 
-        <!-- ==================== 5. 设置与 AI 中心 ==================== -->
+        <section id="page-research" class="page-view" aria-label="量化研究中心">
+          <div class="card research-head">
+            <div class="card-head research-toolbar">
+              <div>
+                <h2 class="card-title">日线模型研究</h2>
+                <p id="researchSource" class="muted">正在加载内置研究结果…</p>
+              </div>
+              <div class="research-actions">
+                <label class="btn research-upload">
+                  <input id="researchImport" type="file" accept=".json,application/json" multiple>
+                  打开本地结果
+                </label>
+                <button id="researchReset" type="button" class="btn" hidden>恢复内置结果</button>
+                <a class="btn" href="/api/quant-research/report">下载内置验收报告</a>
+              </div>
+            </div>
+            <p class="research-notice">仅供研究。价格预测、区间覆盖和触价频率分别统计，页面不生成交易信号。</p>
+            <p id="researchStatus" class="muted" role="status"></p>
+          </div>
+          <div id="researchResults" hidden>
+            <dl class="research-facts" id="researchFacts"></dl>
+            <div class="card">
+              <div class="card-head research-toolbar">
+                <h3 class="card-title">模型对照</h3>
+                <div class="research-actions">
+                  <label>预测目标 <select id="researchTarget"></select></label>
+                  <label>评估阶段
+                    <select id="researchStage">
+                      <option value="final">独立终测</option>
+                      <option value="development">开发期</option>
+                    </select>
+                  </label>
+                  <label>绝对误差上限
+                    <select id="researchThreshold">
+                      <option value="0.01">0.01 元</option>
+                      <option value="0.03">0.03 元</option>
+                      <option value="0.05">0.05 元</option>
+                      <option value="0.10">0.10 元</option>
+                      <option value="0.15">0.15 元</option>
+                      <option value="0.30">0.30 元</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <p id="researchRange" class="muted"></p>
+              <p id="researchComparison" class="research-notice"></p>
+              <div class="table-wrap" tabindex="0" aria-label="模型对照数据">
+                <table id="researchModels"></table>
+              </div>
+              <details id="researchWindowDetails">
+                <summary>查看各窗口结果</summary>
+                <div class="table-wrap" tabindex="0" aria-label="各窗口误差">
+                  <table id="researchWindows"></table>
+                </div>
+              </details>
+              <details id="researchRegimeDetails">
+                <summary>按市场波动分组</summary>
+                <div class="table-wrap" tabindex="0" aria-label="市场波动分组数据">
+                  <table id="researchRegime"></table>
+                </div>
+              </details>
+              <details>
+                <summary>指标怎么看</summary>
+                <p>MAE 是平均绝对价格误差，越低越好。区间覆盖率需要与区间宽度一起看。误差内比例按所选的价格上限统计。</p>
+                <p>收盘价不变基准用信号日收盘价预测。开盘模型比较未复权原始价格。交易所除权参考价及历史分钟行情未纳入内置研究。</p>
+              </details>
+            </div>
+            <div class="card">
+              <div class="card-head research-toolbar">
+                <h3 class="card-title">五日低点回踩研究</h3>
+                <div class="research-actions">
+                  <label>观察期限
+                    <select id="researchHorizon">
+                      <option value="1">未来 1 个交易日</option>
+                      <option value="2">未来 2 个交易日</option>
+                      <option value="3" selected>未来 3 个交易日</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+              <p class="muted">统计信号之后的日线高低价。触及目标只表示行情到达该价位。</p>
+              <p id="researchEventsNote" class="research-notice"></p>
+              <div class="table-wrap" tabindex="0" aria-label="五日低点研究数据">
+                <table id="researchEvents"></table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== 运行与操作日志 ==================== -->
         <section id="page-operations" class="page-view">
           <div class="card">
             <div class="card-head"><h2 class="card-title">运行状态</h2><a id="downloadDiagnostics" class="btn btn-primary" href="/api/diagnostics">导出当天脱敏诊断</a> <a class="btn" id="downloadResearch" href="/api/reports/daily/export">导出脱敏预测复盘</a></div>
@@ -1206,6 +1300,7 @@
   <script src="/static/js/coach.js?v=1.9.4"></script>
   <script src="/static/js/trajectory.js?v=1.9.4"></script>
   <script src="/static/js/ledger.js?v=1.9.4"></script>
-  <script src="/static/js/app.js?v=1.9.4"></script>
+  <script src="/static/js/quant_research.js?v=1.10.0"></script>
+  <script src="/static/js/app.js?v=1.10.0"></script>
 <script src="/static/js/storage.js?v=1.9.4"></script></body>
 </html>
