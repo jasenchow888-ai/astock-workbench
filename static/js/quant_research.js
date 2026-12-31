@@ -162,6 +162,10 @@ const quantResearch = (() => {
       comparison.textContent = MODELS[selected] + "平均误差 " + decimal(chosen.mae_yuan) + " 元，基准为 " +
         decimal(baseline.mae_yuan) + " 元。误差在 " + threshold + " 元内的比例为 " +
         percent(chosen.hit_yuan?.[threshold]) + "，基准为 " + percent(baseline.hit_yuan?.[threshold]) + "。";
+      if (Number.isFinite(chosen.hit_yuan?.[threshold]) && Number.isFinite(baseline.hit_yuan?.[threshold]) && chosen.hit_yuan[threshold] < baseline.hit_yuan[threshold]) {
+        comparison.textContent += " 在所选误差门槛下模型命中率低于基准；平均误差改善不代表每笔更准。";
+      }
+      comparison.textContent += " 预测精度、区间覆盖与实际扣费交易收益分别评价。";
     } else {
       comparison.textContent = "";
     }

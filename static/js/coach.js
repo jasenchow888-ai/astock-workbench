@@ -69,16 +69,16 @@ const chartCoach=(()=>{
    const ctBanner=(v.red_countertrend||v.plan_status==="COUNTERTREND_OBSERVED"||v.formal_allowed===false)
      ?`<div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;font-size:12px;">⚠ ${esc(v.formal_block_reason||"正式策略受限（仅作观察，不占正式额度与资金）")}</div>`:"";
    el("planCard").innerHTML=`<b>${held?"持仓管理":"实时交易计划 · V1"}　${v.code}</b>
-   <div class="muted">腾讯轮询 · ${esc(v.source_time||"时间未知")} · ${fmt(v.age,1)} 秒 ${v.fresh?"":"（旧值或缺失）"}</div>
-   最新 ${fmt(v.price)} · 卖一 ${fmt(v.ask)} · 买一 ${fmt(v.bid)}<br>
+   <div class="muted">${v.fresh?"行情已确认":"行情非实时 / 待核"} · ${esc(v.source_time||"时间未知")}</div>
+   <div class="plan-card-quote"><div>最新<b>${fmt(v.price)}</b></div><div>卖一<b>${fmt(v.ask)}</b></div><div>买一<b>${fmt(v.bid)}</b></div></div>
    ${ctBanner}
    ${held||entry}
    <div>本地估计现金余 ${fmt(v.cash)} 元 · 占位 ${fmt(v.reserved)} 元<br>预算 ${v.budget} 元 · 最低净比 ${v.min_rr}</div>
-   <b>${held?"加买":"正式入场"} ${v.formal_shares||0} 股 · ${v.plan_status||labels[v.phase]}${v.plan_version?` · 计划版本 ${v.plan_version}`:""}</b>
+   <b>${held?"加买":"正式入场"} ${v.formal_shares||0} 股 · ${({COUNTERTREND_OBSERVED:"红灯逆势观察",REVERIFY_REQUIRED:"需重新核验",READY:"已终审",VOID:"已作废"})[v.plan_status]||labels[v.phase]||"待核"}${v.plan_version?` · 计划版本 ${v.plan_version}`:""}</b>
    <details id="planWhyBlocked" ${openWhy?"open":""} ontoggle="window._coachOpenWhy=this.open"><summary>为什么不能入场</summary>${esc(blocks)}<p>盘中观察以当日低点暂算。正式候选另按已完成分钟低点、指数、公告、账户及额度终审。新仓 T+1，跳空、跌停可能超预算。</p>${a?`上次终审记录 · ${esc(a.status)} · ${esc(a.created_at)}，${a.shares} 股，最迟 ${esc(a.payload.expires)} 失效。仅供复盘。`:""}</details>
    ${p?.eligible?'<button class="btn btn-sm" onclick="chartCoach.fill()">加载到计算器</button>':""}
    <button class="btn btn-sm" onclick="chartCoach.highlight()">显示 / 隐藏结构线</button>
-   <div class="muted">${esc(v.plan_id)} · 快照 ${v.snapshot_id}</div>
+   <details class="plan-card-tech" id="planTech" ${el("planTech")?.open?"open":""}><summary>行情与快照诊断</summary>行情年龄 ${fmt(v.age,1)} 秒 · ${esc(v.source_time||"未知")}<br>计划 ${esc(v.plan_id)}<br>快照 ${esc(v.snapshot_id)}</details>
    ${v.cash_trust?`<div>资金可信度：${esc(v.cash_trust.label)}</div>`:""}
    ${v.portfolio?.warnings?.length?`<div>组合提示：${esc(v.portfolio.warnings.join("；"))}</div>`:""}
    ${v.exit_plan?`<div>FIFO 可卖 ${v.exit_plan.sellable} · 锁定 ${v.exit_plan.locked}${v.exit_plan.split_more_expensive?" · 分批费用高于整笔":""}</div>`:""}

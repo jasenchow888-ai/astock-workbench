@@ -622,7 +622,7 @@ def get_stock_rolling_summary(code: str, trade_date: str) -> dict:
         ]
     latest_by_h: dict[int, dict] = {}
     latest_by_family = {}
-    for r in rows:
+    for r in sorted(rows, key=lambda x: x["run_mode"] != "live"):
         h = int(r["horizon_min"])
         by_horizon = latest_by_family.setdefault(r["model_family"], {})
         by_horizon.setdefault(h, r)

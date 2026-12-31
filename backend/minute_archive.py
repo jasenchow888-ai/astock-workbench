@@ -532,6 +532,7 @@ def day_completeness(
     bars = get_bars(code, trade_date, "minute_ohlc")
     complete_set = {b["time"] for b in bars if b["complete"]}
     complete_n = len(complete_set)
+    regular_complete_n = len(complete_set.intersection(_TRADING_MINUTES_240))
     incomplete_n = len(bars) - complete_n
     missing_all = [t for t in _TRADING_MINUTES_240 if t not in complete_set]
     expected_win = (
@@ -567,9 +568,11 @@ def day_completeness(
         "future_bars_excluded": future_excluded,
         "complete_bars": complete_n,
         "incomplete_bars": incomplete_n,
-        "missing_bars": max(0, 240 - complete_n),
-        "completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
-        "full_day_completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
+        "regular_complete_bars": regular_complete_n,
+        "extra_complete_bars": complete_n - regular_complete_n,
+        "missing_bars": 240 - regular_complete_n,
+        "completeness_pct": round(100.0 * regular_complete_n / 240.0, 1),
+        "full_day_completeness_pct": round(100.0 * regular_complete_n / 240.0, 1),
         "expected_window": f"{st_hhmm}~{effective_end}" if expected_win else "尚未开始",
         "expected_bars": len(expected_win),
         "expected_complete_bars": exp_complete,

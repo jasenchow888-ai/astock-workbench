@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.10.0</title>
+  <title>A股一体化选股与盯盘工作台 v1.10.1</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.10.0" />
-  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.0" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.10.1" />
+  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.1" />
 </head>
 <body>
   <div class="app-shell">
@@ -17,7 +17,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">v1.10.0 · 量化研究中心版</div>
+        <div class="brand-sub">v1.10.1 · 盯盘与风险完善版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -132,8 +132,8 @@
                   <input id="chkDiscPushLive" type="checkbox" disabled />
                   <span>动态正式推手机</span>
                 </label>
-                <button id="btnDiscRunOnce" class="btn btn-sm" type="button" disabled>立即扫一轮</button>
-                <button class="btn btn-sm" type="button" onclick="openDynamicCandidatesTab()">查看动态候选</button>
+                <button id="btnDiscRunOnce" class="btn btn-sm" type="button" disabled>立即扫描可达池</button>
+                <button class="btn btn-sm" type="button" id="discCandidateBtn" onclick="openDynamicCandidatesTab()">动态候选（待核）</button>
               </div>
             </div>
             <div id="discSubLine" style="margin-top:5px;font-size:12px;color:var(--text-sub)">
@@ -348,6 +348,15 @@
                 </label>
                 <button id="btnBatchRiskScan" class="btn btn-sm">刷新 30 天公告排雷</button>
               </div>
+              <details class="pullback-research-controls" style="width:100%">
+                <summary>V1 五日低点回踩研究筛选（仅结果观察，不改策略准入）</summary>
+                <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:8px">
+                  <label><input id="chkV1ResearchFilter" type="checkbox" /> 仅看近前五日低点且均线上升</label>
+                  <label>距离上限 (%) <input id="v1ResearchBand" type="number" value="2" min="0" max="10" step="0.5" style="width:72px" /></label>
+                  <label>向上均线 <select id="v1ResearchMA"><option value="5">MA5 灰</option><option value="10">MA10 紫</option><option value="20" selected>MA20 黄</option></select></label>
+                </div>
+                <p id="v1ResearchSummary" class="muted" style="font-size:12px">按已确认收盘数据、前五日最低价与三日均线变化计算；不代表企稳或未来反弹概率。</p>
+              </details>
               <div id="scanRejectBox" class="muted" style="font-size:12px;margin-top:8px"></div>
             </div>
             <div class="table-wrap">
@@ -384,8 +393,9 @@
                   <button class="watch-tab" data-wtab="holding">持仓中</button>
                   <button class="watch-tab" data-wtab="all">全部</button>
                 </div>
-                <div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;gap:6px">
-                  <button id="btnCheckIntradayNow" class="btn btn-sm" style="flex:1">立即巡检一次</button>
+                <div id="watchMonitorState" class="watch-monitor-state muted">巡检状态待核</div>
+                <div style="padding:8px 10px;border-bottom:1px solid var(--border);display:flex;gap:6px;flex-wrap:wrap">
+                  <button id="btnCheckIntradayNow" class="btn btn-sm" style="flex:1" title="仅巡检重点盯盘与实盘持仓；全市场动态发现另有独立扫描">巡检星标/持仓</button>
                   <button id="btnToggleMonitorChart" class="btn btn-sm btn-primary">开启盯盘</button>
                 </div>
                 <div id="watchListContainer" class="watch-list"></div>
@@ -400,7 +410,7 @@
 
                 <!-- 3 个一键场景按钮 -->
                 <div class="aq-scenes">
-                  <button type="button" class="aq-scene-btn" data-scene="work" title="仅开钉钉/已配手机通道，关闭电脑弹窗与语音">上班摸鱼</button>
+                  <button type="button" class="aq-scene-btn" data-scene="work" title="仅开钉钉/已配手机通道，关闭电脑弹窗与语音">工作模式</button>
                   <button type="button" class="aq-scene-btn" data-scene="home" title="开启电脑桌面弹窗 + 语音播报(TTS)">在家盯盘</button>
                   <button type="button" class="aq-scene-btn" data-scene="away" title="仅开已配置的手机推送（QQ邮箱/飞书/钉钉），关闭电脑弹窗与语音">外出模式</button>
                 </div>
@@ -440,6 +450,7 @@
             </div>
 
             <!-- 中栏：券商头部行情 + 体检灯 + 多周期 K线/分时 + 实时五档与成交明细 -->
+            <div class="chart-main-col">
             <div class="card" style="margin-bottom:0">
               <div class="card-head" style="margin-bottom:8px;flex-wrap:wrap">
                 <div>
@@ -530,8 +541,34 @@
               </div>
             </div>
 
+          <!-- 下方全宽三标签研究与教学区（Chapter 11 & 12：消除狭小嵌套滚动条） -->
+          <div class="chart-bottom-dock" id="chartBottomDock">
+            <div class="dock-tabs" role="tablist">
+              <button type="button" class="dock-tab active" data-dock-tab="forecast" onclick="switchChartBottomTab('forecast')">走势推演</button>
+              <button type="button" class="dock-tab" data-dock-tab="coach" onclick="switchChartBottomTab('coach')">看图教练</button>
+              <button type="button" class="dock-tab" data-dock-tab="verify" onclick="switchChartBottomTab('verify')">核验与排行榜</button>
+            </div>
+            <div id="dockPaneForecast" class="dock-pane active">
+              <details id="trajectoryBox" class="coach-box" open>
+                <summary id="trajectoryTitle">智能走势推演 · V0/V1/V2 · 1/3/5/15/30分滚动预测（v1.9.4）</summary>
+                <div id="trajectoryBody" class="muted" style="margin-top:8px">选择股票后可查看真实走势与预测轨迹对比图、盘前 V0 / 竞价 V1 / 午盘 V2 及短周期滚动预测。</div>
+              </details>
+            </div>
+            <div id="dockPaneCoach" class="dock-pane">
+              <details id="coach" class="coach-box" open>
+                <summary id="coachTitle">看图教练 · 等待选股</summary>
+                <div id="coachBody" style="margin-top:8px"></div>
+              </details>
+            </div>
+            <div id="dockPaneVerify" class="dock-pane">
+              <div id="verifyLeaderboardBody" class="muted">选择股票后加载今日十节点核验、1/3/5/15/30 分钟核验及 5/10/20/60 日长期模型排行榜...</div>
+            </div>
+          </div>
+            </div>
+
             <!-- 右栏：实时联动仓位与盈亏比计算器 -->
             <div class="calc-panel">
+              <div class="decision-tabs" role="group" aria-label="右侧工作区"><button class="btn btn-sm" data-right-tab="plan">交易计划</button><button class="btn btn-sm" data-right-tab="calc">仓位试算</button><button class="btn btn-sm" data-right-tab="holding">持仓试算</button></div>
               <section id="planCard" class="coach-box">实时交易计划 · 等待选股</section>
               <details id="manualCalcDetails" open><summary style="cursor:pointer;margin-bottom:10px">手动试算 · 不会更改实际持仓</summary>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap">
@@ -549,9 +586,10 @@
                 <span>⏱ 早盘 9:30~9:55 假突破较多，建议观察 15~30 分钟企稳后再决定是否出手。</span>
               </div>
 
+              <div id="planReminderState" class="plan-reminder-state muted" aria-live="polite">提醒状态待核</div>
               <div id="planOrigin" class="muted" style="font-size:12px;line-height:1.6"></div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0">
-                <button class="btn btn-sm" id="saveStarPlan">保存为星标计划</button>
+                <button class="btn btn-sm" id="saveStarPlan">保存并启用星标提醒</button>
                 <button class="btn btn-sm" id="updatePosition" hidden>更新该笔持仓风控</button>
               </div>
               <div id="calcVerdictBox" class="verdict-box ok">
@@ -575,7 +613,7 @@
 
               <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
                 <div class="field">
-                  <label>计划预算上限 (元) <span class="tip" data-tip="按盘中硬止损（含买卖双方费用）校验的计划风险预算；遇到极端跳空、跌停或无法成交时，实际亏损仍可能超出此预算。">?</span></label>
+                  <label>计划最大亏损 (元) <span class="tip" data-tip="按盘中硬止损（含买卖双方费用）校验的计划风险预算；遇到极端跳空、跌停或无法成交时，实际亏损仍可能超出此预算。">?</span></label>
                   <input id="calcMaxRisk" type="number" step="10" min="0" />
                 </div>
                 <div class="field">
@@ -636,32 +674,18 @@
                 </div>
                 <button id="btnAiCritiquePlan" class="btn" style="width:100%">让 AI 给这笔计划挑刺</button>
               </div></details>
+              <section id="holdingPreview" hidden>
+                <h3>持仓风险对照</h3>
+                <p class="muted">仅模拟新增批次，不修改原持仓、保护价或提醒。价格下跌本身不构成加仓信号。</p>
+                <div class="field"><label>模拟新增股数</label><input id="addQty" type="number" step="100" min="100" value="100" /></div>
+                <div class="field"><label>模拟新增价格（元）</label><input id="addPrice" type="number" step="0.01" min="0.01" /></div>
+                <div class="field"><label>新增批次硬保护价（元）</label><input id="addHard" type="number" step="0.01" min="0.01" /></div>
+                <button id="btnAddPreview" class="btn btn-sm btn-primary" type="button">计算前后风险</button>
+                <div id="addPreviewResult" aria-live="polite" class="muted" style="margin-top:10px">选择股票后试算。</div>
+              </section>
             </div>
           </div>
 
-          <!-- 下方全宽三标签研究与教学区（Chapter 11 & 12：消除狭小嵌套滚动条） -->
-          <div class="chart-bottom-dock" id="chartBottomDock">
-            <div class="dock-tabs" role="tablist">
-              <button type="button" class="dock-tab active" data-dock-tab="forecast" onclick="switchChartBottomTab('forecast')">📈 智能走势推演（可视化走势图 + 1/3/5/15/30分滚动）</button>
-              <button type="button" class="dock-tab" data-dock-tab="coach" onclick="switchChartBottomTab('coach')">🧭 看图教练（形态解读 · 依据与反例）</button>
-              <button type="button" class="dock-tab" data-dock-tab="verify" onclick="switchChartBottomTab('verify')">📊 预测核验与长期模型排行榜</button>
-            </div>
-            <div id="dockPaneForecast" class="dock-pane active">
-              <details id="trajectoryBox" class="coach-box" open>
-                <summary id="trajectoryTitle">智能走势推演 · V0/V1/V2 · 1/3/5/15/30分滚动预测（v1.9.4）</summary>
-                <div id="trajectoryBody" class="muted" style="margin-top:8px">选择股票后可查看真实走势与预测轨迹对比图、盘前 V0 / 竞价 V1 / 午盘 V2 及短周期滚动预测。</div>
-              </details>
-            </div>
-            <div id="dockPaneCoach" class="dock-pane">
-              <details id="coach" class="coach-box" open>
-                <summary id="coachTitle">看图教练 · 等待选股</summary>
-                <div id="coachBody" style="margin-top:8px"></div>
-              </details>
-            </div>
-            <div id="dockPaneVerify" class="dock-pane">
-              <div id="verifyLeaderboardBody" class="muted">选择股票后加载今日十节点核验、1/3/5/15/30 分钟核验及 5/10/20/60 日长期模型排行榜...</div>
-            </div>
-          </div>
         </section>
 
         <!-- ==================== 4. 操盘日记与晚间复盘（实盘 / 模拟盘双账本隔离） ==================== -->
@@ -1294,13 +1318,13 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.9.4"></script>
-  <script src="/static/js/forecast_chart.js?v=1.9.4-review2"></script>
-  <script src="/static/js/operations.js?v=1.9.4"></script>
-  <script src="/static/js/coach.js?v=1.9.4"></script>
-  <script src="/static/js/trajectory.js?v=1.9.4"></script>
-  <script src="/static/js/ledger.js?v=1.9.4"></script>
-  <script src="/static/js/quant_research.js?v=1.10.0"></script>
-  <script src="/static/js/app.js?v=1.10.0"></script>
-<script src="/static/js/storage.js?v=1.9.4"></script></body>
+  <script src="/static/js/chart.js?v=1.10.1"></script>
+  <script src="/static/js/forecast_chart.js?v=1.10.1"></script>
+  <script src="/static/js/operations.js?v=1.10.1"></script>
+  <script src="/static/js/coach.js?v=1.10.1"></script>
+  <script src="/static/js/trajectory.js?v=1.10.1"></script>
+  <script src="/static/js/ledger.js?v=1.10.1"></script>
+  <script src="/static/js/quant_research.js?v=1.10.1"></script>
+  <script src="/static/js/app.js?v=1.10.1"></script>
+<script src="/static/js/storage.js?v=1.10.1"></script></body>
 </html>

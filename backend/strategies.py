@@ -686,6 +686,37 @@ def calculate_position_plan(
     }
 
 
+def pullback_research_features(bars: list[dict]) -> dict | None:
+    """Descriptive V1 research overlay, never a formal gate or a probability.
+    Compare the signal close to the PREVIOUS five lows, keeping breaches separate;
+    the slope uses unrounded trailing means, with no future data.
+    """
+    if len(bars) < 23:
+        return None
+    data = bars[-23:]
+    try:
+        if len({b["date"] for b in data}) != len(data) or any(
+            x["date"] >= y["date"] for x, y in zip(data, data[1:])
+        ):
+            return None
+        closes = [float(b["close"]) for b in data]
+        lows = [float(b["low"]) for b in data[-6:-1]]
+        if any(not math.isfinite(x) or x <= 0 for x in closes + lows):
+            return None
+        low = min(lows)
+        slopes = {}
+        for n in (5, 10, 20):
+            current = sum(closes[-n:]) / n
+            previous = sum(closes[-n-3:-3]) / n
+            slopes[str(n)] = round((current / previous - 1) * 100, 5)
+        return {"date": data[-1]["date"], "prior_low5": low,
+                "distance_pct": round((closes[-1] / low - 1) * 100, 5),
+                "ma_slope_3d_pct": slopes,
+                "close_below_prior_low": closes[-1] < low}
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
 def compute_indicators(
     bars: list[dict],
     float_shares: float | None = None,
@@ -812,6 +843,7 @@ def compute_indicators(
         "ma10": ma10,
         "ma20": ma20,
         "ma60": ma60,
+        "pullback_research": pullback_research_features(bars),
         "ma20_bias_pct": ma20_bias_pct,
         "ma60_bias_pct": ma60_bias_pct,
         "vol20_pct": vol20_pct,
@@ -1325,6 +1357,8 @@ def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> 
                 "close": close,
                 "bar_date": ind["date"],
                 "confirmed_close": confirmed_bar(ind["date"],market,finalized.get(c),demo_flag),
+                # Research overlay is usable only on a verified close, never for formal entry.
+                "pullback_research": ind.get("pullback_research") if confirmed_bar(ind["date"],market,finalized.get(c),demo_flag) else None,
                 "chg_pct": ind["chg_pct"],
                 "turnover": real_turnover,
                 "amt20_yi": ind["amt20_yi"],

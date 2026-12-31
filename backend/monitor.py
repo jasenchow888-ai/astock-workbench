@@ -833,6 +833,9 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if state_dirty:
                 _save_delivery_state(today_str)
             MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+            MONITOR_STATE["last_check_stamp"] = now_dt.isoformat()
+            if not force:
+                MONITOR_STATE["last_auto_patrol_stamp"] = now_dt.isoformat()
             MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
             MONITOR_STATE["checked_count"] = 0
             MONITOR_STATE["quote_warnings"] = quote_warnings
@@ -1094,6 +1097,9 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
         MONITOR_STATE["snapshots"] = quotes
         MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+        MONITOR_STATE["last_check_stamp"] = now_dt.isoformat()
+        if not force:
+            MONITOR_STATE["last_auto_patrol_stamp"] = now_dt.isoformat()
         MONITOR_STATE["last_duration_ms"] = dur_ms
         MONITOR_STATE["checked_count"] = len(codes)
         MONITOR_STATE["quote_warnings"] = quote_warnings
@@ -1141,6 +1147,7 @@ def _start_monitor():
     MONITOR_STATE["generation"]=MONITOR_STATE.get("generation",0)+1
     _STOP_EVENT.clear()
     MONITOR_STATE["running"] = True
+    MONITOR_STATE.pop("last_auto_patrol_stamp", None)
 
     def _loop():
         while not _STOP_EVENT.is_set():
@@ -1178,5 +1185,25 @@ def stop_monitor() -> dict:
 
 
 def get_monitor_state() -> dict:
-    return dict(MONITOR_STATE, thread_alive=bool(_MONITOR_THREAD and _MONITOR_THREAD.is_alive()),
-                phone_confirmed=False)
+    now = now_beijing()
+    session = get_market_session_info(now)
+    alive = bool(_MONITOR_THREAD and _MONITOR_THREAD.is_alive())
+    age = None
+    try:
+        age = (now - dt.datetime.fromisoformat(MONITOR_STATE["last_auto_patrol_stamp"])).total_seconds()
+        if age < 0:
+            age = None
+    except (ValueError, KeyError, TypeError):
+        pass
+    if not MONITOR_STATE.get("running") or not alive:
+        health = "paused"
+    elif not session["is_open"]:
+        health = "idle_closed"
+    elif MONITOR_STATE.get("holding_protection_degraded") or MONITOR_STATE.get("quote_warnings"):
+        health = "degraded"
+    elif age is None or age > 120:
+        health = "waiting"
+    else:
+        health = "healthy"
+    return dict(MONITOR_STATE, thread_alive=alive, patrol_health=health,
+                last_auto_patrol_age_sec=age, session=session, phone_confirmed=False)
