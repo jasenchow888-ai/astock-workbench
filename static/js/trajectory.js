@@ -44,7 +44,7 @@ const trajectoryView = (() => {
   async function buildFeatureStore() {
     try {
       const r = await api("/api/v19/feature-store/build", { method: "POST", body: {} });
-      toast(r.started ? "已在后台启动全市场历史特征库增量构建（不阻塞持仓风控）" : "特征库正在构建中");
+      toast(r.started || r.status === "started" ? "已在后台启动全市场历史特征库增量构建（约1-2分钟，不阻塞持仓风控）" : "特征库正在构建中，请稍后刷新查看进度");
     } catch (e) {
       toast(e.message);
     }

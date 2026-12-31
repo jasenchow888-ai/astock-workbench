@@ -326,6 +326,18 @@ def resolve_data_dir() -> tuple[str, bool]:
     return LOCAL_DATA_DIR, bool(glob.glob(os.path.join(LOCAL_DATA_DIR, "*.csv")))
 
 
+def list_local_stock_codes() -> list[str]:
+    """返回本地已缓存日线 CSV 的 6 位股票代码列表（自动排除指数与非 6 位文件）"""
+    data_dir, _ = resolve_data_dir()
+    codes: list[str] = []
+    if os.path.isdir(data_dir):
+        for p in glob.glob(os.path.join(data_dir, "*.csv")):
+            stem = os.path.splitext(os.path.basename(p))[0].strip()
+            if len(stem) == 6 and stem.isdigit():
+                codes.append(stem)
+    return sorted(set(codes))
+
+
 def is_demo_mode() -> bool:
     _, has_real = resolve_data_dir()
     return not has_real

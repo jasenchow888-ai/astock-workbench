@@ -28,7 +28,11 @@ else:
         _cfg_file = BASE / "data_home.txt"
         if _cfg_file.is_file():
             try:
-                _custom_home = _cfg_file.read_text(encoding="utf-8-sig").strip()
+                raw = _cfg_file.read_bytes()
+                try:
+                    _custom_home = raw.decode("utf-8-sig").strip()
+                except UnicodeDecodeError:
+                    _custom_home = raw.decode("gbk", errors="ignore").strip()
             except OSError:
                 _custom_home = ""
     if _custom_home:

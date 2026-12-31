@@ -101,7 +101,7 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.0")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -168,7 +168,7 @@ def _on_startup():
     operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.0 started")
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.1 started")
     except Exception:
         pass
 
@@ -300,7 +300,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.9.0",
+        "version": "1.9.1",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -391,7 +391,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.9.0",
+        "version": "1.9.1",
         "instance":_instance,
         "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
@@ -538,28 +538,34 @@ def api_v19_config():
 def api_v19_build_feature_store():
     from backend import feature_store, market_data as md_mod
     def _bg():
-        codes = md_mod.list_local_stock_codes()
-        stock_map = {}
-        for c in codes:
-            bars, is_demo = md_mod.load_stock_bars(c, limit=200)
-            if not is_demo and len(bars) >= 67:
-                stock_map[c] = bars
-        idx_bars, _ = md_mod.load_index_bars("000001", limit=200) if hasattr(md_mod, "load_index_bars") else ([], True)
-        fmap = md_mod.load_fundamentals_map() or {}
-        umap = md_mod.load_universe_map() or {}
-        sec_map = {c: (fmap.get(c) or {}).get("sector") or (umap.get(c) or {}).get("sector") or "" for c in stock_map}
-        feature_store.build_or_update_store(stock_map, index_bars=idx_bars, sector_map=sec_map)
+        try:
+            codes = md_mod.list_local_stock_codes()
+            stock_map = {}
+            for c in codes:
+                bars, is_demo = md_mod.load_stock_bars(c, limit=200)
+                if not is_demo and len(bars) >= 67:
+                    stock_map[c] = bars
+            idx_bars, idx_demo = md_mod.load_index_bars()
+            if idx_demo:
+                idx_bars = []
+            fmap = md_mod.load_fundamentals_map() or {}
+            umap = md_mod.load_universe_map() or {}
+            sec_map = {c: (fmap.get(c) or {}).get("sector") or (umap.get(c) or {}).get("sector") or "" for c in stock_map}
+            feature_store.build_or_update_store(stock_map, index_bars=idx_bars, sector_map=sec_map)
+        except Exception as exc:
+            feature_store._BUILD_STATE["last_error"] = str(exc)
+    if feature_store.store_stats().get("running"):
+        return {"ok": True, "started": False, "status": "busy", "feature_store": feature_store.store_stats()}
     threading.Thread(target=_bg, name="v19-feature-store-build", daemon=True).start()
-    return {"ok": True, "status": "started", "feature_store": feature_store.store_stats()}
+    return {"ok": True, "started": True, "status": "started", "feature_store": feature_store.store_stats()}
 
 def _load_similarity_corpus(as_of_day: str, target_code: str, sector: str = "") -> list[dict]:
-    from backend import feature_store, similarity_engine as sim_mod
-    from backend.market_data import list_local_stock_codes, load_stock_bars
+    from backend import feature_store, similarity_engine as sim_mod, market_data as md_mod
     cached = feature_store.query_cached_samples(as_of_day, sector=sector, max_rows=8000)
     if cached:
         return cached
     # Stratified fallback across full code list (never hardcoded to first 80!) if store not yet built
-    codes = list_local_stock_codes()
+    codes = md_mod.list_local_stock_codes()
     if len(codes) > 120:
         step = max(1, len(codes) // 120)
         codes = codes[::step][:120]
@@ -567,7 +573,7 @@ def _load_similarity_corpus(as_of_day: str, target_code: str, sector: str = "") 
         codes = [target_code] + codes
     stock_map = {}
     for c in codes:
-        bars, is_demo = load_stock_bars(c, limit=180)
+        bars, is_demo = md_mod.load_stock_bars(c, limit=180)
         if not is_demo and len(bars) >= 67:
             stock_map[c] = bars
     return sim_mod.build_historical_samples(stock_map, as_of_day, max_per_stock=20)
@@ -621,6 +627,21 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
     prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
     mkt = get_market_thermometer()
     mkt_level = str(mkt.get("level") or "unknown")
+    mkt_ret5 = None
+    mkt_above_ma20 = None
+    try:
+        idx_bars, idx_demo = md_mod.load_index_bars()
+        if not idx_demo:
+            prior_idx = [b for b in idx_bars if str(b.get("date", "")) < day]
+            if len(prior_idx) >= 20:
+                c0 = float(prior_idx[-1]["close"])
+                c5 = float(prior_idx[-6]["close"])
+                if c5 > 0:
+                    mkt_ret5 = round((c0 - c5) / c5, 4)
+                ma20 = sum(float(b["close"]) for b in prior_idx[-20:]) / 20.0
+                mkt_above_ma20 = 1.0 if c0 >= ma20 else 0.0
+    except Exception:
+        pass
     fmap = md_mod.load_fundamentals_map() or {}
     umap = md_mod.load_universe_map() or {}
     sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
@@ -631,7 +652,7 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
             res = traj_mod.generate_v0(
                 code, day, bars, samples,
                 created_at=now_str, now_bj=now, is_demo=bool(is_demo_bars), is_backfill=is_backfill,
-                market_level=mkt_level, name=stock_name,
+                market_level=mkt_level, market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20, name=stock_name,
             )
         elif version == "V1":
             actual_open = float(body.get("actual_open") or 0.0)
@@ -646,7 +667,7 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
             res = traj_mod.generate_v1(
                 code, day, actual_open, bars, samples,
                 created_at=now_str, now_bj=now, is_demo=q_demo, quote_verified=q_verified,
-                is_backfill=is_backfill, market_level=mkt_level, name=stock_name,
+                is_backfill=is_backfill, market_level=mkt_level, market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20, name=stock_name,
             )
         elif version == "V2":
             mid = float(body.get("midday_price") or 0.0)

@@ -403,6 +403,33 @@ class V190ClosedLoopAdversarialTest(unittest.TestCase):
             self.assertTrue((bdir / "workbench.db").exists())
             self.assertTrue((bdir / "program-old.zip").exists())
 
+    # 10. Unmocked end-to-end API check (catches missing list_local_stock_codes / load_index_bars args)
+    def test_10_unmocked_generate_and_feature_store_api(self):
+        import app as main_app
+        from unittest.mock import patch
+        from backend import market_data as md_mod
+        from tests.test_v171_integration import _asgi_request
+
+        bars = _synth_bars(110, 10.0, 0.02)
+        day = bars[-1]["date"]
+        d_obj = dt.date.fromisoformat(day)
+        pre_open_bj = dt.datetime(d_obj.year, d_obj.month, d_obj.day, 9, 10, 0, tzinfo=BJ_TZ)
+        data_dir, _ = md_mod.resolve_data_dir()
+        Path(data_dir).mkdir(parents=True, exist_ok=True)
+        # Write 2 real CSV files into isolated data dir so list_local_stock_codes() & load_stock_bars() run for real
+        for code in ("002245", "600701"):
+            md_mod._save_bars_csv(str(Path(data_dir) / f"{code}.csv"), bars)
+        codes = md_mod.list_local_stock_codes()
+        self.assertIn("002245", codes)
+
+        with patch.object(main_app, "now_beijing", return_value=pre_open_bj):
+            st, body = _asgi_request(main_app.app, "POST", "/api/stocks/002245/trajectory/generate", {"version": "V0", "trade_date": day})
+            self.assertEqual(st, 200, f"expected 200, got {st}: {body}")
+            self.assertTrue(body["ok"])
+            st2, body2 = _asgi_request(main_app.app, "POST", "/api/v19/feature-store/build", {})
+            self.assertEqual(st2, 200)
+            self.assertTrue(body2["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

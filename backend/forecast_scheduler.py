@@ -114,8 +114,27 @@ def run_forecast_cycle(
         _SCHED_STATE["last_summary"] = "无持仓或重点跟踪股票"
         return {"ok": True, "skipped": "no_targets", "trade_date": today}
 
-    mkt = md.get_market_thermometer() if hasattr(md, "get_market_thermometer") else {"level": "unknown"}
+    try:
+        from .strategies import get_shared_market_state
+        mkt = get_shared_market_state(max_age_sec=60.0, allow_live_fetch=False) or {"level": "unknown"}
+    except Exception:
+        mkt = {"level": "unknown"}
     mkt_level = str((mkt or {}).get("level") or "unknown")
+    mkt_ret5 = None
+    mkt_above_ma20 = None
+    try:
+        idx_bars, idx_demo = md.load_index_bars()
+        if not idx_demo and len(idx_bars) >= 21:
+            prior_idx = [b for b in idx_bars if str(b.get("date", "")) < today]
+            if len(prior_idx) >= 20:
+                c0 = float(prior_idx[-1]["close"])
+                c5 = float(prior_idx[-6]["close"])
+                if c5 > 0:
+                    mkt_ret5 = round((c0 - c5) / c5, 4)
+                ma20 = sum(float(b["close"]) for b in prior_idx[-20:]) / 20.0
+                mkt_above_ma20 = 1.0 if c0 >= ma20 else 0.0
+    except Exception:
+        pass
     actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0}
 
     # Fetch live quotes once for all targets if intraday
@@ -158,6 +177,7 @@ def run_forecast_cycle(
                 traj_mod.generate_v0(
                     code, today, bars, get_samples(prior_day, code),
                     created_at=now_str, now_bj=now_bj, is_demo=False, market_level=mkt_level,
+                    market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20,
                 )
                 actions["v0"] += 1
                 versions = traj_mod.get_versions(code, today)
@@ -173,6 +193,7 @@ def run_forecast_cycle(
                     traj_mod.generate_v0(
                         code, nxt_day, bars, get_samples(today, code),
                         created_at=now_str, now_bj=now_bj, is_demo=False, market_level=mkt_level,
+                        market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20,
                     )
                     actions["v0"] += 1
                 except Exception:
@@ -185,6 +206,7 @@ def run_forecast_cycle(
                 traj_mod.generate_v1(
                     code, today, float(q["open"]), bars, get_samples(prior_day, code),
                     created_at=now_str, now_bj=now_bj, is_demo=False, quote_verified=True, market_level=mkt_level,
+                    market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20,
                 )
                 actions["v1"] += 1
                 versions = traj_mod.get_versions(code, today)
