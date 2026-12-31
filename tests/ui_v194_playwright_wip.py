@@ -280,7 +280,7 @@ def main():
         page.wait_for_timeout(6200)
 
         active_tab = page.evaluate("document.querySelector('.dock-tab.active')?.dataset.dockTab")
-        active_period = page.evaluate("document.querySelector(".seg-btn[data-period].active")?.dataset.period")
+        active_period = page.evaluate("document.querySelector('.seg-btn[data-period].active')?.dataset.period")
         buy_val_after = buy_input.input_value()
         details_still_open = page.evaluate("(() => { const d = document.querySelector('#page-chart details'); return d ? d.open : true; })()")
 
