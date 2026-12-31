@@ -1,0 +1,139 @@
+.research-nav-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  font-size: 19px;
+  line-height: 1;
+}
+
+#page-research p {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}
+
+#page-research p:empty {
+  display: none;
+}
+
+.research-toolbar,
+.research-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.research-actions {
+  align-items: center;
+}
+
+.research-actions select {
+  padding: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-main);
+  background: var(--bg-card);
+}
+
+.research-upload {
+  position: relative;
+  cursor: pointer;
+}
+
+.research-upload:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+
+.research-upload input {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  opacity: 0;
+}
+
+.research-notice {
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  color: var(--text-sub);
+  background: var(--primary-soft);
+}
+
+.research-facts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+  gap: 12px;
+  margin: 0 0 16px;
+}
+
+.research-facts div {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+}
+
+.research-facts dt {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.research-facts dd {
+  margin: 5px 0 0;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+#page-research th,
+#page-research td {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+#page-research tbody th {
+  color: var(--text-main);
+  background: transparent;
+}
+
+#page-research summary {
+  margin-top: 12px;
+  color: var(--primary);
+  cursor: pointer;
+}
+
+#page-research [hidden],
+.app-shell:has(#page-research.active) :is(#topMarketBadge, #topDataBadge, #btnTopUpdate) {
+  display: none !important;
+}
+
+@media (max-width: 860px) {
+  #nav-research .research-nav-icon {
+    display: inline-flex;
+  }
+
+  .app-shell:has(#page-research.active) .topbar {
+    display: grid;
+    height: auto;
+    padding: 10px 12px;
+  }
+
+  .app-shell:has(#page-research.active) :is(.topbar-left, .topbar-right) {
+    flex-wrap: wrap;
+  }
+
+  .app-shell:has(#page-research.active) .search-wrap {
+    flex: 1 1 150px;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .app-shell:has(#page-research.active) .content-wrap {
+    padding-inline: 8px;
+  }
+
+  #page-research .card {
+    padding-inline: 12px;
+  }
+}

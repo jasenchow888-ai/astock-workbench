@@ -257,15 +257,15 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         """复核单 01：/api/live-status 200 只读零外网、不延长旧报价寿命、无通道禁开正式推送、重启回读一致、前端关键符号与动态页签完整"""
         self._write_green_index(dt.date(2026, 12, 24))
 
-        # /openapi.json version == 1.7.1
+        # OpenAPI and live status agree on the application version
         oa_st, oa_body = _asgi_request(main_app.app, "GET", "/openapi.json")
         self.assertEqual(oa_st, 200)
-        self.assertEqual(oa_body["info"]["version"], "1.9.4")
+        self.assertEqual(oa_body["info"]["version"], "1.10.0")
 
         # /api/live-status MUST return 200 with ZERO outbound HTTP calls!
         ls_st, body = _asgi_request(main_app.app, "GET", "/api/live-status")
         self.assertEqual(ls_st, 200)
-        self.assertEqual(body["version"], "1.9.4")
+        self.assertEqual(body["version"], "1.10.0")
         self.assertIn("market", body)
         self.assertIn("discovery", body)
         self.assertFalse(body["discovery"]["push_live_enabled"])

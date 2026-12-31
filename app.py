@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -98,10 +99,20 @@ from backend.strategies import (
     run_strategy_scan,
 )
 from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_event
+from backend.version import APP_VERSION
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.4")
+RESEARCH_REPORT_DIR = Path(BASE_DIR) / "docs" / "reports" / "v110"
+RESEARCH_REPORTS = {
+    "development": "development.json",
+    "final": "final.json",
+    "receipt": "final-opened.json",
+    "report": "PHASE1.md",
+}
+READ_ONLY_RESEARCH_PREFIX = "/api/quant-research/"
+
+app = FastAPI(title="A股一体化选股与盯盘工作台", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -116,7 +127,7 @@ async def _no_store_api_cache(request: Request, call_next):
                 return JSONResponse({"detail":"禁止跨站请求"}, 403)
         token = operations.correlation_id.set(uuid.uuid4().hex)
         request.state.correlation = operations.correlation_id.get()
-        if path not in ("/api/healthz","/api/live-status") and not path.startswith("/api/storage") and (not TEST or store.lock):
+        if path not in ("/api/healthz","/api/live-status") and not path.startswith(("/api/storage", READ_ONLY_RESEARCH_PREFIX)) and (not TEST or store.lock):
             if store.active:
                 try:
                     await asyncio.to_thread(store.verify)
@@ -168,7 +179,7 @@ def _on_startup():
     operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.4 started")
+        record_lifecycle_event("startup", detail=f"AStockWorkbench v{app.version} started")
     except Exception:
         pass
 
@@ -211,6 +222,16 @@ def _on_shutdown():
 @app.get("/")
 def serve_index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html" if store.active else "recovery.html"))
+
+
+@app.get(READ_ONLY_RESEARCH_PREFIX + "{artifact}")
+def api_quant_research(artifact: str):
+    filename = RESEARCH_REPORTS.get(artifact)
+    if filename is None or not (path := RESEARCH_REPORT_DIR / filename).is_file():
+        raise HTTPException(404, "研究结果文件未找到")
+    if artifact == "report":
+        return FileResponse(path, filename="v1.10.0-研究验收报告.md", media_type="text/markdown")
+    return FileResponse(path, media_type="application/json")
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -300,7 +321,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.9.4",
+        "version": app.version,
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -392,7 +413,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.9.4",
+        "version": app.version,
         "instance":_instance,
         "report":dict(review.state),
         "scheduler": forecast_scheduler.get_scheduler_status(with_stats=False),

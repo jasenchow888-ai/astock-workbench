@@ -1,8 +1,9 @@
-"""Safe in-place upgrade tool (v1.9.4).
+"""Safe in-place upgrade tool.
 
 - Uses the EXACT same data-home priority as backend/storage.py:
   ASTOCK_DATA_HOME > <target_dir>/data_home.txt (UTF-8-SIG / GBK) > OS default.
-- Rejects ambiguous dual workbench.db (root AND storage/workbench.db both present).
+- Honors the application's verified binding, including a ledger stored on a different disk.
+- Rejects ambiguous legacy databases when no binding exists.
 - Checks port 127.0.0.1:8765 before upgrading to ensure old server is stopped.
 - Verifies PRAGMA integrity_check on BOTH live DB and backup DB, plus ledger_identity UUID
   and deterministic SHA-256 content hashes of trades, fills, cashflows, forecast_versions,
@@ -23,6 +24,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+from backend.version import APP_VERSION
+
 PROGRAM_ITEMS = (
     "app.py",
     "launch.py",
@@ -31,6 +34,9 @@ PROGRAM_ITEMS = (
     "一键原地升级.bat",
     "启动炒股工作台.bat",
     "使用说明.txt",
+    "README.md",
+    "当前版本_v1.10.0_量化研究中心版.txt",
+    "docs/reports/v110",
     "backend",
     "static",
     "research",
@@ -89,7 +95,16 @@ def _resolve_data_home(target_dir: Path) -> Path:
 
 
 def _locate_active_db(data_home: Path) -> Path:
-    """Locate workbench.db strictly; refuse to guess if both root and storage/ copies exist."""
+    """Follow a verified binding, or resolve unambiguous pre-binding layouts."""
+    from backend.storage import Store
+
+    binding = Store(home=data_home)
+    if any((data_home / name).exists() for name in ("binding.json", "bound", "pending.json", "recover")):
+        if binding.problem:
+            raise ValueError(f"账本绑定未就绪：{binding.problem}")
+        binding.verify()
+        return binding.root.resolve() / "workbench.db"
+
     root_db = data_home / "workbench.db"
     sub_db = data_home / "storage" / "workbench.db"
     has_root = root_db.is_file()
@@ -186,11 +201,23 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
     if not (target_dir / "app.py").is_file():
         raise ValueError(f"目标目录 {target_dir} 中未找到旧版 app.py，拒绝盲目覆盖")
 
-    data_home = _resolve_data_home(target_dir)
-    db_path = _locate_active_db(data_home)
+    from backend.storage import Store
 
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_root = data_home / "backups" / f"pre-v194-{stamp}"
+    data_home = _resolve_data_home(target_dir)
+    if not data_home.is_dir():
+        raise ValueError("未找到原账本的配置目录，请核对旧安装目录和启动时使用的数据路径")
+    guard = Store(home=data_home, base=target_dir)
+    guard.acquire()
+    try:
+        db_path = _locate_active_db(data_home)
+        return _apply_upgrade(src_dir, target_dir, data_home, db_path)
+    finally:
+        guard.lock.close()
+
+
+def _apply_upgrade(src_dir: Path, target_dir: Path, data_home: Path, db_path: Path) -> dict:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup_root = data_home / "backups" / f"pre-v{APP_VERSION}-{stamp}"
     db_backup = backup_root / "workbench.db"
     prog_backup = backup_root / "program-old.zip"
 
@@ -292,12 +319,23 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
 def main():
     src = Path(__file__).resolve().parent
     if len(sys.argv) >= 2:
-        target = Path(sys.argv[1])
+        raw = sys.argv[1]
     else:
-        raw = input("请输入现有旧版程序安装目录（例如 D:\\ai自动化\\炒股\\astock-workbench-1.8.2）：").strip().strip('"')
-        target = Path(raw)
-    print(f"开始原地安全升级：{target} <- {src}")
-    res = upgrade_inplace(src, target, check_port=True)
+        print(f"新版来源目录：{src}")
+        raw = input("请输入平时启动工作台的旧程序目录（该目录有启动炒股工作台.bat）：")
+    raw = raw.strip().strip('"')
+    if not raw:
+        print("升级已取消。")
+        return 2
+    target = Path(raw)
+    if not target.is_absolute():
+        print("升级已停止，请输入旧程序的完整路径。")
+        return 2
+    try:
+        res = upgrade_inplace(src, target, check_port=True)
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        print(f"升级已停止：{exc}")
+        return 1
     print("✅ 升级并校验成功（完整性 + 账本 ID + 历史内容 SHA-256 全部一致）！")
     print(f"   程序目录：{res['target_dir']}")
     print(f"   永久数据目录：{res['data_home']}")
@@ -305,8 +343,9 @@ def main():
     print(f"   账本唯一 ID：{res.get('ledger_id') or '未初始化'}")
     print(f"   自动备份位置（含上午日志与预测冻结快照）：{res['backup_dir']}")
     print(f"   账本与预测记录核对：{res['after']['counts']}")
-    input("按回车键退出，之后可直接用原快捷方式启动...")
+    print("请使用原快捷方式启动，打开左侧「量化研究中心」。")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
