@@ -101,7 +101,7 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.2")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.3")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -168,7 +168,7 @@ def _on_startup():
     operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.2 started")
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.3 started")
     except Exception:
         pass
 
@@ -300,7 +300,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.9.2",
+        "version": "1.9.3",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -391,7 +391,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.9.2",
+        "version": "1.9.3",
         "instance":_instance,
         "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
@@ -618,13 +618,14 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "indicators": ind,
         "gap_stress_100": gap_stress,
         "minute_archive": minute_archive.archive_stats(),
+        "minute_day_completeness": minute_archive.day_completeness(code, day),
         "feature_store": feature_store.store_stats(),
         "scheduler": forecast_scheduler.get_scheduler_status(),
     }
 
 @app.post("/api/stocks/{code}/trajectory/generate")
 def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)):
-    from backend import trajectory_engine as traj_mod, market_data as md_mod
+    from backend import trajectory_engine as traj_mod, market_data as md_mod, feature_store
     try:
         code = db.valid_code(code)
     except ValueError as exc:
@@ -652,32 +653,28 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
     prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
     mkt = get_market_thermometer()
     mkt_level = str(mkt.get("level") or "unknown")
-    mkt_ret5 = None
-    mkt_above_ma20 = None
+    idx_bars: list[dict] = []
     try:
-        idx_bars, idx_demo = md_mod.load_index_bars()
+        ib, idx_demo = md_mod.load_index_bars()
         if not idx_demo:
-            prior_idx = [b for b in idx_bars if str(b.get("date", "")) < day]
-            if len(prior_idx) >= 20:
-                c0 = float(prior_idx[-1]["close"])
-                c5 = float(prior_idx[-6]["close"])
-                if c5 > 0:
-                    mkt_ret5 = round((c0 - c5) / c5, 4)
-                ma20 = sum(float(b["close"]) for b in prior_idx[-20:]) / 20.0
-                mkt_above_ma20 = 1.0 if c0 >= ma20 else 0.0
+            idx_bars = ib
     except Exception:
-        pass
+        idx_bars = []
     fmap = md_mod.load_fundamentals_map() or {}
     umap = md_mod.load_universe_map() or {}
     sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
     stock_name = (umap.get(code) or {}).get("name") or code
+    ctx = feature_store.get_latest_market_and_sector_context(
+        prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars
+    )
     try:
         if version == "V0":
             samples = _load_similarity_corpus(prior_day, code, sector=sector)
             res = traj_mod.generate_v0(
                 code, day, bars, samples,
                 created_at=now_str, now_bj=now, is_demo=bool(is_demo_bars), is_backfill=is_backfill,
-                market_level=mkt_level, market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20, name=stock_name,
+                market_level=mkt_level, market_ret5=ctx["mkt_ret5"], market_above_ma20=ctx["mkt_above_ma20"],
+                market_breadth=ctx["market_breadth"], sector_rs=ctx["sector_rs5"], name=stock_name,
             )
         elif version == "V1":
             actual_open = float(body.get("actual_open") or 0.0)
@@ -692,7 +689,9 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
             res = traj_mod.generate_v1(
                 code, day, actual_open, bars, samples,
                 created_at=now_str, now_bj=now, is_demo=q_demo, quote_verified=q_verified,
-                is_backfill=is_backfill, market_level=mkt_level, market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20, name=stock_name,
+                is_backfill=is_backfill, market_level=mkt_level, market_ret5=ctx["mkt_ret5"],
+                market_above_ma20=ctx["mkt_above_ma20"], market_breadth=ctx["market_breadth"],
+                sector_rs=ctx["sector_rs5"], name=stock_name,
             )
         elif version == "V2":
             mid = float(body.get("midday_price") or 0.0)

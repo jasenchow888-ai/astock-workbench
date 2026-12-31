@@ -210,13 +210,23 @@ def build_price_structure(bars: list[dict], ind: dict) -> dict:
 
     def cluster_nearest(items, fallback_low, fallback_high):
         if not items:
-            return {"low": round(fallback_low, 2), "high": round(fallback_high, 2), "sources": ["ATR参考"]}
+            return {"low": round(fallback_low, 2), "high": round(fallback_high, 2), "sources": ["ATR参考"], "single_anchor_expanded": False}
         anchor = items[0][0]
         grp = [x for x in items if abs(x[0] - anchor) <= tol]
+        lo = round(min(x[0] for x in grp), 2)
+        hi = round(max(x[0] for x in grp), 2)
+        expanded = False
+        if hi - lo < 0.01:
+            pad = round(max(0.02, 0.10 * atr), 2)
+            lo = round(max(0.01, anchor - pad), 2)
+            hi = round(anchor + pad, 2)
+            expanded = True
         return {
-            "low": round(min(x[0] for x in grp), 2),
-            "high": round(max(x[0] for x in grp), 2),
+            "low": lo,
+            "high": hi,
+            "anchor": round(anchor, 2),
             "sources": list(dict.fromkeys(x[1] for x in grp))[:4],
+            "single_anchor_expanded": expanded,
         }
 
     sup_band = cluster_nearest(supports, c - 0.8 * atr, c - 0.4 * atr)
@@ -227,7 +237,7 @@ def build_price_structure(bars: list[dict], ind: dict) -> dict:
         "pivot": pivot,
         "resistance_band": res_band,
         "atr20": round(atr, 4),
-        "note": "支撑/压力带按 0.15×ATR 聚类，仅作参考结构，不保证反转",
+        "note": "支撑/压力带按 0.15×ATR 聚类（单锚点自动按 ±0.10×ATR 展开），仅作参考结构，不保证反转",
     }
 
 
@@ -542,6 +552,14 @@ def generate_v1(
     traj = build_linear_trajectory(float(actual_open), c_pred, pd["low"]["p10"], pd["high"]["p90"], start_hhmm="09:30")
     actual_gap_atr = round((float(actual_open) - feat["close"]) / feat["atr20"], 4)
     run_mode = "backfill" if is_backfill else "live_official"
+    auction_end = dt.datetime.fromisoformat(f"{trade_date} 09:30:00")
+    is_late_v1 = (not is_backfill) and (check_dt is not None) and (check_dt >= auction_end)
+    excluded_nodes = ["09:30"]
+    if check_dt is not None:
+        for node in VERIFICATION_NODES:
+            ndt = dt.datetime.fromisoformat(f"{trade_date} {node}:00")
+            if check_dt >= ndt and node not in excluded_nodes:
+                excluded_nodes.append(node)
     body = {
         "code": code,
         "trade_date": trade_date,
@@ -550,10 +568,15 @@ def generate_v1(
         "actual_gap_atr": actual_gap_atr,
         "atr20": feat["atr20"],
         "naive_baseline": round(float(actual_open), 2),
-        "excluded_nodes": ["09:30"],
+        "excluded_nodes": excluded_nodes,
+        "late_v1": bool(is_late_v1),
         "trajectory_kind": "daily_linear_baseline_v1",
         "band_label": "模拟参考通道（09:25 竞价后日线分位数参考带）",
-        "trajectory_note": "09:25 竞价后以真实开盘价重新匹配历史跳空样本；已知 09:30 开盘价不计入 V1 预测命中率",
+        "trajectory_note": (
+            "迟到修正 V1（开盘后生成，已自动排除生成前所有已发生节点，不冒充盘前正式竞价预测）"
+            if is_late_v1
+            else "09:25 竞价后以真实开盘价重新匹配历史跳空样本；已知 09:30 开盘价不计入 V1 预测命中率"
+        ),
         "similarity": sim_res,
         "structure": structure,
         "scenarios": scenarios,

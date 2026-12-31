@@ -1528,14 +1528,11 @@ def build_structural_opportunity_plan(
     stop_max_pct: float = 7.5,
     soft_ratio: float = 0.6,
     is_demo_data: bool = False,
+    allow_red_countertrend_alert: bool = False,
 ) -> dict:
-    """方案 A（结构化硬止损 + 真实前 60 日高点目标）：
-    1. 硬止损 = floor_cent(min(pullback_low, prev_5d_low) * 0.99)，按最终拟买价复算实际宽度，须含端点落在 [3.0%, 7.5%]；
-       过窄(<3%)或过宽(>7.5%)一律降级本地观察，严禁强行拉宽到 3% 或压缩到 7.5%；
-    2. 目标价 = round(prior_60d_high * 0.99, 2)，前高严格排除今日且须 60 根完整交易日；
-       历史不足或无上方前高或目标不高于买价，一律不推手机；
-    3. 软止损 = round(buy_price - (buy_price - hard_stop) * soft_ratio, 2)，严格校验 0 < hard < soft < buy < target；
-    4. 复用 v1.6.2 calculate_position_plan 严格 Decimal 扣费门禁与 compute_max_buy_price_ceiling。
+    """方案 A（结构化硬止损 + 真实前 60 日高点目标，v1.9.3 两层解耦）：
+    第一层（个股条件）：硬止损宽度 [3.0%, 7.5%]、真实前 60 日高点目标、严格 Decimal 硬止损预算与 1.5 净比、可用资金与仓位上限；
+    第二层（大盘与正式策略准入）：保留红黄绿灯判定，红灯时 formal_allowed=False，但 allow_red_countertrend_alert=True 时允许正常推送逆势观察提醒并显式标注大盘红灯风险。
     """
     reasons: list[str] = []
     if buy_price is None or buy_price <= 0:
@@ -1573,7 +1570,13 @@ def build_structural_opportunity_plan(
             reasons.append(f"真实前高×0.99({target_price:.2f})不高于买价({buy_price:.2f})，上方空间不足，仅本地观察")
 
     plan = None
+    min_price = 0.0
     ceiling = {"rr_fee_max_buy": None, "pattern_upper_bound": pattern_upper_bound, "max_buy_price": None, "ceiling_metrics": None}
+    red_countertrend = False
+    formal_block_reason = ""
+    stock_eligible = False
+    formal_allowed = False
+
     if not reasons:
         plan = calculate_position_plan(
             buy_price,
@@ -1599,28 +1602,51 @@ def build_structural_opportunity_plan(
             pattern_upper_bound=pattern_upper_bound,
             soft_ratio=soft_ratio,
         )
-        # Width constraints are exact, even where the displayed percentage rounds.
-        min_price=math.ceil(hard_stop*100/(1-stop_min_pct/100)-1e-8)/100
-        max_price=math.floor(hard_stop*100/(1-stop_max_pct/100)+1e-8)/100
-        min_price=max(min_price,math.ceil((pattern_lower_bound or 0)*100-1e-8)/100)
-        if ceiling["max_buy_price"] and ceiling["max_buy_price"]>max_price:
-            clipped=compute_max_buy_price_ceiling(hard_stop,target_price,lot_for_ceil,acct_cfg,
-                used_mv=used_mv,same_code_mv=same_code_mv,available_cash=available_cash,
-                pattern_upper_bound=max_price,soft_ratio=soft_ratio)
-            ceiling.update(max_buy_price=clipped["max_buy_price"],ceiling_metrics=clipped["ceiling_metrics"])
-        if buy_price<min_price or buy_price>max_price or abs(buy_price*100-round(buy_price*100))>1e-6:
-            reasons.append("卖一不在有效形态、止损宽度与价格档交集")
-        if not plan["executable"]:
-            reasons.append(plan["verdict"])
-        elif ceiling["max_buy_price"] is None or buy_price > ceiling["max_buy_price"] + 1e-6:
-            reasons.append(
-                f"当前试算价({buy_price:.2f})高于最高允许买价({ceiling['max_buy_price'] or '--'})"
+        min_price = math.ceil(hard_stop * 100 / (1 - stop_min_pct / 100) - 1e-8) / 100
+        max_price = math.floor(hard_stop * 100 / (1 - stop_max_pct / 100) + 1e-8) / 100
+        min_price = max(min_price, math.ceil((pattern_lower_bound or 0) * 100 - 1e-8) / 100)
+        if ceiling["max_buy_price"] and ceiling["max_buy_price"] > max_price:
+            clipped = compute_max_buy_price_ceiling(
+                hard_stop, target_price, lot_for_ceil, acct_cfg,
+                used_mv=used_mv, same_code_mv=same_code_mv, available_cash=available_cash,
+                pattern_upper_bound=max_price, soft_ratio=soft_ratio,
             )
+            ceiling.update(max_buy_price=clipped["max_buy_price"], ceiling_metrics=clipped["ceiling_metrics"])
+        if buy_price < min_price or buy_price > max_price or abs(buy_price * 100 - round(buy_price * 100)) > 1e-6:
+            reasons.append("卖一不在有效形态、止损宽度与价格档交集")
 
-    eligible = (len(reasons) == 0) and (plan is not None) and bool(plan["executable"])
+        # Layer 1 (Stock-level checks independent of market red light)
+        stock_ok_core = (
+            (not is_demo_data)
+            and bool(plan["risk_ok"])
+            and bool(plan["rr_ok"])
+            and bool(plan["pos_ok"])
+            and int(plan["rec_shares"] or 0) >= 100
+        )
+        is_red_only = bool(plan.get("market_blocked")) and (plan.get("market_level") == "red")
+        if ceiling["max_buy_price"] is None or buy_price > ceiling["max_buy_price"] + 1e-6:
+            reasons.append(f"当前试算价({buy_price:.2f})高于最高允许买价({ceiling['max_buy_price'] or '--'})")
+        elif not stock_ok_core:
+            reasons.append(plan["verdict"])
+        elif plan["market_blocked"]:
+            if is_red_only and allow_red_countertrend_alert:
+                red_countertrend = True
+                formal_block_reason = "大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行。"
+            else:
+                reasons.append(plan["verdict"])
+                formal_block_reason = plan["verdict"]
+
+        stock_eligible = (len(reasons) == 0) and stock_ok_core
+        formal_allowed = stock_eligible and bool(plan["executable"])
+
+    eligible = (len(reasons) == 0) and (plan is not None) and (bool(plan["executable"]) or (red_countertrend and stock_eligible))
     return {
         "eligible": eligible,
-        "observe_only": not eligible,
+        "stock_eligible": stock_eligible,
+        "formal_allowed": formal_allowed,
+        "red_countertrend": red_countertrend,
+        "formal_block_reason": formal_block_reason,
+        "observe_only": not formal_allowed,
         "reject_reason": "；".join(reasons),
         "buy_price": round(float(buy_price or 0), 2),
         "pullback_low": round(float(pullback_low or 0), 2),
@@ -1631,8 +1657,8 @@ def build_structural_opportunity_plan(
         "soft_stop_ratio": float(soft_ratio),
         "target_price": target_price,
         "stop_width_pct": stop_width_pct,
-        "min_buy_price": min_price if plan and ceiling["max_buy_price"] and min_price<=ceiling["max_buy_price"] else None,
-        "ceiling_metrics":ceiling["ceiling_metrics"],
+        "min_buy_price": min_price if plan and ceiling["max_buy_price"] and min_price <= ceiling["max_buy_price"] else None,
+        "ceiling_metrics": ceiling["ceiling_metrics"],
         "rr_fee_max_buy": ceiling["rr_fee_max_buy"],
         "pattern_upper_bound": ceiling["pattern_upper_bound"],
         "max_buy_price": ceiling["max_buy_price"],

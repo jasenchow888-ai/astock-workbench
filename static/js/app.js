@@ -426,8 +426,17 @@ function renderDiscoveryStatusBar(disc) {
       modeBadge.className = "badge badge-gray";
       modeBadge.textContent = pushLive ? "休市待机·正式推手机已开" : "休市待机·工程观察模式";
     } else if (pushLive) {
-      modeBadge.className = extChs.length ? "badge badge-green" : "badge badge-yellow";
-      modeBadge.textContent = extChs.length ? `动态正式推手机已开(${extChs.join("/")})` : "正式推手机已开(无外部通道·仅本地)";
+      modeBadge.className = extChs.length ? "badge badge-green" : "badge badge-red";
+      modeBadge.textContent = extChs.length
+        ? `动态正式推手机已开(${extChs.join("/")})`
+        : "⚠ 手机通道未开启（提醒仅存本机·请去设置开钉钉）";
+      if (!extChs.length) {
+        modeBadge.style.cursor = "pointer";
+        modeBadge.onclick = () => switchPage("settings");
+      } else {
+        modeBadge.style.cursor = "";
+        modeBadge.onclick = null;
+      }
     } else {
       modeBadge.className = "badge badge-yellow";
       modeBadge.textContent = "工程观察模式(仅本地记录·未推手机)";

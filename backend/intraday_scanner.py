@@ -892,35 +892,55 @@ def format_opportunity_phone_message(
     stk_quote_time: str,
     ann_checked_at: str,
     is_shadow: bool = False,
+    sector: str = "",
+    stk_age_sec: float | None = None,
 ) -> tuple[str, str]:
-    """严格按 GPT v0.4 第 2 节格式，由同一次终审结果直接生成手机复核文案（绝不拼接过期数字）"""
+    """统一机会提醒快照文案（含红黄绿灯两层解耦标识与全字段核对信息）"""
     p = struct_plan["plan"]
     prev_c = mkt.get("prev_close") or {}
     prev_l = prev_c.get("light") or "未知"
     today_l = mkt.get("light") or "未知"
     ma_rel = mkt.get("ma_relation") or ""
     fresh_lbl = "盘中未确认收盘" if mkt.get("is_intraday") else (mkt.get("freshness_label") or "")
+    is_red = bool(struct_plan.get("red_countertrend")) or (mkt.get("level") == "red")
+    formal_allowed = bool(struct_plan.get("formal_allowed", not is_red))
+    formal_reason = str(struct_plan.get("formal_block_reason") or ("大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行。" if is_red else ""))
 
-    prefix = "【工程观察拟推送｜" if is_shadow else "【"
+    if is_red:
+        prefix = "【工程观察·红灯逆势｜" if is_shadow else "【红灯逆势机会｜"
+    else:
+        prefix = "【工程观察拟推送｜" if is_shadow else "【"
     title = f"{prefix}{strategy_label} 候选复核｜{name}({code})】"
 
     max_buy = struct_plan["max_buy_price"]
+    min_buy = struct_plan.get("min_buy_price")
     rr_ceil = struct_plan["rr_fee_max_buy"]
     pat_ceil = struct_plan["pattern_upper_bound"]
-    ceil_note = f"最高允许买价 {max_buy:.2f} 元（费用与盈亏比上限 {rr_ceil:.2f} 元"
+    ceil_note = f"参考入场区间 {min_buy:.2f}–{max_buy:.2f} 元" if min_buy else f"最高允许买价 {max_buy:.2f} 元"
+    ceil_note += f"（费用与盈亏比上限 {rr_ceil:.2f} 元"
     if pat_ceil is not None:
         ceil_note += f"，形态上沿 {pat_ceil:.2f} 元，取较低者"
     ceil_note += "）"
 
+    delay_txt = f"延迟约 {stk_age_sec:.1f}s" if stk_age_sec is not None else "延迟待核"
+    sec_txt = sector or "板块未知"
+    formal_line = (
+        "正式策略准入：允许人工复核执行（仍须核对券商行情与可用资金）。"
+        if formal_allowed
+        else f"正式策略准入：受限 —— {formal_reason or '大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行。'}"
+    )
+
     lines = [
         f"{title} {now_dt.strftime('%H:%M:%S')} · 昨收{prev_l} / 今日{today_l}({ma_rel})，{fresh_lbl}",
-        f"入选原因：{m1_res['reason']}。指数源时间 {idx_quote_time}，个股源时间 {stk_quote_time}。",
-        f"参考买价(卖一/现价) {struct_plan['buy_price']:.2f} 元 × {p['rec_shares']} 股｜软止损 {struct_plan['soft_stop']:.2f} 元(60%)｜硬止损 {struct_plan['hard_stop']:.2f} 元(-{struct_plan['stop_width_pct']:.2f}%)｜目标 {struct_plan['target_price']:.2f} 元(前60日高×0.99)。",
-        f"计划硬止损净亏 {p['hard_net_loss']:.2f} 元｜目标扣费净赚 {p['target_net_profit']:.2f} 元｜精确扣费净比 {p['exact_rr']:.4f}。",
+        f"标的与板块：{name}({code}) ｜ 板块 {sec_txt} ｜ 现价/卖一 {struct_plan['buy_price']:.2f} 元（个股源时间 {stk_quote_time}，{delay_txt}；指数源时间 {idx_quote_time}）。",
+        f"信号触发依据：{m1_res['reason']}。",
+        f"试算仓位与风险：{struct_plan['buy_price']:.2f} 元 × {p['rec_shares']} 股（约 {p['buy_amt']:.2f} 元，往返费约 {p['total_fee']:.2f} 元）｜软止损 {struct_plan['soft_stop']:.2f} 元(60%)｜硬止损 {struct_plan['hard_stop']:.2f} 元(-{struct_plan['stop_width_pct']:.2f}%)｜目标 {struct_plan['target_price']:.2f} 元(前60日高×0.99)。",
+        f"扣费盈亏比：硬止损计划净亏 {p['hard_net_loss']:.2f} 元｜目标净赚 {p['target_net_profit']:.2f} 元｜精确扣费净比 {p['exact_rr']:.4f}:1。",
         f"{ceil_note}。",
-        f"失效条件：盘中跌破 {struct_plan['hard_stop']:.2f} 元、超价高于 {max_buy:.2f} 元、大盘转红或过 14:50 即作废。",
+        formal_line,
+        f"失效条件：盘中跌破 {struct_plan['hard_stop']:.2f} 元、超价高于 {max_buy:.2f} 元或过 14:50 即作废。",
         f"公告核验：近30天完整无高危（核验于 {ann_checked_at}）。",
-        "风险提示：此为人工复核提醒，非交易指令；T+1/跳空可能导致实际亏损超计划预算，请在申万宏源App核对最新行情与可用资金后自主决定。",
+        "风险提示：此为人工复核提醒，非交易指令；请以申万宏源最新行情和可用资金为准，T+1/跳空可能导致实际亏损超计划预算，最终是否交易由您自行决定。",
     ]
     return title, "\n".join(lines)
 
@@ -1160,12 +1180,13 @@ def audit_and_dispatch_candidate(
     if now_dt is None:
         update_shared_market_state(mkt)
 
-    if not mkt.get("v1_eligible", False):
+    is_red_market = (mkt.get("level") == "red")
+    if (not mkt.get("v1_eligible", False)) and (not is_red_market):
         _record_freshness_metrics(dual, code, now_final, f"blocked_market_{mkt.get('level')}")
         return {
             "ok": False,
             "status": "market_blocked",
-            "reason": f"大盘状态({mkt.get('light')}/{mkt.get('freshness_label')})禁止新入场提醒",
+            "reason": f"大盘状态({mkt.get('light')}/{mkt.get('freshness_label')})未确认，暂停新入场提醒",
             "market": mkt,
         }
 
@@ -1239,6 +1260,7 @@ def audit_and_dispatch_candidate(
         stop_max_pct=stop_max_pct,
         soft_ratio=soft_ratio,
         is_demo_data=False,
+        allow_red_countertrend_alert=is_red_market,
     )
 
     if not base_struct["eligible"]:
@@ -1308,6 +1330,7 @@ def audit_and_dispatch_candidate(
             stop_max_pct=stop_max_pct,
             soft_ratio=soft_ratio,
             is_demo_data=False,
+            allow_red_countertrend_alert=is_red_market,
         )
         if not eff_struct["eligible"]:
             _record_freshness_metrics(dual, code, now_final, "cash_conflict_standby")
@@ -1320,13 +1343,14 @@ def audit_and_dispatch_candidate(
             return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": base_struct}
         final_struct = eff_struct
 
-    # 9) Format exact GPT Section 2 message from THIS single final audit snapshot
+    # 9) Format unified opportunity message from THIS single final audit snapshot
     p_fin = final_struct["plan"]
     worst=final_struct.get("ceiling_metrics") or p_fin
     need_cash_fin = round(worst["buy_amt"] + worst["buy_fee"], 2)
     idx_qt = str(idx_q.get("time") or "")
     stk_qt = str(stk_q.get("time") or "")
     strat_label = "V1" if "v1" in strategy_id else strategy_id
+    sector_lbl = str(pre.get("sector") or "")
     title, msg = format_opportunity_phone_message(
         strategy_label=strat_label,
         code=code,
@@ -1339,6 +1363,8 @@ def audit_and_dispatch_candidate(
         stk_quote_time=stk_qt,
         ann_checked_at=ann_checked_at,
         is_shadow=is_shadow,
+        sector=sector_lbl,
+        stk_age_sec=dual.get("stk_age_sec"),
     )
 
     from backend.market_data import parse_quote_timestamp_bj
@@ -1398,6 +1424,10 @@ def audit_and_dispatch_candidate(
         "payload": {
             "title": title,
             "message": msg,
+            "sector": sector_lbl,
+            "formal_allowed": bool(final_struct.get("formal_allowed", not is_red_market)),
+            "red_countertrend": bool(final_struct.get("red_countertrend", is_red_market)),
+            "formal_block_reason": str(final_struct.get("formal_block_reason") or ""),
             "plan_id":stage1_res.get("plan_id"),"min_buy_price":band,"expires":expires.isoformat(),
             "ceiling_metrics":worst,
             "dual_freshness": dual_res,
@@ -1878,8 +1908,10 @@ def run_discovery_round(
             degrade_reasons.append(
                 f"本轮新鲜报价覆盖率仅 {coverage_pct:.1f}%（有效 {valid_cnt}/{active_den}，过期 {stale_cnt}，缺失 {miss_cnt}），暂停新机会推送"
             )
-        if mkt_live.get("level") in ("red", "unconfirmed"):
-            degrade_reasons.append(f"大盘处于 {mkt_live.get('light')}（{mkt_live.get('freshness_label')}），新入场提醒静默")
+        if mkt_live.get("level") == "unconfirmed":
+            degrade_reasons.append(f"大盘处于 {mkt_live.get('light')}（{mkt_live.get('freshness_label')}），暂停新入场提醒")
+        elif mkt_live.get("level") == "red":
+            degrade_reasons.append(f"大盘处于 {mkt_live.get('light')}（{mkt_live.get('freshness_label')}）：正式策略暂不放行，个股机会继续扫描与逆势观察提醒")
 
         base_poll = int(disc_cfg.get("tail_poll_seconds", 45) if mins_now >= 14 * 60 + 30 else disc_cfg.get("poll_seconds", 60))
         eff_poll = min(180, base_poll * 2) if (rate_limited or coverage_pct < 85.0) else base_poll
@@ -1906,10 +1938,11 @@ def run_discovery_round(
         strict_ok_round = 0
         wide_ok_round = 0
 
+        mkt_scannable = bool(mkt_live.get("v1_eligible", False)) or (mkt_live.get("level") == "red")
         if SCANNER_STATE.get("needs_reverify"):
             degrade_reasons.append("恢复后须重新核验行情、分钟、公告与时间窗")
             event("dynamic", "REVERIFY", at=now_dt)
-        if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_live.get("v1_eligible", False) and not SCANNER_STATE.get("needs_reverify"):
+        if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:
                 c = cand["code"]
                 if time.monotonic()>_ROUND_CONTEXT.deadline or (threading.current_thread() is _SCANNER_THREAD and _SCANNER_STOP_EVENT.is_set()):
@@ -2019,7 +2052,20 @@ def run_discovery_round(
         SCANNER_STATE["degrade_reason"] = "；".join(degrade_reasons)
         SCANNER_STATE["stage1_candidates"] = stage1_v1[:30]
         SCANNER_STATE["tail_v2_previews"] = tail_v2[:20]
-        mode_lbl = "正式推送已开启(仅动态发现)" if push_live else "工程观察模式(仅本地记录拟推送)"
+        if mkt_live.get("level") == "red":
+            rs = SCANNER_STATE.setdefault(
+                "red_regime_stats",
+                {"date": today_str, "scanned": 0, "stage1": 0, "confirmed": 0, "alerted": 0, "failed": 0, "voided": 0},
+            )
+            if rs.get("date") != today_str:
+                rs.update(date=today_str, scanned=0, stage1=0, confirmed=0, alerted=0, failed=0, voided=0)
+            rs["scanned"] += valid_cnt
+            rs["stage1"] += total_s1
+            rs["confirmed"] += sum(1 for x in stage2_slice if x.get("stage2_status") == "stabilized")
+            rs["voided"] += sum(1 for x in stage2_slice if x.get("stage2_status") == "voided")
+            rs["alerted"] += sum(1 for r in dispatched_results if r.get("status") in ("sent", "local_only", "shadow_ready"))
+            rs["failed"] += sum(1 for r in dispatched_results if r.get("status") in ("failed", "unknown", "error"))
+        mode_lbl = "正式推送已开启(含红灯逆势观察)" if push_live else "工程观察模式(仅本地记录拟推送)"
         backlog_note = f"，积压轮转 {backlog_cnt} 只" if backlog_cnt > 0 else ""
         src_lbl = "自动" if round_source == "auto" else "手动"
         SCANNER_STATE["last_summary"] = (
@@ -2034,10 +2080,11 @@ def run_discovery_round(
         if rate_limited: blocks.append("RATE_LIMIT")
         if coverage_pct<85: blocks.append("LOW_COVERAGE")
         if not in_win: blocks.append("WINDOW_CLOSED")
-        if not mkt_live.get("v1_eligible"): blocks.append("MARKET_RED" if mkt_live.get("level")=="red" else "MARKET_UNCONFIRMED")
+        if mkt_live.get("level") == "unconfirmed": blocks.append("MARKET_UNCONFIRMED")
+        elif mkt_live.get("level") == "red": blocks.append("RED_COUNTERTREND_OBS")
         if minute_failed: blocks.append("M1_MISSING")
         if backlog_cnt: blocks.append("BACKLOG")
-        evaluated=in_win and mkt_live.get("v1_eligible",False) and round_ok
+        evaluated = in_win and mkt_scannable and round_ok
         if in_win and not evaluated: blocks.append("STAGE_SKIPPED")
         if not total_s1 and evaluated: blocks.append("NOT_IN_ENTRY_ZONE")
         distinct=dict(stage1=[x["code"] for x in stage1_v1],stabilized=[],passed=[])

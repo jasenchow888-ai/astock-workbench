@@ -292,38 +292,75 @@ def query_cached_samples(
 ) -> list[dict]:
     """Fast point-in-time query from precomputed store (next_date <= as_of_day).
 
-    Prioritizes same-sector samples plus stratified cross-market samples so results are
-    representative across the full market (never hardcoded to first 80 codes).
+    v1.9.3 fix (GPT Section 1.2): Never truncate to the latest 3-7 days via ORDER BY next_date DESC!
+    Distributes per-date quotas evenly across ALL historical trading days in the store (preferring
+    same-sector samples + diverse cross-market symbols per day) so Top50 matches span full market regimes.
     """
     with db.get_conn() as c:
         ensure_schema(c)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_mfs_date_code ON market_feature_store(next_date, code)")
         rows = []
+        seen: set[tuple[str, str]] = set()
+
+        def _append(fetched):
+            for r in fetched:
+                k = (r[0], r[1])
+                if k not in seen:
+                    rows.append(r)
+                    seen.add(k)
+
+        # 1) Prioritize same-sector rows spread across all historical dates
+        sec_budget = max_rows // 2
         if sector and sector not in ("沪深主板", "行业未知"):
-            sec_rows = c.execute(
-                """SELECT code, trade_date, next_date, close, atr20, g_i, u_i, l_i, r_i,
-                          next_open, ref_close, sector, vector_json
-                   FROM market_feature_store
-                   WHERE next_date <= ? AND sector = ?
-                   ORDER BY next_date DESC LIMIT ?""",
-                (as_of_day, sector, max_rows // 2),
-            ).fetchall()
-            rows.extend(sec_rows)
+            sec_dates = [
+                r[0]
+                for r in c.execute(
+                    "SELECT DISTINCT next_date FROM market_feature_store WHERE next_date <= ? AND sector = ? ORDER BY next_date DESC",
+                    (as_of_day, sector),
+                ).fetchall()
+            ]
+            if sec_dates:
+                per_day_sec = max(4, sec_budget // len(sec_dates))
+                for d_str in sec_dates:
+                    if len(rows) >= sec_budget:
+                        break
+                    _append(
+                        c.execute(
+                            """SELECT code, trade_date, next_date, close, atr20, g_i, u_i, l_i, r_i,
+                                      next_open, ref_close, sector, vector_json
+                               FROM market_feature_store
+                               WHERE next_date = ? AND sector = ?
+                               ORDER BY substr(code, 4, 3) ASC LIMIT ?""",
+                            (d_str, sector, per_day_sec),
+                        ).fetchall()
+                    )
+
+        # 2) Cross-market rows evenly stratified across ALL historical trading dates
         rem = max(0, max_rows - len(rows))
         if rem > 0:
-            # Spread across all symbols by ordering by trade_date DESC + code hash bucket
-            other_rows = c.execute(
-                """SELECT code, trade_date, next_date, close, atr20, g_i, u_i, l_i, r_i,
-                          next_open, ref_close, sector, vector_json
-                   FROM market_feature_store
-                   WHERE next_date <= ?
-                   ORDER BY next_date DESC, substr(code, 4, 3) ASC LIMIT ?""",
-                (as_of_day, rem),
-            ).fetchall()
-            seen = {(r[0], r[1]) for r in rows}
-            for r in other_rows:
-                if (r[0], r[1]) not in seen:
-                    rows.append(r)
-                    seen.add((r[0], r[1]))
+            all_dates = [
+                r[0]
+                for r in c.execute(
+                    "SELECT DISTINCT next_date FROM market_feature_store WHERE next_date <= ? ORDER BY next_date DESC",
+                    (as_of_day,),
+                ).fetchall()
+            ]
+            if all_dates:
+                per_day = max(3, rem // len(all_dates))
+                for d_str in all_dates:
+                    if len(rows) >= max_rows:
+                        break
+                    _append(
+                        c.execute(
+                            """SELECT code, trade_date, next_date, close, atr20, g_i, u_i, l_i, r_i,
+                                      next_open, ref_close, sector, vector_json
+                               FROM market_feature_store
+                               WHERE next_date = ?
+                               ORDER BY substr(code, 4, 3) ASC LIMIT ?""",
+                            (d_str, per_day),
+                        ).fetchall()
+                    )
+
     out = []
     for r in rows:
         out.append(
@@ -344,6 +381,92 @@ def query_cached_samples(
             }
         )
     return out
+
+
+def get_latest_market_and_sector_context(
+    as_of_day: str,
+    *,
+    sector: str = "",
+    stock_bars: list[dict] | None = None,
+    index_bars: list[dict] | None = None,
+    sector_peer_bars: list[list[dict]] | None = None,
+) -> dict:
+    """Point-in-time market (mkt_ret5, mkt_above_ma20, market_breadth) and sector (sector_rs5) lookup.
+
+    Strictly uses bars with date <= as_of_day; missing values stay None (never fabricated as 0).
+    """
+    mkt_ret5 = None
+    mkt_above_ma20 = None
+    mkt_breadth = None
+    sector_rs5 = None
+    as_of_used = as_of_day
+
+    if index_bars:
+        prior_idx = [b for b in index_bars if str(b.get("date", "")) <= as_of_day]
+        if len(prior_idx) >= 20:
+            as_of_used = str(prior_idx[-1]["date"])
+            c0 = float(prior_idx[-1]["close"])
+            c5 = float(prior_idx[-6]["close"])
+            if c5 > 0:
+                mkt_ret5 = round((c0 - c5) / c5, 4)
+            ma20 = sum(float(b["close"]) for b in prior_idx[-20:]) / 20.0
+            mkt_above_ma20 = 1.0 if c0 >= ma20 else 0.0
+
+    try:
+        with db.get_conn() as c:
+            ensure_schema(c)
+            row = c.execute(
+                "SELECT trade_date, vector_json FROM market_feature_store WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1",
+                (as_of_day,),
+            ).fetchone()
+            if row:
+                vec = json.loads(row[1])
+                if vec.get("mkt_breadth") is not None:
+                    mkt_breadth = float(vec["mkt_breadth"])
+                if mkt_ret5 is None and vec.get("mkt_ret5") is not None:
+                    mkt_ret5 = float(vec["mkt_ret5"])
+                if mkt_above_ma20 is None and vec.get("mkt_above_ma20") is not None:
+                    mkt_above_ma20 = float(vec["mkt_above_ma20"])
+    except Exception:
+        pass
+
+    if stock_bars and sector and sector not in ("沪深主板", "行业未知"):
+        s_prior = [b for b in stock_bars if str(b.get("date", "")) <= as_of_day]
+        if len(s_prior) >= 6 and float(s_prior[-6]["close"]) > 0:
+            stk_r5 = (float(s_prior[-1]["close"]) - float(s_prior[-6]["close"])) / float(s_prior[-6]["close"])
+            peer_r5s: list[float] = []
+            if sector_peer_bars:
+                for pb in sector_peer_bars:
+                    pp = [b for b in pb if str(b.get("date", "")) <= as_of_day]
+                    if len(pp) >= 6 and float(pp[-6]["close"]) > 0:
+                        peer_r5s.append((float(pp[-1]["close"]) - float(pp[-6]["close"])) / float(pp[-6]["close"]))
+            if len(peer_r5s) >= 2:
+                sector_rs5 = round(stk_r5 - fmean(peer_r5s), 4)
+            else:
+                try:
+                    with db.get_conn() as c:
+                        ensure_schema(c)
+                        srows = c.execute(
+                            """SELECT vector_json FROM market_feature_store
+                               WHERE sector = ? AND trade_date = (
+                                   SELECT MAX(trade_date) FROM market_feature_store WHERE sector = ? AND trade_date <= ?
+                               ) LIMIT 40""",
+                            (sector, sector, as_of_day),
+                        ).fetchall()
+                        sr5 = [float(json.loads(r[0])["ret5"]) for r in srows if json.loads(r[0]).get("ret5") is not None]
+                        if len(sr5) >= 2:
+                            sector_rs5 = round(stk_r5 - fmean(sr5), 4)
+                except Exception:
+                    pass
+
+    return {
+        "as_of": as_of_used,
+        "mkt_ret5": mkt_ret5,
+        "mkt_above_ma20": mkt_above_ma20,
+        "market_breadth": mkt_breadth,
+        "sector_rs5": sector_rs5,
+        "sector": sector or "",
+    }
 
 
 def store_stats() -> dict:

@@ -561,7 +561,8 @@ class TestV170CoreRules(IsolatedV170TestCase):
              patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
             r_0940 = monitor.evaluate_intraday_once(force=True, now_bj=t_0940)
         self.assertIsNotNone(db.is_code_voided_today("2026-12-25", "600801", reasons=("soft_stop",)))
-        self.assertEqual(r_0940["new_alerts"], [])
+        self.assertEqual([a for a in r_0940["new_alerts"] if a["code"] == "600802"], [])
+        self.assertTrue(all(a["alert_type"] == "info" and "作废" in a["title"] for a in r_0940["new_alerts"]))
 
         # 2) Simulate restart (clear in-memory delivery keys) + GREEN light at 09:45 (still morning_guard!) -> 600802 suppressed!
         monitor._RECENT_ALERT_KEYS.clear()

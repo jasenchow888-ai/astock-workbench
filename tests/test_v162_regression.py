@@ -954,13 +954,23 @@ class TestMonitorQuotesAndAlerts(IsolatedWorkbenchTestCase):
             r_near0 = monitor.evaluate_intraday_once(force=True, now_bj=t_1030)
         self.assertEqual([a for a in r_near0["new_alerts"] if a["code"] == "600600"], [])
 
-        # 2) Rule 4-A: Red light silences real-watchlist buy_hit even when price hits 9.95!
+        # 2) v1.9.3 red-light decoupling: unconfirmed market silences, red light emits countertrend observation buy_hit with explicit disclaimer!
         q_hit = {"600600": {"code": "600600", "price": 9.95, "open": 10.00, "high": 10.02, "prev_close": 10.00, "is_live": True, "is_demo": False, "time": "20261225102950"}}
+        unc_mkt = {"level": "unconfirmed", "light": "数据未确认", "entry_blocked": True, "freshness": "stale", "is_demo": False}
+        with patch("backend.monitor.get_market_thermometer", return_value=unc_mkt), \
+             patch("backend.monitor.fetch_realtime_quotes", return_value=q_hit), \
+             patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
+            r_unc = monitor.evaluate_intraday_once(force=True, now_bj=t_1030)
+        self.assertEqual([a for a in r_unc["new_alerts"] if a["code"] == "600600"], [])
+
         with patch("backend.monitor.get_market_thermometer", return_value=red_mkt), \
              patch("backend.monitor.fetch_realtime_quotes", return_value=q_hit), \
              patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
             r_red = monitor.evaluate_intraday_once(force=True, now_bj=t_1030)
-        self.assertEqual([a for a in r_red["new_alerts"] if a["code"] == "600600"], [])
+        red_600 = [a for a in r_red["new_alerts"] if a["code"] == "600600"]
+        self.assertEqual(len(red_600), 1)
+        self.assertIn("红灯逆势机会", red_600[0]["title"])
+        self.assertIn("大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行", red_600[0]["message"])
 
         # 3) Soft-stop breach on watchlist voids buy_hit for rest of day even after rebound!
         q_below_soft = {"600600": {"code": "600600", "price": 9.40, "open": 10.00, "high": 10.00, "prev_close": 10.00, "is_live": True, "is_demo": False, "time": "20261225102950"}}

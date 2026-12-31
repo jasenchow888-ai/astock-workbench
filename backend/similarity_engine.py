@@ -302,9 +302,48 @@ def match_similar_history(
             scored.append((dist, a_i, s))
 
     scored.sort(key=lambda x: x[0])
-    top = scored[: int(cfg["top_k"])]
+
+    # GPT Section 1: Enforce max_per_date cap to prevent single-day herding + true half-life time decay
+    max_per_date = int(cfg.get("max_per_date", 2))
+    top_k = int(cfg["top_k"])
+    top = []
+    date_counts: dict[str, int] = {}
+    for item in scored:
+        d_key = str(item[2].get("date") or "")
+        if date_counts.get(d_key, 0) >= max_per_date:
+            continue
+        date_counts[d_key] = date_counts.get(d_key, 0) + 1
+        top.append(item)
+        if len(top) >= top_k:
+            break
+
     if not top:
         return _insufficient_result(target_feat, "无满足相似度门槛的历史样本")
+
+    # Apply true half-life decay: w_time = exp(-ln(2) * age_days / half_life)
+    from math import log as _mlog
+    import datetime as _dt
+    half_life = float(cfg.get("time_decay_half_life_days", 120.0))
+    ref_day_str = str(target_feat.get("date") or "")
+    try:
+        ref_dt_obj = _dt.date.fromisoformat(ref_day_str) if ref_day_str else None
+    except Exception:
+        ref_dt_obj = None
+
+    decayed_top = []
+    for dist, a_base, s in top:
+        w_time = 1.0
+        if ref_dt_obj is not None and half_life > 0:
+            try:
+                s_dt = _dt.date.fromisoformat(str(s.get("date") or ""))
+                age_cal = max(0, (ref_dt_obj - s_dt).days)
+                # Convert calendar days to approx trading days (~5/7)
+                age_td = age_cal * (5.0 / 7.0)
+                w_time = exp(-_mlog(2.0) * age_td / half_life)
+            except Exception:
+                w_time = 1.0
+        decayed_top.append((dist, a_base * w_time, s))
+    top = decayed_top
 
     a_list = [x[1] for x in top]
     a_sum = sum(a_list) or 1.0
@@ -314,9 +353,20 @@ def match_similar_history(
     distinct_codes = len({x[2]["code"] for x in top})
     avg_dist = fmean(x[0] for x in top)
 
+    # Concentration diagnostics (GPT Section 1)
+    code_freq: dict[str, int] = {}
+    sec_freq: dict[str, int] = {}
+    for _, _, s in top:
+        code_freq[s["code"]] = code_freq.get(s["code"], 0) + 1
+        sk = str(s.get("sector") or "未知")
+        sec_freq[sk] = sec_freq.get(sk, 0) + 1
+    max_same_code = max(code_freq.values()) if code_freq else 0
+    max_same_sector_share = round(100.0 * max(sec_freq.values()) / len(top), 1) if sec_freq else 0.0
+    pool_distinct_days = len({s["date"] for s in eligible})
+
     # Quality gate check (Chapter 8.4)
     meets_gate = (
-        len(top) >= min(25, int(cfg["top_k"]))
+        len(top) >= min(25, top_k)
         and distinct_days >= int(cfg["min_distinct_days"])
         and ess >= float(cfg["min_ess"])
     )
@@ -381,6 +431,10 @@ def match_similar_history(
         "sample_count": len(top),
         "distinct_days": distinct_days,
         "distinct_codes": distinct_codes,
+        "pool_size": n_elig,
+        "pool_distinct_days": pool_distinct_days,
+        "max_same_code_count": max_same_code,
+        "max_same_sector_share_pct": max_same_sector_share,
         "ess": round(ess, 2),
         "avg_distance": round(avg_dist, 4),
         "active_feature_groups": active_groups,

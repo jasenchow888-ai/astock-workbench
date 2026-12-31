@@ -48,6 +48,16 @@ const chartCoach=(()=>{
    }
  }
  function render(v){
+   const prevWhy=el("planWhyBlocked")?.open;
+   const prevLearn=el("coachLearn")?.open;
+   const prevNext=el("coachNextForecast")?.open;
+   if(typeof prevWhy==="boolean")window._coachOpenWhy=prevWhy;
+   if(typeof prevLearn==="boolean")window._coachOpenLearn=prevLearn;
+   if(typeof prevNext==="boolean")window._coachOpenNext=prevNext;
+   const openWhy=!!window._coachOpenWhy;
+   const openLearn=!!window._coachOpenLearn;
+   const openNext=!!window._coachOpenNext;
+
    const f=v.features,z=v.structure,p=v.plan,m=p?.plan,a=v.last_audit;
    const blocks=v.reasons.map(k=>reasons[k]||k).join(" · ");
    const held=v.holdings.map((h,i)=>`<p><b>${esc(h.account_id)} · 共 ${h.total} 股</b><br>本地估计可卖 ${h.sellable} · 锁定 ${h.locked}<br>
@@ -62,7 +72,7 @@ const chartCoach=(()=>{
    ${held||entry}
    <div>本地估计现金余 ${fmt(v.cash)} 元 · 占位 ${fmt(v.reserved)} 元<br>预算 ${v.budget} 元 · 最低净比 ${v.min_rr}</div>
    <b>${held?"加买":"正式入场"} ${v.formal_shares||0} 股 · ${v.plan_status||labels[v.phase]}${v.plan_version?` · 计划版本 ${v.plan_version}`:""}</b>
-   <details><summary>为什么不能入场</summary>${esc(blocks)}<p>盘中观察以当日低点暂算。正式候选另按已完成分钟低点、指数、公告、账户及额度终审。新仓 T+1，跳空、跌停可能超预算。</p>${a?`上次终审记录 · ${esc(a.status)} · ${esc(a.created_at)}，${a.shares} 股，最迟 ${esc(a.payload.expires)} 失效。仅供复盘。`:""}</details>
+   <details id="planWhyBlocked" ${openWhy?"open":""} ontoggle="window._coachOpenWhy=this.open"><summary>为什么不能入场</summary>${esc(blocks)}<p>盘中观察以当日低点暂算。正式候选另按已完成分钟低点、指数、公告、账户及额度终审。新仓 T+1，跳空、跌停可能超预算。</p>${a?`上次终审记录 · ${esc(a.status)} · ${esc(a.created_at)}，${a.shares} 股，最迟 ${esc(a.payload.expires)} 失效。仅供复盘。`:""}</details>
    ${p?.eligible?'<button class="btn btn-sm" onclick="chartCoach.fill()">加载到计算器</button>':""}
    <button class="btn btn-sm" onclick="chartCoach.highlight()">显示 / 隐藏结构线</button>
    <div class="muted">${esc(v.plan_id)} · 快照 ${v.snapshot_id}</div>
@@ -72,17 +82,16 @@ const chartCoach=(()=>{
    ${v.add_preview?`<div>加仓对照：现 ${v.add_preview.before.total} 股 → 若加 100 股摊薄 ${fmt(v.add_preview.after.diluted,5)}，新买锁定 ${v.add_preview.after.locked_new}。${esc(v.add_preview.note)}</div>`:""}
    ${v.expiry?.length?`<div>持有期到期 ${v.expiry.length} 笔，请人工复核。</div>`:""}`;
    el("coachTitle").textContent=`看图教练 · 日线 ${v.coach.trend} · ${labels[v.phase]} · ${reasons[v.reasons[0]]||"待核"}`;
-   const open=el("coachLearn")?.open;
    el("coachBody").innerHTML=`<div>${esc(f.date||"日线未知")} · ${v.confirmed_close?"已确认收盘":"收盘或日线完整性待核"} · ${f.n||0} 根 · 盘中累计 VWAP ${fmt(v.vwap)}。其他周期单独看图。</div>
    <div>缺失状态：日线 ${esc(v.missing?.daily||"待核")} · 成交量 ${esc(v.missing?.volume||"待核")} · MACD ${esc(v.missing?.macd||"待核")} · RSI ${esc(v.missing?.rsi||"待核")} · BOLL ${esc(v.missing?.boll||"待核")}</div>
    <div>周线近况：${(v.weekly||[]).slice(-3).map(w=>`${w.start}~${w.end} 收 ${fmt(w.close)} ${w.complete?"已完成":"形成中"}`).join("；")||"周线不足"}</div>
    <button class="btn btn-sm" onclick="chartCoach.history()">历史回看</button>
    ${z?`V1 的 MA${z.n} 参考 ${fmt(z.ma)}，前五日低点 ${fmt(z.low)}，前 60 日高点 ${fmt(z.high)}。前低需企稳确认。`:"缺少连续历史，无法确认压力与支撑。"}
-   <details id="coachLearn" ${open?"open":""}><summary>学习模式 · 指标、依据与反例</summary>
+   <details id="coachLearn" ${openLearn?"open":""} ontoggle="window._coachOpenLearn=this.open"><summary>学习模式 · 指标、依据与反例</summary>
    ${v.coach.facts.map(x=>`<p>${["ma20","high20","low5"].includes(x.key)?`<button class="btn btn-sm" onclick="chartCoach.highlight('${x.key}')">${x.key}</button>`:x.key} ${fmt(x.observed,3)} · ${esc(x.explanation)}。${esc(x.caveat)}。</p>`).join("")}
    MACD 柱 ×2 ${fmt(f.macd,3)} · RSI14 ${fmt(f.rsi14)} · ATR14 ${fmt(f.atr14)} · K/D/J ${fmt(f.k)}/${fmt(f.d)}/${fmt(f.j)} · BOLL ${fmt(f.boll_low)}–${fmt(f.boll_high)}
    <p>均线与 MACD 相关，触轨、金叉或超卖都不能独自确认买点。板块、点时公告及分钟缺失时保留未知。</p></details>
-   <details><summary>次日预判 · 暂无可靠概率</summary>${v.coach.next.map(esc).join("<br>")}<br>未通过样本外验证，形态强弱不能替代盈利概率。<div id="forecastSaved"></div><button class="btn btn-sm" onclick="chartCoach.save()">更新收盘证据</button></details>`;
+   <details id="coachNextForecast" ${openNext?"open":""} ontoggle="window._coachOpenNext=this.open"><summary>次日预判 · 暂无可靠概率</summary>${v.coach.next.map(esc).join("<br>")}<br>未通过样本外验证，形态强弱不能替代盈利概率。<div id="forecastSaved"></div><button class="btn btn-sm" onclick="chartCoach.save()">更新收盘证据</button></details>`;
    api("/api/stocks/"+v.code+"/forecast").then(x=>{
      if(view!==v)return;
      const a=x.assessment||{};

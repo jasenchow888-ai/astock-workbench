@@ -120,22 +120,16 @@ def run_forecast_cycle(
     except Exception:
         mkt = {"level": "unknown"}
     mkt_level = str((mkt or {}).get("level") or "unknown")
-    mkt_ret5 = None
-    mkt_above_ma20 = None
+    idx_bars: list[dict] = []
     try:
-        idx_bars, idx_demo = md.load_index_bars()
-        if not idx_demo and len(idx_bars) >= 21:
-            prior_idx = [b for b in idx_bars if str(b.get("date", "")) < today]
-            if len(prior_idx) >= 20:
-                c0 = float(prior_idx[-1]["close"])
-                c5 = float(prior_idx[-6]["close"])
-                if c5 > 0:
-                    mkt_ret5 = round((c0 - c5) / c5, 4)
-                ma20 = sum(float(b["close"]) for b in prior_idx[-20:]) / 20.0
-                mkt_above_ma20 = 1.0 if c0 >= ma20 else 0.0
+        ib, idx_demo = md.load_index_bars()
+        if not idx_demo:
+            idx_bars = ib
     except Exception:
-        pass
-    actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0}
+        idx_bars = []
+    fmap = md.load_fundamentals_map() or {}
+    umap = md.load_universe_map() or {}
+    actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0}
 
     # Fetch live quotes once for all targets if intraday
     quotes: dict[str, dict] = {}
@@ -147,22 +141,32 @@ def run_forecast_cycle(
         except Exception:
             quotes = {}
 
-    def get_samples(as_of_day: str, code: str) -> list[dict]:
+    def get_samples(as_of_day: str, code: str, sector: str = "") -> list[dict]:
         if samples_override is not None:
             return samples_override
-        cached = feature_store.query_cached_samples(as_of_day, max_rows=4000)
+        cached = feature_store.query_cached_samples(as_of_day, sector=sector, max_rows=6000)
         if cached:
             return cached
-        # Fallback: build minimal local samples for this code if store not yet built
         bars, is_demo = md.load_stock_bars(code, limit=180)
         if not is_demo and len(bars) >= 67:
             return feature_store.sim_mod.build_historical_samples({code: bars}, as_of_day, max_per_stock=30)
         return []
 
+    def _completed_hhmm(dt_bj: dt.datetime) -> str:
+        # Tencent mkline m1 timestamps mark bar-close (09:31..11:30, 13:01..15:00).
+        # Any bar strictly <= current HH:MM (with >=3s settle buffer after minute boundary) is completed;
+        # otherwise step back 1 minute so an in-progress forming bar is NEVER archived as complete=1.
+        eff = dt_bj - dt.timedelta(seconds=3)
+        return eff.strftime("%H:%M")
+
+    completed_cutoff = _completed_hhmm(now_bj)
+
     for code in codes:
         bars, is_demo_bars = md.load_stock_bars(code, limit=200)
         if is_demo_bars or len(bars) < 66:
             continue
+        sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
+        stock_name = (umap.get(code) or {}).get("name") or code
         versions = traj_mod.get_versions(code, today)
         q = quotes.get(code) or {}
         q_live = bool(q.get("is_live")) and not bool(q.get("is_demo"))
@@ -173,11 +177,13 @@ def run_forecast_cycle(
         # 1) Pre-market V0 freeze (< 09:25)
         if hhmm < (9, 25) and "V0" not in versions:
             prior_day = max((b["date"] for b in bars if b["date"] < today), default=today)
+            ctx = feature_store.get_latest_market_and_sector_context(prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars)
             try:
                 traj_mod.generate_v0(
-                    code, today, bars, get_samples(prior_day, code),
+                    code, today, bars, get_samples(prior_day, code, sector),
                     created_at=now_str, now_bj=now_bj, is_demo=False, market_level=mkt_level,
-                    market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20,
+                    market_ret5=ctx["mkt_ret5"], market_above_ma20=ctx["mkt_above_ma20"],
+                    market_breadth=ctx["market_breadth"], sector_rs=ctx["sector_rs5"], name=stock_name,
                 )
                 actions["v0"] += 1
                 versions = traj_mod.get_versions(code, today)
@@ -189,11 +195,13 @@ def run_forecast_cycle(
             nxt_day = ledger.next_day(today)
             nxt_vers = traj_mod.get_versions(code, nxt_day)
             if "V0" not in nxt_vers:
+                ctx_e = feature_store.get_latest_market_and_sector_context(today, sector=sector, stock_bars=bars, index_bars=idx_bars)
                 try:
                     traj_mod.generate_v0(
-                        code, nxt_day, bars, get_samples(today, code),
+                        code, nxt_day, bars, get_samples(today, code, sector),
                         created_at=now_str, now_bj=now_bj, is_demo=False, market_level=mkt_level,
-                        market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20,
+                        market_ret5=ctx_e["mkt_ret5"], market_above_ma20=ctx_e["mkt_above_ma20"],
+                        market_breadth=ctx_e["market_breadth"], sector_rs=ctx_e["sector_rs5"], name=stock_name,
                     )
                     actions["v0"] += 1
                 except Exception:
@@ -202,11 +210,13 @@ def run_forecast_cycle(
         # 3) Post-auction V1 (09:25 - 09:40) when real auction open is confirmed
         if (9, 25) <= hhmm <= (9, 40) and "V1" not in versions and q_live and q_fresh and float(q.get("open") or 0) > 0:
             prior_day = max((b["date"] for b in bars if b["date"] < today), default=today)
+            ctx1 = feature_store.get_latest_market_and_sector_context(prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars)
             try:
                 traj_mod.generate_v1(
-                    code, today, float(q["open"]), bars, get_samples(prior_day, code),
+                    code, today, float(q["open"]), bars, get_samples(prior_day, code, sector),
                     created_at=now_str, now_bj=now_bj, is_demo=False, quote_verified=True, market_level=mkt_level,
-                    market_ret5=mkt_ret5, market_above_ma20=mkt_above_ma20,
+                    market_ret5=ctx1["mkt_ret5"], market_above_ma20=ctx1["mkt_above_ma20"],
+                    market_breadth=ctx1["market_breadth"], sector_rs=ctx1["sector_rs5"], name=stock_name,
                 )
                 actions["v1"] += 1
                 versions = traj_mod.get_versions(code, today)
@@ -243,14 +253,24 @@ def run_forecast_cycle(
                 if res:
                     actions["node_checks"] += 1
 
-        # 6) Archive real minute bars & backfill missed nodes from verified minute bars
-        if (9, 31) <= hhmm <= (15, 15):
-            fetcher = minutes_fetcher or (lambda c: md.fetch_intraday_1m_bars(c) if hasattr(md, "fetch_intraday_1m_bars") else [])
+        # 6) Archive REAL completed 1m OHLC bars via fetch_intraday_m1_ohlc & backfill missed nodes
+        if (9, 31) <= hhmm <= (15, 20):
+            fetcher = minutes_fetcher or (
+                lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
+            )
             try:
                 m1_raw = fetcher(code)
-                m1_list = m1_raw.get("bars", []) if isinstance(m1_raw, dict) else (m1_raw or [])
-                if m1_list:
-                    ar = minute_archive.archive_bars(code, today, m1_list, source="tencent_m1", bar_kind="minute_ohlc")
+                if isinstance(m1_raw, dict):
+                    m1_list = m1_raw.get("bars", []) if m1_raw.get("is_live", True) else []
+                else:
+                    m1_list = m1_raw or []
+                # Strictly exclude any in-progress/forming minute beyond completed_cutoff!
+                completed_bars = [
+                    b for b in m1_list
+                    if str(b.get("time") or "") and (hhmm >= (15, 1) or str(b["time"]) <= completed_cutoff)
+                ]
+                if completed_bars:
+                    ar = minute_archive.archive_bars(code, today, completed_bars, source="tencent_m1", bar_kind="minute_ohlc")
                     actions["m1_archived"] += ar["inserted"] + ar["revised"]
             except Exception:
                 pass
@@ -284,6 +304,25 @@ def run_forecast_cycle(
                         actions["daily_eval"] += 1
                     except Exception:
                         pass
+
+    # 8) Post-close automatic incremental feature-store update (>= 15:45, once per trading day, non-blocking)
+    if hhmm >= (15, 45) and _SCHED_STATE.get("last_fs_auto_day") != today and not feature_store._BUILD_STATE.get("running"):
+        _SCHED_STATE["last_fs_auto_day"] = today
+        actions["feature_store_auto"] = 1
+        def _bg_inc():
+            try:
+                all_codes = md.list_local_stock_codes()
+                s_map = {}
+                for c in all_codes:
+                    b_list, is_d = md.load_stock_bars(c, limit=200)
+                    if not is_d and len(b_list) >= 67:
+                        s_map[c] = b_list
+                if s_map:
+                    sec_m = {c: (fmap.get(c) or {}).get("sector") or (umap.get(c) or {}).get("sector") or "" for c in s_map}
+                    feature_store.build_or_update_store(s_map, index_bars=idx_bars, sector_map=sec_m)
+            except Exception as exc:
+                feature_store._BUILD_STATE["last_error"] = str(exc)
+        threading.Thread(target=_bg_inc, name="v19-auto-fs-inc", daemon=True).start()
 
     _SCHED_STATE["last_run"] = now_str
     _SCHED_STATE["last_summary"] = (

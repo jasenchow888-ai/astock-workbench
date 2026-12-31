@@ -7,7 +7,7 @@ so every forecast snapshot records an immutable config_version + fingerprint.
 import hashlib
 import json
 
-MODEL_CONFIG_VERSION = "v1.9.0-init-1"
+MODEL_CONFIG_VERSION = "v1.9.3-fix-1"
 
 # Chapter 3.1: Shenwan Hongyuan A-share chart defaults
 CHART_COLORS = {
@@ -75,6 +75,8 @@ SIMILARITY_CONFIG = {
     "bandwidth_h": 1.5,
     "max_distance_threshold": 3.5,
     "min_history_bars": 65,
+    "max_per_date": 2,
+    "time_decay_half_life_days": 120.0,
 }
 
 # Chapter 9.3: Quantile distribution & interval scoring

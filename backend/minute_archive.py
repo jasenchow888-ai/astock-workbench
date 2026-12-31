@@ -190,18 +190,111 @@ def get_bars(code: str, trade_date: str, bar_kind: str = "minute_ohlc") -> list[
     ]
 
 
-def day_completeness(code: str, trade_date: str) -> dict:
+def _all_trading_minutes() -> list[str]:
+    out: list[str] = []
+    for h in range(9, 12):
+        for m in range(60):
+            t = h * 60 + m
+            if 9 * 60 + 31 <= t <= 11 * 60 + 30:
+                out.append(f"{h:02d}:{m:02d}")
+    for h in range(13, 16):
+        for m in range(60):
+            t = h * 60 + m
+            if 13 * 60 + 1 <= t <= 15 * 60:
+                out.append(f"{h:02d}:{m:02d}")
+    return out
+
+
+_TRADING_MINUTES_240 = _all_trading_minutes()
+
+
+def _compress_intervals(times: list[str]) -> list[str]:
+    if not times:
+        return []
+    idx_map = {t: i for i, t in enumerate(_TRADING_MINUTES_240)}
+    ordered = sorted([t for t in times if t in idx_map], key=lambda t: idx_map[t])
+    if not ordered:
+        return []
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for cur in ordered[1:]:
+        if idx_map[cur] == idx_map[prev] + 1:
+            prev = cur
+        else:
+            ranges.append(start if start == prev else f"{start}~{prev}")
+            start = prev = cur
+    ranges.append(start if start == prev else f"{start}~{prev}")
+    return ranges
+
+
+def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
+    """Strictly aggregate completed 1m OHLC bars into 3/5/15/30m bars (never interpolates missing minutes)."""
+    if period_min not in (3, 5, 15, 30):
+        raise ValueError("仅支持从真实 1 分钟聚合 3/5/15/30 分钟 K 线")
+    bars_1m = {b["time"]: b for b in get_bars(code, trade_date, "minute_ohlc") if b["complete"]}
+    if not bars_1m:
+        return []
+    out: list[dict] = []
+    # Morning session: 120 mins (09:31..11:30), Afternoon session: 120 mins (13:01..15:00)
+    sessions = (_TRADING_MINUTES_240[:120], _TRADING_MINUTES_240[120:])
+    for sess in sessions:
+        for i in range(0, len(sess), period_min):
+            win = sess[i : i + period_min]
+            present = [bars_1m[t] for t in win if t in bars_1m]
+            if not present:
+                continue
+            is_full = len(present) == len(win)
+            amts = [b["amount"] for b in present if b.get("amount") is not None]
+            out.append(
+                {
+                    "time": win[-1],
+                    "start_time": win[0],
+                    "end_time": win[-1],
+                    "open": present[0]["open"],
+                    "high": max(b["high"] for b in present),
+                    "low": min(b["low"] for b in present),
+                    "close": present[-1]["close"],
+                    "volume": sum(int(b.get("volume") or 0) for b in present),
+                    "amount": round(sum(float(a) for a in amts), 2) if len(amts) == len(present) else None,
+                    "bars_count": len(present),
+                    "expected_bars": len(win),
+                    "complete": is_full,
+                }
+            )
+    return out
+
+
+def day_completeness(
+    code: str,
+    trade_date: str,
+    *,
+    started_hhmm: str = "09:31",
+    expected_end_hhmm: str = "15:00",
+    reason: str = "",
+) -> dict:
     bars = get_bars(code, trade_date, "minute_ohlc")
-    complete_n = sum(1 for b in bars if b["complete"])
+    complete_set = {b["time"] for b in bars if b["complete"]}
+    complete_n = len(complete_set)
     incomplete_n = len(bars) - complete_n
-    missing_n = max(0, 240 - complete_n)
+    missing_all = [t for t in _TRADING_MINUTES_240 if t not in complete_set]
+    expected_win = [t for t in _TRADING_MINUTES_240 if started_hhmm <= t <= expected_end_hhmm]
+    exp_complete = sum(1 for t in expected_win if t in complete_set)
+    missing_win = [t for t in expected_win if t not in complete_set]
     return {
         "code": db.valid_code(code),
         "trade_date": trade_date,
         "complete_bars": complete_n,
         "incomplete_bars": incomplete_n,
-        "missing_bars": missing_n,
+        "missing_bars": max(0, 240 - complete_n),
         "completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
+        "full_day_completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
+        "expected_window": f"{started_hhmm}~{expected_end_hhmm}",
+        "expected_bars": len(expected_win),
+        "expected_complete_bars": exp_complete,
+        "expected_window_completeness_pct": round(100.0 * exp_complete / max(1, len(expected_win)), 1),
+        "missing_intervals": _compress_intervals(missing_win)[:12],
+        "missing_all_intervals": _compress_intervals(missing_all)[:12],
+        "missing_reason": reason or ("午间/盘中部分时段未采集或停牌" if missing_all else ""),
     }
 
 

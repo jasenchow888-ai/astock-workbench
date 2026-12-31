@@ -1,4 +1,4 @@
-/* v1.9.2 Trajectory, 3-Scenario 5-Stage Confirmation, Live Build Progress, Inline Feedback & Clipboard Fallback UI */
+/* v1.9.3 Trajectory, 3-Scenario 5-Stage Confirmation, Live Build Progress, Inline Feedback & Clipboard Fallback UI */
 const trajectoryView = (() => {
   let _code = "";
   let _activeVer = "V0";
@@ -237,12 +237,14 @@ const trajectoryView = (() => {
       const missingGroups = (sim.missing_feature_groups || []).join("、");
       const compPct = sim.feature_completeness_pct ?? 100;
 
+      const lateTag = v.late_v1 ? " ｜ <b style='color:#b45309'>迟到修正（开盘后生成）</b>" : "";
       html += `<div class="muted" style="font-size:12px;margin-bottom:6px">
-        配置 <code>${esc(v.config_version)}</code> ｜ 模式：<b>${v.run_mode === "backfill" ? "研究补算（不计正式成绩）" : "正式观察"}</b> ｜ ${esc(bandLabel)}
+        配置 <code>${esc(v.config_version)}</code> ｜ 模式：<b>${v.run_mode === "backfill" ? "研究补算（不计正式成绩）" : "正式观察"}</b>${lateTag} ｜ ${esc(bandLabel)}
       </div>`;
 
+      const poolDays = sim.pool_distinct_days ? `（候选库覆盖 ${sim.pool_distinct_days} 个历史交易日 / 同股最多 ${sim.max_same_code_count ?? "-"} 次）` : "";
       html += `<div style="font-size:12px;padding:6px 8px;border-radius:6px;background:#f8fafc;border:1px solid #e2e8f0;margin-bottom:6px">
-        <b>相似样本：</b>${esc(sim.credibility_note || "暂无")}
+        <b>相似样本：</b>${esc(sim.credibility_note || "暂无")}${poolDays}
         <br><b>特征完整度：</b>${compPct}%（已启用：${esc(activeGroups)}${missingGroups ? ` ｜ 缺失降权：${esc(missingGroups)}` : ""}）
         ${op ? `<br><b>次日开盘统计（未校准）：</b>高开 ${(op.up * 100).toFixed(1)}% ｜ 平开 ${(op.flat * 100).toFixed(1)}% ｜ 低开 ${(op.down * 100).toFixed(1)}%` : ""}
         ${score ? `<br><b>条件匹配评分（非概率）：</b>${score.score} / 100` : ""}

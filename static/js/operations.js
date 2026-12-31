@@ -37,6 +37,7 @@ const workbenchLog = (() => {
       if(node("logEvent").options.length===1) Object.entries(labels).forEach(([k,v])=>node("logEvent").add(new Option(v,k)));
       const reasons=Object.entries(c.reason_counts).map(([k,n])=>esc(labels[k]||k)+" "+n+" 轮").join(" · ");
       const duration=n=>Math.round(n/60);
+      const prevMissOpen = !!node("opsMissingDetails")?.open;
       node("dailyExplanation").innerHTML=`<strong>${esc(s.rounds.scan_vs_hit_diagnosis)}</strong>
         <p>有效 ${duration(c.effective_seconds)} / 应监控 ${duration(c.expected_seconds)} 分钟 · 自动 ${s.rounds.auto_rounds} 轮 · 手动 ${s.rounds.manual_rounds} 轮 · 可评估 ${duration(c.evaluated_seconds)} 分钟</p>
         <p>形态 ${c.distinct.stage1??"未知"} 只 → 企稳 ${c.distinct.stabilized??"未知"} 只 → 终审通过 ${c.distinct.passed??"未知"} 只 · 二阶段核验 ${f.stage2_checked??"未知"} 次</p>
@@ -44,7 +45,7 @@ const workbenchLog = (() => {
         <p>首因 ${Object.entries(c.first_block||{}).map(([k,n])=>esc(labels[k]||k)+" "+n).join(" · ")||"无"} · 已知拦截 ${Object.entries(c.all_known_blocks||{}).map(([k,n])=>esc(labels[k]||k)+" "+n).join(" · ")||"无"}</p>
         <p>暂停 ${duration(c.paused_seconds||0)} 分钟 · 未运行 ${duration(c.not_running_seconds||0)} 分钟 · 按来源 ${Object.entries(c.funnel_by_source||{}).map(([k,v])=>esc(k)+" "+Object.values(v).reduce((a,b)=>a+b,0)).join(" · ")||"无"}</p>
         <p>拟推 ${s.delivery_summary.shadow_ready} · 平台接受 ${s.delivery_summary.platform_accepted} · 失败 ${s.delivery_summary.failed} · 结果未知 ${s.delivery_summary.unknown} · 手机实收待确认</p>
-        <details><summary>缺失与异常时段 · 日志写入丢弃 ${r.lost} 条</summary>${c.missing.map(x=>esc(x.join(" "))).join("<br>")||"无记录"}</details>`;
+        <details id="opsMissingDetails" ${prevMissOpen?"open":""}><summary>缺失与异常时段 · 日志写入丢弃 ${r.lost} 条</summary>${c.missing.map(x=>esc(x.join(" "))).join("<br>")||"无记录"}</details>`;
       node("logRows").innerHTML=r.events.map(e=>`<tr><td>${esc(e.ts)}</td><td>${e.source==="auto"?"系统":"手动"}</td><td>${esc(jobs[e.job]||e.job)}</td><td>${esc(e.symbol)}</td><td class="${e.severity==="error"?"up":""}">${esc(labels[e.reason]||e.reason)}</td><td>${e.duration??"—"}</td></tr>`).join("")||'<tr><td colspan="6">此范围未采集到事件</td></tr>';
       node("logNext").disabled=r.events.length<50;
       const v=await api("/api/reports/daily?day="+r.day);

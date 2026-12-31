@@ -899,7 +899,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                     triggered_price=price,
                     triggered_at=now_str,
                 )
-                if not was_voided and not market_entry_blocked:
+                if not was_voided and mkt.get("level") != "unconfirmed":
                     msg = f"计划作废：{name}现价 {price:.2f} 元已跌破计划软止损({inv_ref:.2f}元)，今日不再触发买点提醒。"
                     _emit(c, name, entity, "buy_void_soft", f"{inv_ref:.2f}", "info", "跌破计划软止损·今日作废", msg, price)
                 continue
@@ -907,15 +907,13 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if _is_voided_today(today_str, c, "high_open") or _is_voided_today(today_str, c, "soft_stop"):
                 continue
 
-            # 3) 规则 4-A：大盘红灯或指数未确认时，静默实盘自选的接近与到价买点提醒
-            if market_entry_blocked:
-                event("star","MARKET_RED" if mkt.get("level")=="red" else "MARKET_UNCONFIRMED",c,at=now_dt)
-                if (settings["schedule"].get("watch_red",False) and mkt.get("level")=="red"
-                        and not in_morning_guard and not after_buy_cutoff and session["is_open"]
-                        and not is_code_voided_today(today_str,c) and price<=buy_plan*(1+near_pct)):
-                    _emit(c,name,entity,"observe_red",f"{buy_plan:.2f}","info","星标到价 · 仅观察",
-                          f"{name} {price:.2f}，观察价 {buy_plan:.2f}。大盘红灯，禁止新开仓。",price)
+            # 3) v1.9.3 两层解耦：指数数据未确认时暂停；大盘红灯时不再静默个股星标买点，正常推送并显式标注逆势观察与正式策略受限
+            is_red_market = (mkt.get("level") == "red")
+            if mkt.get("level") == "unconfirmed":
+                event("star", "MARKET_UNCONFIRMED", c, at=now_dt)
                 continue
+            if is_red_market:
+                event("star", "RED_COUNTERTREND_OBS", c, at=now_dt)
 
             # 4) 09:25-09:55 早盘保护期 & 14:50 后：不播报新买点提醒（保护期触达须在 09:55 后重新确认）
             if in_morning_guard or after_buy_cutoff:
@@ -926,6 +924,13 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if c in occupied_dynamic_codes or is_code_voided_today(today_str,c):
                 event("star","DEDUP" if c in occupied_dynamic_codes else "VOIDED",c,at=now_dt)
                 continue
+
+            red_tag = "【红灯逆势机会】" if is_red_market else ""
+            red_note = (
+                " 大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行。"
+                if is_red_market
+                else ""
+            )
 
             if price <= buy_plan:
                 wl_sig_id = f"{today_str}:{c}:wl_buy_hit"
@@ -945,6 +950,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                         "soft_stop": soft_stop,
                         "hard_stop": hard_stop,
                         "target_price": float(w.get("target_price") or 0.0),
+                        "market_today_light": mkt.get("light", ""),
                         "created_at": now_str,
                     },
                     consume_quota=False,
@@ -976,11 +982,14 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                     shared = None
                 shares_txt = (
                     f"，正式计划 {shared['plan_id']} v{shared['version']} · {shared['shares']} 股"
-                    if shared and int(shared.get("shares") or 0) > 0
+                    if (not is_red_market) and shared and int(shared.get("shares") or 0) > 0
                     else "（仅星标到价观察，未做仓位终审）"
                 )
-                msg = f"价格触达：{name}已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元）{shares_txt}，请人工核对大盘、分时与仓位纪律后再决定。"
-                em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", "到达计划买价", msg, price)
+                msg = (
+                    f"价格触达：{name}({c})已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元，防守参考软{soft_stop:.2f}/硬{hard_stop:.2f}，目标 {float(w.get('target_price') or 0.0):.2f}）"
+                    f"{shares_txt}。{red_note}请人工核对大盘、分时与仓位纪律后再决定。"
+                )
+                em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", f"{red_tag}到达计划买价", msg, price)
                 try:
                     if em_res in ("delivered","partial"):
                         update_opportunity_delivery(
@@ -1015,8 +1024,8 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 except Exception:
                     pass
             elif near_pct > 0 and buy_plan < price <= buy_plan * (1.0 + near_pct):
-                msg = f"价格接近：{name}接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。"
-                _emit(c, name, entity, "buy_near", f"{buy_plan:.2f}", "buy_near", "接近计划买价", msg, price)
+                msg = f"价格接近：{name}({c})接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。{red_note}"
+                _emit(c, name, entity, "buy_near", f"{buy_plan:.2f}", "buy_near", f"{red_tag}接近计划买价", msg, price)
 
         if state_dirty:
             _save_delivery_state(today_str)
