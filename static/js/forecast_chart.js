@@ -56,8 +56,9 @@ class ForecastCanvasChart {
     this.render();
   }
 
-  setData(payload, { horizon = "day", activeVer = "V0", showCompareAll = true } = {}) {
+  setData(payload, { horizon = "day", activeVer = "V0", showCompareAll = true, rollingModel = "ewma_log_return" } = {}) {
     this.payload = payload;
+    this.rollingModel = rollingModel;
     this.horizon = String(horizon || "day");
     this.activeVer = activeVer || "V0";
     this.showCompareAll = showCompareAll;
@@ -93,8 +94,8 @@ class ForecastCanvasChart {
     const primaryV = versions[this.activeVer] || versions.V1 || versions.V0 || versions.V2 || null;
     const realM1 = d.real_m1_bars || [];
     const checks = d.node_checks || [];
-    const rollingHist = (d.rolling && d.rolling.history) || [];
-    const rollingLatest = (d.rolling && d.rolling.latest_by_horizon) || {};
+    const rollingHist = (d.rolling?.history || []).filter(r => (r.model_family || "ewma_log_return") === this.rollingModel && r.run_mode !== "research");
+    const rollingLatest = d.rolling?.latest_by_family?.[this.rollingModel] || {};
     const isShort = this.horizon !== "day";
 
     const padL = 56, padR = 24, padT = 26, padB = 28;

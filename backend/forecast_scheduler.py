@@ -45,12 +45,11 @@ def register_active_view_code(code: str) -> None:
         del _ACTIVE_VIEW_CODES[5:]
 
 
-def get_scheduler_status() -> dict:
-    return {
-        **dict(_SCHED_STATE),
-        "feature_store": feature_store.store_stats(),
-        "minute_archive": minute_archive.archive_stats(),
-    }
+def get_scheduler_status(*, with_stats=True) -> dict:
+    status = dict(_SCHED_STATE)
+    if with_stats:
+        status.update(feature_store=feature_store.store_stats(), minute_archive=minute_archive.archive_stats())
+    return status
 
 
 def collect_target_codes(trade_date: str, max_codes: int | None = None) -> list[str]:
@@ -168,6 +167,43 @@ def _maybe_trigger_postclose_feature_store(
         threading.Thread(target=_run_inc, name="v19-auto-fs-inc", daemon=True).start()
 
 
+def sync_rolling_minutes(code, day, now, clock, fetcher, *, suspended=False):
+    """Archive and score on the scheduler thread without depending on daily OHLC."""
+    captured = clock()
+    minute_archive.record_monitor_window(
+        code, day, min("15:00", max("09:31", captured.strftime("%H:%M"))),
+        expected_end_hhmm="15:00", status="suspended" if suspended else "active",
+        note="当日停牌" if suspended else "",
+    )
+    actions = {"m1_archived": 0, "rolling_verified": 0, "rolling_generated": 0}
+    if suspended:
+        return actions
+    raw = fetcher(code)
+    if isinstance(raw, dict):
+        if raw.get("error"):
+            _log_sched_error("forecast_m1", code, raw["error"], now)
+        rows = raw.get("bars", []) if raw.get("is_live") is True else []
+    else:
+        rows = raw or []
+    captured = clock()
+    complete = rolling_forecast.completed_minute_bars(rows, day, captured)
+    if complete:
+        archived = minute_archive.archive_bars(
+            code, day, complete, source="tencent_m1", bar_kind="minute_ohlc", as_of=captured,
+        )
+        actions["m1_archived"] = archived["inserted"] + archived["revised"]
+    stored = minute_archive.get_bars(code, day, "minute_ohlc")
+    if stored:
+        actions["rolling_verified"] = rolling_forecast.verify_pending_predictions(
+            code, day, stored, now_bj=clock(),
+        )["verified"]
+        if (9, 31) <= (captured.hour, captured.minute) < (15, 0):
+            actions["rolling_generated"] = len(rolling_forecast.generate_rolling_forecasts(
+                code, day, stored, now_bj=clock(), families=tuple(rolling_forecast.rolling_models.MODELS), clock_fn=clock,
+            ))
+    return actions
+
+
 def run_forecast_cycle(
     now_bj: dt.datetime | None = None,
     *,
@@ -179,7 +215,8 @@ def run_forecast_cycle(
     fs_retry_backoff_sec: float = 120.0,
 ) -> dict:
     """Execute one idempotent automation tick for V0/V1/V2, 10-node checks, minute archive, and post-close feature store."""
-    now_bj = now_bj or md.now_beijing()
+    clock = md.now_beijing if now_bj is None else lambda: now_bj
+    now_bj = clock()
     today = str(now_bj.date())
     hhmm = (now_bj.hour, now_bj.minute)
     now_str = now_bj.isoformat(timespec="seconds")
@@ -203,7 +240,7 @@ def run_forecast_cycle(
         idx_bars = []
     fmap = md.load_fundamentals_map() or {}
     umap = md.load_universe_map() or {}
-    actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0}
+    actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0, "rolling_generated": 0, "rolling_verified": 0}
 
     # P0-5: Post-close automatic incremental feature-store update runs EVEN IF holdings & watchlist are empty!
     _maybe_trigger_postclose_feature_store(
@@ -214,6 +251,7 @@ def run_forecast_cycle(
 
     codes = codes_override if codes_override is not None else collect_target_codes(today)
     if not codes:
+        _SCHED_STATE["last_actions"] = dict(actions)
         _SCHED_STATE["last_run"] = now_str
         _SCHED_STATE["last_summary"] = (
             "无持仓或重点跟踪股票（已触发收盘特征库增量更新）"
@@ -235,7 +273,7 @@ def run_forecast_cycle(
         quotes = quotes_override
     elif (9, 25) <= hhmm <= (15, 10):
         try:
-            quotes = md.fetch_realtime_quotes(codes) or {}
+            quotes = md.fetch_realtime_quotes(codes, route_group="scanner") or {}
         except Exception as exc:
             _log_sched_error("forecast_quotes", "", exc, now_bj)
             quotes = {}
@@ -251,13 +289,19 @@ def run_forecast_cycle(
             return feature_store.sim_mod.build_historical_samples({code: bars}, as_of_day, max_per_stock=30)
         return []
 
-    def _completed_hhmm(dt_bj: dt.datetime) -> str:
-        eff = dt_bj - dt.timedelta(seconds=3)
-        return eff.strftime("%H:%M")
 
-    completed_cutoff = _completed_hhmm(now_bj)
-
+    fetcher = minutes_fetcher or (
+        lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
+    )
     for code in codes:
+        q = quotes.get(code) or {}
+        if (9, 31) <= hhmm <= (15, 20):
+            try:
+                totals = sync_rolling_minutes(code, today, now_bj, clock, fetcher, suspended=bool(q.get("is_suspended")))
+                for key, value in totals.items():
+                    actions[key] += value
+            except Exception as exc:
+                _log_sched_error("forecast_m1", code, exc, now_bj)
         bars, is_demo_bars = md.load_stock_bars(code, limit=200)
         if is_demo_bars or len(bars) < 66:
             continue
@@ -349,50 +393,9 @@ def run_forecast_cycle(
                 if res:
                     actions["node_checks"] += 1
 
-        # 6) Archive REAL completed 1m OHLC bars via fetch_intraday_m1_ohlc & backfill missed nodes
+        # Daily trajectories have separate requirements. Minute collection does not
+        # wait for daily history or a frozen V0/V1/V2.
         if (9, 31) <= hhmm <= (15, 20):
-            try:
-                is_susp = bool(q.get("is_suspended"))
-                start_tag = min("15:00", max("09:31", completed_cutoff))
-                minute_archive.record_monitor_window(
-                    code, today, start_tag,
-                    expected_end_hhmm="15:00",
-                    status="suspended" if is_susp else "active",
-                    note="当日停牌" if is_susp else "",
-                )
-            except Exception as exc:
-                _log_sched_error("forecast_m1_window", code, exc, now_bj)
-            fetcher = minutes_fetcher or (
-                lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
-            )
-            try:
-                m1_raw = fetcher(code)
-                if isinstance(m1_raw, dict):
-                    if m1_raw.get("error"):
-                        _log_sched_error("forecast_m1", code, m1_raw.get("error"), now_bj)
-                    m1_list = m1_raw.get("bars", []) if m1_raw.get("is_live", True) else []
-                else:
-                    m1_list = m1_raw or []
-                # Strictly exclude any in-progress/forming minute beyond completed_cutoff!
-                completed_bars = [
-                    b for b in m1_list
-                    if str(b.get("time") or "") and (hhmm >= (15, 1) or str(b["time"]) <= completed_cutoff)
-                ]
-                if completed_bars:
-                    ar = minute_archive.archive_bars(code, today, completed_bars, source="tencent_m1", bar_kind="minute_ohlc")
-                    actions["m1_archived"] += ar["inserted"] + ar["revised"]
-                    # Chapter 4.2 & 4.3: Verify pending rolling predictions & generate new 1/3/5/15/30m forecasts on completed 1m bars
-                    try:
-                        all_today_m1 = [b for b in minute_archive.get_bars(code, today, "minute_ohlc") if b["complete"]]
-                        if all_today_m1:
-                            rolling_forecast.verify_pending_predictions(code, today, all_today_m1, now_bj=now_bj)
-                            if (9, 31) <= hhmm <= (14, 59):
-                                rolling_forecast.generate_rolling_forecasts(code, today, all_today_m1, now_bj=now_bj)
-                    except Exception as rf_exc:
-                        _log_sched_error("rolling_forecast", code, rf_exc, now_bj)
-            except Exception as exc:
-                _log_sched_error("forecast_m1", code, exc, now_bj)
-
             # Backfill any missed past nodes from verified complete local minute_bars
             if versions:
                 stored_m1 = {b["time"]: b for b in minute_archive.get_bars(code, today, "minute_ohlc") if b["complete"]}
@@ -423,6 +426,7 @@ def run_forecast_cycle(
                     except Exception as exc:
                         _log_sched_error("forecast_daily_eval", code, exc, now_bj)
 
+    _SCHED_STATE["last_actions"] = dict(actions)
     _SCHED_STATE["last_run"] = now_str
     _SCHED_STATE["last_summary"] = (
         f"{today} 目标 {len(codes)} 股：V0+{actions['v0']} V1+{actions['v1']} V2+{actions['v2']} "

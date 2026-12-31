@@ -16,13 +16,19 @@ Implements Chapters 4.2, 4.3, 5, 6, 7, and 8 of the v1.9.4 unified specification
 """
 
 import datetime as dt
+import hashlib
 import json
 import math
 import uuid
 from statistics import fmean
+import threading
+import time
 
-from . import db, ledger, minute_archive
+from . import db, ledger, minute_archive, rolling_models
+from .market_data import BJ_TZ, parse_quote_timestamp_bj
 from .model_config import MODEL_CONFIG_VERSION, ROLLING_CONFIG
+
+ROLLING_MODEL_VERSION = "v1.9.4-rolling-2"
 
 HORIZONS_ALL = (1, 3, 5, 15, 30)
 HORIZONS_ROLLING = (5, 15, 30)
@@ -75,6 +81,9 @@ _SCHEMA_SQL = (
     )""",
     "CREATE INDEX IF NOT EXISTS idx_rp_code_date ON rolling_predictions(code, trade_date, horizon_min)",
     "CREATE INDEX IF NOT EXISTS idx_rp_status_date ON rolling_predictions(status, trade_date)",
+    """CREATE TABLE IF NOT EXISTS rolling_prediction_audit (
+        pred_id TEXT PRIMARY KEY, reason TEXT NOT NULL, recorded_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS model_registry (
         model_id TEXT PRIMARY KEY,
         horizon_min INTEGER NOT NULL,
@@ -98,6 +107,9 @@ _DEFAULT_MODELS = (
     ("rolling_30m_ewma", 30, "intraday_rolling", "ewma_log_return", "experimental", "30分钟对数收益率+EWMA动态波动基线"),
     ("micro_1m_ewma", 1, "experimental_micro", "ewma_log_return", "experimental", "1分钟实验性精细研究模型（不作实盘信号）"),
     ("micro_3m_ewma", 3, "experimental_micro", "ewma_log_return", "experimental", "3分钟实验性精细研究模型（不作实盘信号）"),
+    ("momentum_reversion_research", 15, "intraday_rolling", "momentum_reversion", "experimental", "动量与均值回归，固定参数待验证"),
+    ("kalman_local_trend_research", 15, "intraday_rolling", "kalman_local_trend", "experimental", "卡尔曼局部趋势，固定参数待验证"),
+    ("ridge_ext", 15, "research_framework", "ridge_regression", "data_insufficient", "正则化回归待训练"),
     ("kalman_trend_ext", 15, "research_framework", "kalman_filter", "data_insufficient", "Kalman Filter 动态趋势框架（待≥30交易日真实分钟训练）"),
     ("minute_knn_ext", 15, "research_framework", "minute_knn", "data_insufficient", "分钟相似路径 KNN 框架（待≥30交易日真实分钟训练）"),
     ("quantile_reg_ext", 15, "research_framework", "quantile_regression", "data_insufficient", "分位数回归框架（待≥30交易日真实分钟训练）"),
@@ -109,7 +121,17 @@ def ensure_schema(conn=None):
     def _init(c):
         for sql in _SCHEMA_SQL:
             c.execute(sql)
-        for mid, hmin, tier, fam, st, note in _DEFAULT_MODELS:
+        columns = {r[1] for r in c.execute("PRAGMA table_info(rolling_predictions)")}
+        defaults = {"config_fingerprint": "", "run_mode": "legacy", "model_family": "ewma_log_return"}
+        if not defaults.keys() <= columns and not c.in_transaction:
+            c.execute("BEGIN IMMEDIATE")
+            columns = {r[1] for r in c.execute("PRAGMA table_info(rolling_predictions)")}
+        for column, default in defaults.items():
+            if column not in columns:
+                c.execute(f"ALTER TABLE rolling_predictions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+        existing = {r[0] for r in c.execute("SELECT model_id FROM model_registry")}
+        missing = [model for model in _DEFAULT_MODELS if model[0] not in existing]
+        for mid, hmin, tier, fam, st, note in missing:
             c.execute(
                 """INSERT OR IGNORE INTO model_registry
                    (model_id, horizon_min, tier, family, status, version, params_json, note)
@@ -195,21 +217,23 @@ def compute_vwap_verified(bars_1m: list[dict], *, volume_in_lots: bool = True) -
         return {"vwap": None, "status": "no_bars"}
     if any(b.get("amount") is None or b.get("volume") is None for b in bars_1m):
         return {"vwap": None, "status": "amount_or_volume_missing"}
-    tot_amt = sum(float(b["amount"]) for b in bars_1m)
-    tot_vol = sum(float(b["volume"]) for b in bars_1m)
-    if tot_amt <= 0 or tot_vol <= 0:
+    tot_amt = shares = 0.0
+    for bar in bars_1m:
+        # Legacy unlabelled production archives cannot establish the input unit.
+        implicit = ("lots" if volume_in_lots else "shares") if not bar.get("source") else None
+        volume_unit = bar.get("volume_unit") or implicit
+        amount_unit = bar.get("amount_unit") or ("yuan" if not bar.get("source") else None)
+        if volume_unit not in {"shares", "lots"} or amount_unit != "yuan":
+            return {"vwap": None, "status": "unit_unverified"}
+        amount = minute_archive._opt_nonneg_num(bar["amount"])
+        volume = minute_archive._opt_nonneg_num(bar["volume"])
+        if amount is None or volume is None:
+            return {"vwap": None, "status": "invalid_amount_or_volume"}
+        tot_amt += amount
+        shares += volume * (100 if volume_unit == "lots" else 1)
+    if tot_amt <= 0 or shares <= 0:
         return {"vwap": None, "status": "zero_turnover"}
-    last_close = float(bars_1m[-1]["close"])
-    shares = tot_vol * 100.0 if volume_in_lots else tot_vol
-    vwap_cand = tot_amt / shares
-    # Self-check unit consistency against last close (if source already sent shares instead of lots)
-    if last_close > 0 and (vwap_cand < last_close * 0.2 or vwap_cand > last_close * 5.0):
-        alt = tot_amt / tot_vol
-        if last_close * 0.5 <= alt <= last_close * 2.0:
-            vwap_cand = alt
-        else:
-            return {"vwap": None, "status": "unit_mismatch"}
-    return {"vwap": round(vwap_cand, 4), "status": "verified"}
+    return {"vwap": round(tot_amt / shares, 4), "status": "verified"}
 
 
 def compute_obi(orderbook: dict | None) -> dict:
@@ -256,7 +280,7 @@ def estimate_session_vol_multiplier(code: str, session_bucket: str, as_of_date: 
             t_prev, p_prev = pts[i - 1]
             t_cur, p_cur = pts[i]
             # Never compute return across lunch break
-            if t_prev <= "11:30" and t_cur >= "13:00":
+            if not _adjacent(t_prev, t_cur):
                 continue
             r2 = math.log(p_cur / p_prev) ** 2
             all_r2.append(r2)
@@ -267,6 +291,63 @@ def estimate_session_vol_multiplier(code: str, session_bucket: str, as_of_date: 
     mult = math.sqrt(fmean(sess_r2) / fmean(all_r2))
     mult = round(max(0.6, min(1.8, mult)), 3)
     return {"multiplier": mult, "history_days": len(by_day), "status": "empirical"}
+
+
+def _market_clock(now):
+    if now is None:
+        return dt.datetime.now(BJ_TZ)
+    return now.astimezone(BJ_TZ) if now.tzinfo else now.replace(tzinfo=BJ_TZ)
+
+
+def _adjacent(first, second):
+    a, b = _hhmm_to_min(first), _hhmm_to_min(second)
+    return a is not None and b is not None and b == a + 1
+
+
+def completed_minute_bars(rows, day, now):
+    """Only finite, date-aligned exchange minute ends visible at the as-of time."""
+    if not ledger.trading(day) or day > now.date().isoformat():
+        return []
+    buffer_sec = ROLLING_CONFIG["minute_close_buffer_sec"]
+    cutoff = now - dt.timedelta(seconds=buffer_sec)
+    bars = {}
+    for bar in rows or ():
+        minute = str(bar.get("time", ""))[:5]
+        raw_stamp = bar.get("source_time") or bar.get("ts")
+        if raw_stamp:
+            timestamp = "".join(ch for ch in str(raw_stamp) if ch.isdigit())
+            if len(timestamp) == 12:
+                timestamp += "00"
+            source_at = parse_quote_timestamp_bj(timestamp)
+            if source_at is not None and (source_at.date().isoformat() != day or source_at > cutoff):
+                continue
+        if (
+            minute not in minute_archive._TRADING_MINUTES_240
+            or not bar.get("complete", True)
+            or bar.get("is_demo")
+            or bar.get("suspended")
+            or bar.get("bar_kind", "minute_ohlc") != "minute_ohlc"
+            or any(bar.get(key) not in (None, "", day) for key in ("date", "trade_date"))
+            or dt.datetime.fromisoformat(f"{day} {minute}:00").replace(tzinfo=BJ_TZ) > cutoff
+        ):
+            continue
+        prices = [bar.get(key) for key in ("open", "high", "low", "close")]
+        if not all(minute_archive._valid_num(price) for price in prices):
+            continue
+        opening, high, low, close = prices
+        if low <= min(opening, close) <= max(opening, close) <= high:
+            bars[minute] = bar
+    return [bars[minute] for minute in sorted(bars)]
+
+
+def _continuous_tail(completed):
+    start = len(completed) - 1
+    while start > 0:
+        a, b = completed[start - 1:start + 1]
+        if not _adjacent(a["time"][:5], b["time"][:5]) or a.get("source") != b.get("source"):
+            break
+        start -= 1
+    return completed[start:]
 
 
 def generate_rolling_forecasts(
@@ -280,32 +361,34 @@ def generate_rolling_forecasts(
     orderbook: dict | None = None,
     horizons: tuple[int, ...] = HORIZONS_ALL,
     ewma_lambda: float | None = None,
+    run_mode: str = "live",
+    families: tuple[str, ...] = ("ewma_log_return",),
+    clock_fn=None,
 ) -> list[dict]:
-    """Generate & persist immutable 1/3/5/15/30m rolling predictions from completed real 1m bars.
-
-    - Strictly causal: only uses completed 1m bars up to latest bar time (data_cutoff_time).
-    - Zero-drift unbiased research baseline until >=30 trading days OOS training validates any drift model.
-    - Independent horizon volatility scaling + empirical session volatility multiplier.
-    - Rejects cross-lunch or post-close horizons with is_cross_session=1 & status='unverifiable'.
-    """
+    """Freeze research signals. The live mode records only fresh, future-target cases."""
     code = db.valid_code(code)
-    completed = [b for b in (bars_1m or []) if b.get("complete", True) and b.get("close") and float(b["close"]) > 0]
+    now = _market_clock(now_bj)
+    if run_mode not in ("live", "research"):
+        raise ValueError("未知预测运行模式")
+    if run_mode == "live" and trade_date != now.date().isoformat():
+        return []
+    completed = completed_minute_bars(bars_1m, trade_date, now)
     if not completed:
         return []
-    completed.sort(key=lambda x: str(x.get("time") or ""))
     latest = completed[-1]
-    cutoff = str(latest["time"])[:5]
+    cutoff = latest["time"][:5]
     ref_price = float(latest["close"])
-    issued_at = (now_bj or dt.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
-
-    closes = [float(b["close"]) for b in completed]
+    cutoff_dt = dt.datetime.fromisoformat(f"{trade_date} {cutoff}:00").replace(tzinfo=BJ_TZ)
+    if run_mode == "live" and (now - cutoff_dt).total_seconds() > ROLLING_CONFIG["max_cutoff_age_sec"]:
+        return []
+    closes = [float(b["close"]) for b in _continuous_tail(completed)]
     ew = compute_ewma_volatility(closes, lam=ewma_lambda)
     # Fallback conservative 1m sigma if fewer than 2 bars (0.15% per minute research floor)
     sigma_1m = float(ew["sigma_1m"]) if ew["sigma_1m"] is not None else 0.0015
     sigma_1m = max(0.0005, min(0.02, sigma_1m))
     sess = classify_intraday_session(cutoff)
     sess_vol = estimate_session_vol_multiplier(code, sess, trade_date)
-    vwap_info = compute_vwap_verified(completed)
+    vwap_info = compute_vwap_verified(completed, volume_in_lots=not latest.get("source"))
     obi_info = compute_obi(orderbook)
 
     # Support / Resistance fallback from completed intraday extremes if not provided
@@ -319,15 +402,27 @@ def generate_rolling_forecasts(
 
     with db.get_conn() as c:
         ensure_schema(c)
-        for h in horizons:
+        if not c.in_transaction:
+            c.execute("BEGIN IMMEDIATE")
+        issue_clock = _market_clock(clock_fn()) if run_mode == "live" and clock_fn else now
+        if run_mode == "live" and not (0 <= (issue_clock - cutoff_dt).total_seconds() <= ROLLING_CONFIG["max_cutoff_age_sec"]):
+            return []
+        issued_at = issue_clock.strftime("%Y-%m-%d %H:%M:%S")
+        fingerprint = hashlib.sha256(json.dumps(
+            {"config": ROLLING_CONFIG, "lambda": ew["lambda"]}, sort_keys=True,
+        ).encode()).hexdigest()
+        for h, family in ((h, family) for family in families for h in horizons):
             h_int = int(h)
             tier = "experimental_micro" if h_int in HORIZONS_EXPERIMENTAL else "intraday_rolling"
             target_hhmm, is_cross, cross_note = resolve_target_minute(cutoff, h_int)
 
             # Independent horizon sigma (with empirical session adjustment; never splitting 30m into 1m!)
             sigma_h = sigma_1m * math.sqrt(h_int) * float(sess_vol["multiplier"])
-            # Initial research baseline: zero drift r_pred = 0 (never fabricates momentum without OOS proof!)
-            r_pred = 0.0
+            if target_hhmm and issue_clock >= dt.datetime.fromisoformat(f"{trade_date} {target_hhmm}:00").replace(tzinfo=BJ_TZ):
+                continue
+            r_pred = rolling_models.MODELS[family](closes, h_int)
+            if r_pred is None:
+                continue
             p_pred = round(ref_price * math.exp(r_pred), 2)
             p_low = round(ref_price * math.exp(r_pred - z80 * sigma_h), 2)
             p_high = round(ref_price * math.exp(r_pred + z80 * sigma_h), 2)
@@ -342,7 +437,10 @@ def generate_rolling_forecasts(
             status = "unverifiable" if is_cross else "pending"
             cred = "experimental_uncalibrated" if tier == "experimental_micro" else "research_baseline_uncalibrated"
             pred_id = f"rp_{code}_{trade_date}_{cutoff.replace(':', '')}_{h_int}m_{uuid.uuid4().hex[:6]}"
-            model_name = f"ewma_log_return_{h_int}m"
+            # Qualify the storage key without rewriting old immutable rows.
+            model_name = f"{family}_{h_int}m@{ROLLING_MODEL_VERSION}@{fingerprint}@{run_mode}"
+            if family != "ewma_log_return":
+                cred = "research_candidate_uncalibrated"
 
             rec = {
                 "pred_id": pred_id,
@@ -351,7 +449,7 @@ def generate_rolling_forecasts(
                 "horizon_min": h_int,
                 "tier": tier,
                 "model_name": model_name,
-                "model_version": MODEL_CONFIG_VERSION,
+                "model_version": ROLLING_MODEL_VERSION,
                 "issued_at": issued_at,
                 "data_cutoff_time": cutoff,
                 "target_time": target_hhmm or "CROSS_SESSION",
@@ -367,7 +465,10 @@ def generate_rolling_forecasts(
                 "session_bucket": sess,
                 "vwap": vwap_info["vwap"],
                 "obi": obi_info["obi"],
-                "direction": "flat",
+                "direction": "up" if p_pred > ref_price * 1.001 else "down" if p_pred < ref_price * 0.999 else "flat",
+                "model_family": family,
+                "run_mode": run_mode,
+                "config_fingerprint": fingerprint,
                 "support_level": sup,
                 "resistance_level": res,
                 "invalidation_price": inval,
@@ -376,14 +477,14 @@ def generate_rolling_forecasts(
                 "is_cross_session": 1 if is_cross else 0,
                 "verify_note": cross_note,
             }
-            c.execute(
+            inserted = c.execute(
                 """INSERT OR IGNORE INTO rolling_predictions (
                     pred_id, code, trade_date, horizon_min, tier, model_name, model_version,
                     issued_at, data_cutoff_time, target_time, ref_price, pred_return, pred_price,
                     pred_low, pred_high, pred_max_high, pred_min_low, ewma_vol, ewma_lambda,
                     session_bucket, vwap, obi, direction, support_level, resistance_level,
-                    invalidation_price, credibility_status, status, is_cross_session, verify_note
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    invalidation_price, credibility_status, status, is_cross_session, verify_note, model_family, run_mode, config_fingerprint
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec["pred_id"], rec["code"], rec["trade_date"], rec["horizon_min"], rec["tier"],
                     rec["model_name"], rec["model_version"], rec["issued_at"], rec["data_cutoff_time"],
@@ -392,9 +493,11 @@ def generate_rolling_forecasts(
                     rec["ewma_vol"], rec["ewma_lambda"], rec["session_bucket"], rec["vwap"], rec["obi"],
                     rec["direction"], rec["support_level"], rec["resistance_level"], rec["invalidation_price"],
                     rec["credibility_status"], rec["status"], rec["is_cross_session"], rec["verify_note"],
+                    rec["model_family"], rec["run_mode"], rec["config_fingerprint"],
                 ),
             )
-            results.append(rec)
+            if inserted.rowcount:
+                results.append(rec)
     return results
 
 
@@ -429,9 +532,10 @@ def _interval_score(actual: float, low: float, high: float, alpha: float = 0.20)
 def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], *, now_bj: dt.datetime | None = None) -> dict:
     """Causally verify pending rolling predictions once target_time bar is completed (never overwrites verified rows)."""
     code = db.valid_code(code)
-    completed = [b for b in (bars_1m or []) if b.get("complete", True) and b.get("close") and float(b["close"]) > 0]
+    now = _market_clock(now_bj)
+    completed = completed_minute_bars(bars_1m, trade_date, now)
     bar_map = {str(b["time"])[:5]: b for b in completed}
-    verified_at = (now_bj or dt.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    verified_at = now.strftime("%Y-%m-%d %H:%M:%S")
     verified_n = 0
     alpha = float(ROLLING_CONFIG["interval_alpha"])
 
@@ -440,6 +544,7 @@ def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], 
         rows = c.execute(
             """SELECT * FROM rolling_predictions
                WHERE code=? AND trade_date=? AND status='pending' AND is_cross_session=0
+               AND NOT EXISTS (SELECT 1 FROM rolling_prediction_audit a WHERE a.pred_id=rolling_predictions.pred_id)
                ORDER BY data_cutoff_time ASC""",
             (code, trade_date),
         ).fetchall()
@@ -447,11 +552,13 @@ def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], 
             d = dict(r)
             target_t = str(d["target_time"])
             cutoff_t = str(d["data_cutoff_time"])
-            # Strict causal check: target_time MUST be strictly later than data_cutoff_time!
-            if target_t <= cutoff_t:
+            cutoff_at = f"{trade_date} {cutoff_t}:00"
+            target_at = f"{trade_date} {target_t}:00"
+            expected_target, crosses_session, _ = resolve_target_minute(cutoff_t, d["horizon_min"])
+            if crosses_session or target_t != expected_target or not cutoff_at <= d["issued_at"] < target_at:
                 c.execute(
-                    "UPDATE rolling_predictions SET status='unverifiable', verify_note='因果时间异常(target<=cutoff)', verified_at=? WHERE pred_id=?",
-                    (verified_at, d["pred_id"]),
+                    "INSERT OR IGNORE INTO rolling_prediction_audit VALUES (?, ?, ?)",
+                    (d["pred_id"], "预测生成时间不在数据截止与目标之间", verified_at),
                 )
                 continue
             t_bar = bar_map.get(target_t)
@@ -460,13 +567,12 @@ def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], 
             actual_p = float(t_bar["close"])
             if not math.isfinite(actual_p) or actual_p <= 0:
                 continue
-            win_bars = [
-                bar_map[t]
-                for t in sorted(bar_map.keys())
-                if cutoff_t < t <= target_t
-            ]
-            actual_hi = max(float(b.get("high") or b["close"]) for b in win_bars) if win_bars else actual_p
-            actual_lo = min(float(b.get("low") or b["close"]) for b in win_bars) if win_bars else actual_p
+            expected = [t for t in minute_archive._TRADING_MINUTES_240 if cutoff_t < t <= target_t]
+            # Target close is useful even when there is no evidence for the entire path.
+            full_window = len(expected) == d["horizon_min"] and all(t in bar_map for t in expected)
+            win_bars = [bar_map[t] for t in expected] if full_window else []
+            actual_hi = max(b["high"] for b in win_bars) if full_window else None
+            actual_lo = min(b["low"] for b in win_bars) if full_window else None
 
             pred_p = float(d["pred_price"])
             ref_p = float(d["ref_price"])
@@ -480,21 +586,22 @@ def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], 
             act_dir = "up" if actual_p > ref_p * 1.001 else ("down" if actual_p < ref_p * 0.999 else "flat")
             dir_hit = 1 if act_dir == str(d["direction"]) else 0
             iscore = _interval_score(actual_p, p_low, p_high, alpha=alpha)
-            obs_out = _classify_obstacle_hit_order(win_bars, d.get("support_level"), d.get("resistance_level"))
+            obs_out = _classify_obstacle_hit_order(win_bars, d.get("support_level"), d.get("resistance_level")) if full_window else "unknown_missing_minutes"
 
-            c.execute(
+            updated = c.execute(
                 """UPDATE rolling_predictions
                    SET status='verified', actual_price=?, actual_high=?, actual_low=?,
                        abs_error=?, rel_error=?, baseline_abs_error=?, in_band=?,
                        direction_hit=?, interval_score=?, obstacle_outcome=?,
-                       verify_note='真实完成分钟K线核验', verified_at=?
+                       verify_note=?, verified_at=?
                    WHERE pred_id=? AND status='pending'""",
                 (
                     actual_p, actual_hi, actual_lo, abs_err, rel_err, base_err,
-                    in_band, dir_hit, iscore, obs_out, verified_at, d["pred_id"],
+                    in_band, dir_hit, iscore, obs_out,
+                    "真实完成分钟K线核验" if full_window else "仅目标收盘价可核验，预测窗口缺分钟", verified_at, d["pred_id"],
                 ),
             )
-            verified_n += 1
+            verified_n += updated.rowcount
     return {"code": code, "trade_date": trade_date, "verified": verified_n}
 
 
@@ -508,23 +615,48 @@ def get_stock_rolling_summary(code: str, trade_date: str) -> dict:
             for r in c.execute(
                 """SELECT * FROM rolling_predictions
                    WHERE code=? AND trade_date=?
-                   ORDER BY data_cutoff_time DESC, horizon_min ASC""",
+                   AND NOT EXISTS (SELECT 1 FROM rolling_prediction_audit a WHERE a.pred_id=rolling_predictions.pred_id)
+                   ORDER BY data_cutoff_time DESC, horizon_min ASC, (model_family != 'ewma_log_return'), (run_mode != 'live')""",
                 (code, trade_date),
             ).fetchall()
         ]
     latest_by_h: dict[int, dict] = {}
+    latest_by_family = {}
     for r in rows:
         h = int(r["horizon_min"])
-        if h not in latest_by_h:
-            latest_by_h[h] = r
+        by_horizon = latest_by_family.setdefault(r["model_family"], {})
+        by_horizon.setdefault(h, r)
+        if r["model_family"] == "ewma_log_return":
+            latest_by_h.setdefault(h, r)
     return {
         "code": code,
         "trade_date": trade_date,
         "latest_by_horizon": latest_by_h,
+        "latest_by_family": latest_by_family,
         "history": rows[:120],
         "verified_count": sum(1 for r in rows if r["status"] == "verified"),
         "pending_count": sum(1 for r in rows if r["status"] == "pending"),
     }
+
+
+_BOARD_LOCK = threading.Lock()
+_BOARD_CACHE = {}
+
+
+def cached_leaderboard(*, window_days=None, code=None):
+    """Reuse the default and requested summaries across tabs and quotes."""
+    key = (db.DB_PATH, window_days, code)
+    with _BOARD_LOCK:
+        stored = _BOARD_CACHE.get(key)
+        if stored and time.monotonic() - stored[0] < 60:
+            return dict(stored[1])
+    computed = compute_leaderboard(window_days=window_days, code=code)
+    with _BOARD_LOCK:
+        if len(_BOARD_CACHE) >= 32:
+            oldest = min(_BOARD_CACHE, key=lambda k: _BOARD_CACHE[k][0])
+            _BOARD_CACHE.pop(oldest)
+        _BOARD_CACHE[key] = (time.monotonic(), computed)
+    return dict(computed)
 
 
 def compute_leaderboard(*, window_days: int | None = None, code: str | None = None) -> dict:
@@ -543,7 +675,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             recent_dates = [
                 r[0]
                 for r in c.execute(
-                    "SELECT DISTINCT trade_date FROM rolling_predictions WHERE status='verified' ORDER BY trade_date DESC LIMIT ?",
+                    "SELECT DISTINCT trade_date FROM rolling_predictions WHERE status='verified' AND run_mode='live' ORDER BY trade_date DESC LIMIT ?",
                     (int(window_days),),
                 ).fetchall()
             ]
@@ -557,29 +689,37 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         ver_rows = [
             dict(r)
             for r in c.execute(
-                f"SELECT * FROM rolling_predictions WHERE status='verified'{date_clause} ORDER BY trade_date ASC, data_cutoff_time ASC",
+                f"""SELECT * FROM rolling_predictions WHERE run_mode='live' AND status='verified'
+                     AND NOT EXISTS (SELECT 1 FROM rolling_prediction_audit a WHERE a.pred_id=rolling_predictions.pred_id)
+                     {date_clause} ORDER BY trade_date ASC, data_cutoff_time ASC""",
                 params,
             ).fetchall()
         ]
 
-    # Group by (horizon_min, model_name, tier) AND date-grouped stats (to avoid overlapping rolling window inflation!)
-    grouped: dict[tuple[int, str, str], list[dict]] = {}
-    for r in ver_rows:
-        key = (int(r["horizon_min"]), str(r["model_name"]), str(r["tier"]))
-        grouped.setdefault(key, []).append(r)
-
-    entries: list[dict] = []
+    # Different configuration fingerprints never share a score group.
+    groups = {}
+    for record in ver_rows:
+        key = (record["horizon_min"], record["model_family"], record["model_version"], record["config_fingerprint"])
+        groups.setdefault(key, []).append(record)
+    entries = []
+    keys = sorted(groups, key=lambda x: (x[1] != "ewma_log_return", x))
     for h in HORIZONS_ALL:
+        if not any(item[0] == h and item[1] == "ewma_log_return" for item in keys):
+            keys.append((h, "ewma_log_return", ROLLING_MODEL_VERSION, ""))
+    keys.sort(key=lambda x: (x[1] != "ewma_log_return", x))
+    for h, family, version, fingerprint in keys:
         tier = "experimental_micro" if h in HORIZONS_EXPERIMENTAL else "intraday_rolling"
-        mname = f"ewma_log_return_{h}m"
-        items = grouped.get((h, mname, tier), [])
+        mname = f"{family}_{h}m"
+        items = groups.get((h, family, version, fingerprint), [])
         distinct_days = sorted({x["trade_date"] for x in items})
         n = len(items)
         if n == 0:
             entries.append(
                 {
                     "horizon_min": h,
-                    "label": f"{h}分钟{'（实验）' if tier == 'experimental_micro' else '（滚动）'}",
+                    "label": f"{h}分钟 · {rolling_models.LABELS.get(family, family)}",
+                    "model_version": version,
+                    "config_fingerprint": fingerprint,
                     "model_name": mname,
                     "tier": tier,
                     "status": "data_insufficient",
@@ -609,6 +749,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         day_bmaes = [fmean(float(x["baseline_abs_error"]) for x in dlist) for dlist in by_day.values()]
         mae = round(fmean(day_maes), 4)
         bmae = round(fmean(day_bmaes), 4)
+        rmse = round(math.sqrt(fmean(fmean(x["abs_error"] ** 2 for x in group) for group in by_day.values())), 4)
         rel_pct = round(100.0 * fmean(float(x["rel_error"]) for x in items), 3)
         if bmae <= 1e-12:
             skill = None
@@ -639,7 +780,9 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         entries.append(
             {
                 "horizon_min": h,
-                "label": f"{h}分钟{'（实验）' if tier == 'experimental_micro' else '（滚动）'}",
+                "label": f"{h}分钟 · {rolling_models.LABELS.get(family, family)}",
+                    "model_version": version,
+                    "config_fingerprint": fingerprint,
                 "model_name": mname,
                 "tier": tier,
                 "status": st_code,
@@ -647,6 +790,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                 "verified_samples": n,
                 "distinct_days": days_n,
                 "mae": mae,
+                "rmse": rmse,
                 "baseline_mae": bmae,
                 "rel_error_pct": rel_pct,
                 "skill": skill,
@@ -662,7 +806,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
 
     return {
         "window_days": window_days or "all",
-        "model_version": MODEL_CONFIG_VERSION,
+        "model_version": ROLLING_MODEL_VERSION,
         "horizons": entries,
         "registry": reg_rows,
         "note": "所有短周期模型默认处于研究观察模式；采用按交易日分组均值评估防止重叠窗口虚增样本；绝不自动修改实盘交易纪律。",
@@ -744,3 +888,22 @@ def analyze_deviation(
         "summary": f"现价 {actual_price:.2f} 偏离预测中位 {pred_price:.2f}（{diff:+.2f} / {diff_pct:+.2f}%）：{'；'.join(factors)}。",
         "reassess_needed": True,
     }
+
+
+def daily_scorecard(trade_date):
+    """Date-local research metrics for the report. Does not expose account data."""
+    with db.get_conn() as connection:
+        ensure_schema(connection)
+        rows = connection.execute(
+            """SELECT model_family, horizon_min, model_version, config_fingerprint,
+                      COUNT(*) total, COUNT(abs_error) verified, AVG(abs_error) mae,
+                      AVG(baseline_abs_error) baseline_mae, AVG(in_band) coverage,
+                      SUM(CASE WHEN obstacle_outcome='unknown_missing_minutes' THEN 1 ELSE 0 END) path_missing
+                 FROM rolling_predictions r
+                WHERE trade_date=? AND run_mode='live'
+                  AND NOT EXISTS (SELECT 1 FROM rolling_prediction_audit a WHERE a.pred_id=r.pred_id)
+                GROUP BY model_family,horizon_min,model_version,config_fingerprint
+                ORDER BY horizon_min,model_family""",
+            (trade_date,),
+        ).fetchall()
+    return [dict(row) for row in rows]

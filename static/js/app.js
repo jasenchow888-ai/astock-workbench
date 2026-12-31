@@ -1087,6 +1087,11 @@ async function refreshCurrentChartLive(silent = false) {
     } else if (state.chartPeriod === "fiveday") {
       await loadFiveDayForCurrent();
       if (state.chart) state.chart.setMode("intraday");
+    } else if (/^(1|3|5|15|30|60)m$/.test(state.chartPeriod)) {
+      const period = state.chartPeriod;
+      const response = await api(`/api/stocks/${code}/minute-bars?period=${period}`);
+      if (generation !== chartGeneration || state.currentCode !== code || state.chartPeriod !== period) return;
+      if (response.bars?.length && state.chart) state.chart.setKlineData(response.bars, null, null, true);
     } else if (state.chartPeriod === "day" && ob.is_live && ob.quote?.price > 0 && state.currentDetail?.bars?.length) {
       // Seamlessly patch today's candle on the daily K-line canvas (real-time live candle!)
       const q = ob.quote;
@@ -1129,7 +1134,7 @@ async function switchChartPeriod(period) {
     await recalculateAndDrawLines();
   } else if (_minPeriods.has(period)) {
     const mRes = await api(`/api/stocks/${state.currentCode}/minute-bars?period=${period}`);
-    if (mRes.code !== state.currentCode) return;
+    if (mRes.code !== state.currentCode || state.chartPeriod !== period) return;
     if (mRes.unavailable_reason) toast(mRes.unavailable_reason);
     const maEmpty = { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
     state.chart.setKlineData(mRes.bars || [], maEmpty, { dif: [], dea: [], hist: [] }, false);

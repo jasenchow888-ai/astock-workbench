@@ -388,12 +388,14 @@ async def api_live_status():
 
 def _read_status():
     """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
+    from backend import forecast_scheduler
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
         "version": "1.9.4",
         "instance":_instance,
         "report":dict(review.state),
+        "scheduler": forecast_scheduler.get_scheduler_status(with_stats=False),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market_display(market,now_bj),
         "monitor_state": get_monitor_state(),
@@ -593,7 +595,7 @@ def _load_similarity_corpus(as_of_day: str, target_code: str, sector: str = "") 
 @app.get("/api/stocks/{code}/minute-bars")
 def api_stock_minute_bars(code: str, period: str = "5m", trade_date: str = ""):
     """Chapter 3.1: Real 1/3/5/15/30/60m K-lines strictly aggregated from completed 1m OHLC bars (zero fabrication)."""
-    from backend import minute_archive, market_data as md_mod, forecast_scheduler
+    from backend import minute_archive, market_data as md_mod, forecast_scheduler, rolling_forecast
     try:
         code = db.valid_code(code)
     except ValueError as exc:
@@ -606,21 +608,12 @@ def api_stock_minute_bars(code: str, period: str = "5m", trade_date: str = ""):
     day = trade_date or str(now.date())
     forecast_scheduler.register_active_view_code(code)
 
-    # Refresh latest completed 1m bars on-demand if today is a trading day and archive is light
-    m1_existing = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
-    if day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
-        try:
-            raw = md_mod.fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="domestic", cache_ttl=15.0)
-            m1_list = raw.get("bars", []) if isinstance(raw, dict) and raw.get("is_live", True) else []
-            cutoff = (now - dt.timedelta(seconds=3)).strftime("%H:%M")
-            comp_bars = [b for b in m1_list if str(b.get("time") or "") and ((now.hour, now.minute) >= (15, 1) or str(b["time"]) <= cutoff)]
-            if comp_bars:
-                minute_archive.archive_bars(code, day, comp_bars, source="tencent_m1", bar_kind="minute_ohlc")
-                m1_existing = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
-        except Exception:
-            pass
-
-    agg = minute_archive.aggregate_bars(code, day, p_min)
+    # Views register interest; the bounded scheduler owns network acquisition.
+    ready = rolling_forecast.completed_minute_bars(
+        minute_archive.get_bars(code, day, "minute_ohlc"), day, now,
+    )
+    last_ready = ready[-1]["time"] if ready else ""
+    agg = minute_archive.aggregate_bars(code, day, p_min, eligible_minutes={b["time"] for b in ready})
     bars_out = [
         {
             "date": f"{day[5:]} {b['time']}",
@@ -629,14 +622,17 @@ def api_stock_minute_bars(code: str, period: str = "5m", trade_date: str = ""):
             "high": b["high"],
             "low": b["low"],
             "close": b["close"],
-            "volume": int(b["volume"] or 0),
+            "volume": b["volume"],
             "amount": b["amount"],
+            "source": b["source"],
+            "volume_unit": b["volume_unit"],
+            "amount_unit": b["amount_unit"],
             "complete": b["complete"],
             "amount_complete": b["amount_complete"],
             "bars_count": b["bars_count"],
             "expected_bars": b["expected_bars"],
         }
-        for b in agg
+        for b in agg if b["complete"] and b["end_time"] <= last_ready
     ]
     return {
         "code": code,
@@ -644,7 +640,7 @@ def api_stock_minute_bars(code: str, period: str = "5m", trade_date: str = ""):
         "period": period,
         "period_min": p_min,
         "bars": bars_out,
-        "m1_complete_count": len(m1_existing),
+        "m1_complete_count": len(ready),
         "completeness": minute_archive.day_completeness(code, day, now_bj=now),
         "unavailable_reason": "" if bars_out else f"{day} 暂无真实已完成 1 分钟行情数据，无法聚合 {period} K线（禁止插值伪造）",
     }
@@ -655,7 +651,7 @@ def api_v19_leaderboard(window_days: int = 20, code: str = ""):
     from backend import rolling_forecast, trajectory_engine as traj_mod
     c_clean = db.valid_code(code) if code else None
     wd = None if int(window_days or 0) <= 0 else int(window_days)
-    lb = rolling_forecast.compute_leaderboard(window_days=wd, code=c_clean)
+    lb = rolling_forecast.cached_leaderboard(window_days=wd, code=c_clean)
     lb["daily_breakdown"] = traj_mod.evaluate_accuracy_breakdown(code=c_clean)
     return lb
 
@@ -671,13 +667,24 @@ def api_run_rolling_forecast(code: str, payload: dict | None = Body(default=None
     body = payload or {}
     now = now_beijing()
     day = str(body.get("trade_date") or now.date())
-    forecast_scheduler.register_active_view_code(code)
-    if day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
+    research = body.get("research") is True
+    if day != str(now.date()) and not research:
+        raise HTTPException(400, "历史补算须显式选择研究模式")
+    if research:
+        cutoff_time = body.get("as_of")
+        try:
+            now = dt.datetime.fromisoformat(f"{day} {cutoff_time}").replace(tzinfo=md_mod.BJ_TZ)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "研究补算需要有效的 as_of（HH:MM:SS）")
+        if now > now_beijing():
+            raise HTTPException(400, "禁止使用未来时间补算")
+    else:
+        forecast_scheduler.register_active_view_code(code)
+    if not research and day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
         try:
             raw = md_mod.fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="domestic", cache_ttl=15.0)
             m1_list = raw.get("bars", []) if isinstance(raw, dict) and raw.get("is_live", True) else []
-            cutoff = (now - dt.timedelta(seconds=3)).strftime("%H:%M")
-            comp_bars = [b for b in m1_list if str(b.get("time") or "") and ((now.hour, now.minute) >= (15, 1) or str(b["time"]) <= cutoff)]
+            comp_bars = rolling_forecast.completed_minute_bars(m1_list, day, now_beijing())
             if comp_bars:
                 minute_archive.archive_bars(code, day, comp_bars, source="tencent_m1", bar_kind="minute_ohlc")
         except Exception:
@@ -685,12 +692,17 @@ def api_run_rolling_forecast(code: str, payload: dict | None = Body(default=None
     m1_bars = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
     if not m1_bars:
         return {"ok": False, "reason": "当日暂无真实已完成 1 分钟行情，暂无法生成盘中滚动预测", "summary": rolling_forecast.get_stock_rolling_summary(code, day)}
-    ver_res = rolling_forecast.verify_pending_predictions(code, day, m1_bars, now_bj=now)
-    gen_res = rolling_forecast.generate_rolling_forecasts(code, day, m1_bars, now_bj=now)
+    ver_res = {"verified": 0} if research else rolling_forecast.verify_pending_predictions(code, day, m1_bars, now_bj=now)
+    gen_res = rolling_forecast.generate_rolling_forecasts(
+        code, day, m1_bars, now_bj=now if research else now_beijing(), run_mode="research" if research else "live",
+        families=tuple(rolling_forecast.rolling_models.MODELS), clock_fn=now_beijing,
+    )
     return {
         "ok": True,
         "verified": ver_res["verified"],
         "generated": len(gen_res),
+        "run_mode": "research" if research else "live",
+        "reason": "" if gen_res else "无新增：已生成、数据过期或目标时间已到",
         "summary": rolling_forecast.get_stock_rolling_summary(code, day),
     }
 
@@ -747,7 +759,7 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "real_m1_bars": [{"time": b["time"], "close": b["close"], "high": b["high"], "low": b["low"], "volume": b["volume"]} for b in real_m1],
         "rolling": rolling,
         "deviation": deviation,
-        "leaderboard": rolling_forecast.compute_leaderboard(window_days=20),
+        "leaderboard": rolling_forecast.cached_leaderboard(window_days=20),
         "minute_archive": minute_archive.archive_stats(),
         "minute_day_completeness": minute_archive.day_completeness(code, day, now_bj=now),
         "feature_store": feature_store.store_stats(),
@@ -885,6 +897,42 @@ def api_export_trajectory(code: str, trade_date: str = ""):
 @app.get("/api/reports/daily")
 def close_review(day:str=""):
     return review.daily(day or str(now_beijing().date()))
+
+@app.get("/api/reports/daily/export")
+def export_research_review(day: str = ""):
+    from backend import rolling_forecast
+    from fastapi.responses import PlainTextResponse
+
+    try:
+        report_date = dt.date.fromisoformat(day or str(now_beijing().date())).isoformat()
+    except ValueError:
+        raise HTTPException(400, "交易日格式无效")
+    rows = rolling_forecast.daily_scorecard(report_date)
+    lines = [
+        f"# 研究评分复盘 {report_date}",
+        "",
+        "滚动区间为未校准研究参考。预测评分和交易盈亏分别核算。",
+        "",
+        "| 模型 | 分钟 | 样本 | 已核验 | 价格 MAE | 基准 MAE | 区间命中 | 缺路径 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in rows:
+        def score(key, decimals=4):
+            value = row[key]
+            return f"{value:.{decimals}f}" if value is not None else "待核"
+
+        label = rolling_forecast.rolling_models.LABELS.get(row["model_family"], "其他研究模型")
+        lines.append(
+            f"| {label} | {row['horizon_min']} | {row['total']} | {row['verified']} | "
+            f"{score('mae')} | {score('baseline_mae')} | {score('coverage', 3)} | {row['path_missing']} |"
+        )
+    if not rows:
+        lines.extend(["", "该日无可核验的实时研究样本。"])
+    return PlainTextResponse(
+        "\n".join(lines) + "\n",
+        headers={"Content-Disposition": f'attachment; filename="research-{report_date}.md"'},
+    )
+
 
 @app.post("/api/trade-plans/{code}/evaluate")
 def evaluate_preview(code:str):

@@ -1018,6 +1018,43 @@ def _classify_dispatch_result(raw_res) -> tuple[str, list[str], str]:
     return "failed", [], "外部通知返回格式未知"
 
 
+def _send_window_observation(signal_id, code, name, title, message, price, quote, market, bucket, clock):
+    """Use the existing phone opt-in. The event has already been reserved as observation only."""
+    now = clock()
+    day = now.date().isoformat()
+    discovery = get_settings()
+    cfg = discovery.get("discovery", {})
+    allowed, current_bucket, _ = _observation_window_for_time(now)
+    quote_ok, _ = is_quote_fresh_for_live(quote, now_bj=now, max_stale_seconds=60)
+    if not (allowed and current_bucket == bucket and signal_id.startswith(day + ":")
+            and quote_ok and market.get("level") in {"green", "yellow", "red"}
+            and cfg.get("enabled", True) and cfg.get("push_live_enabled", False)
+            and _enabled_external_channels(discovery) and not is_code_voided_today(day, code)):
+        return "local_only"
+    # Preserve the reservation before transport. No retries after uncertain delivery.
+    from backend.db import get_conn
+    with get_conn() as connection:
+        claimed = connection.execute(
+            """UPDATE opportunity_events SET delivery_status='pending'
+               WHERE signal_id=? AND status='window_obs_local' AND delivery_status='local_only'""",
+            (signal_id,),
+        )
+        if claimed.rowcount != 1:
+            return "already_reserved"
+    try:
+        result = dispatch_external_notification(title, message, return_detail=True)
+        outcome, accepted, _ = _classify_dispatch_result(result)
+    except Exception:
+        outcome, accepted = "unknown", []
+    update_opportunity_delivery(
+        signal_id, status="window_obs_sent" if outcome == "platform_accepted" else "window_obs_local",
+        delivery_status=outcome, payload_patch={"accepted_channels": accepted}, release_cash=True,
+    )
+    event("dynamic", {"platform_accepted": "PLATFORM_ACCEPTED", "unknown": "DELIVERY_UNKNOWN", "failed": "DELIVERY_FAILED"}[outcome],
+          symbol=code, at=now)
+    return outcome
+
+
 _paused_plans = set()
 
 
@@ -2046,8 +2083,15 @@ def run_discovery_round(
                 if is_code_voided_today(today_str, c):
                     continue
                 is_red = mkt_live.get("level") == "red"
-                ev_stage = "pullback_shrink" if obs_bucket == "morning_guard_obs" else ("approaching" if obs_bucket == "auction_obs" else "stabilized")
-                obs_sig = f"{today_str}:{c}:{obs_bucket}:{ev_stage}"
+                # This path only has a stage-one scan. Time of day is not stabilisation evidence.
+                ev_stage = "pullback_shrink" if cand.get("matched_v1") and obs_bucket != "auction_obs" else "approaching"
+                quote = quotes[c]
+                basis = (
+                    f"V1 回踩区间内，量比 {cand['v_ratio']:.2f}"
+                    if ev_stage == "pullback_shrink" and cand.get("v_ratio") is not None
+                    else "初筛形态匹配，未确认企稳"
+                )
+                obs_sig = f"{today_str}:{c}:{obs_bucket}:{ev_stage}:{uuid.uuid4().hex[:8]}"
                 obs_resv = reserve_opportunity_event(
                     {
                         "signal_id": obs_sig,
@@ -2063,7 +2107,8 @@ def run_discovery_round(
                         "reserved_cash": 0.0,
                         "cash_released": 1,
                         "market_today_light": mkt_live.get("light", ""),
-                        "reason_text": f"{obs_win_lbl} · 动态候选观察（非正式入场）",
+                        "stk_quote_time": str(quote.get("time") or ""),
+                        "reason_text": f"{obs_win_lbl} · {basis}（非正式入场）",
                         "event_stage": ev_stage,
                         "payload": {
                             "event_stage": ev_stage,
@@ -2080,15 +2125,22 @@ def run_discovery_round(
                 )
                 if obs_resv.get("ok"):
                     red_pfx = "【红灯逆势·" if is_red else "【"
-                    add_alert(
-                        c,
-                        cand.get("name", c),
-                        f"obs_{obs_bucket}",
-                        f"{red_pfx}{obs_win_lbl}】{cand.get('name', c)}({c})",
-                        f"全市场动态扫描在{obs_win_lbl}发现形态候选 {cand.get('name', c)}({c})，现价 {float(cand.get('price') or 0):.2f} 元（非正式入场信号，不占正式额度与资金）。",
-                        float(cand.get("price") or 0.0),
+                    name = cand.get("name", c)
+                    price = float(cand.get("price") or 0)
+                    title = f"{red_pfx}{obs_win_lbl}】{name}({c})"
+                    message = (
+                        f"{name}({c}) {price:.2f}元 · 行情 {quote.get('time') or '未知'}。{basis}。"
+                        f"大盘{mkt_live.get('light') or mkt_live.get('level')}，未通过分钟/公告/资金终审，"
+                        "费后盈亏比和仓位待核。仅观察，不占正式额度与资金。"
                     )
-                    dispatched_results.append({"code": c, "ok": True, "status": "window_obs_local", "formal_allowed": False, "observation_window": obs_bucket})
+                    add_alert(c, name, f"obs_{obs_bucket}", title, message, price)
+                    outcome = "local_only"
+                    if now_bj is None and not _SCANNER_STOP_EVENT.is_set() and time.monotonic() < _ROUND_CONTEXT.deadline:
+                        outcome = _send_window_observation(obs_sig, c, name, title, message, price, quote, mkt_live, obs_bucket, now_beijing)
+                    dispatched_results.append(
+                        {"code": c, "ok": True, "status": "window_obs_local", "delivery_status": outcome,
+                         "formal_allowed": False, "observation_window": obs_bucket}
+                    )
 
         if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:

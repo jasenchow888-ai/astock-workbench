@@ -12,7 +12,7 @@ import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-ART_DIR = REPO / "docs" / "reports" / "v194"
+ART_DIR = Path(os.environ.get("ASTOCK_UI_ARTIFACTS", REPO / "docs" / "reports" / "v194"))
 sys.path.insert(0, str(REPO))
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
@@ -24,7 +24,17 @@ def free_port() -> int:
 
 
 def main():
-    tmp = Path(tempfile.mkdtemp(prefix="v194_ui_test_"))
+    ART_DIR.mkdir(parents=True, exist_ok=True)
+    workspace = tempfile.TemporaryDirectory(prefix="v194_ui_test_")
+    tmp = Path(workspace.name)
+
+    def local_only(event, args):
+        if event == "socket.connect" and isinstance(args[1], tuple) and args[1][0] != "127.0.0.1":
+            raise RuntimeError("UI fixture: no external network")
+        if event == "socket.getaddrinfo" and args[0] not in ("127.0.0.1", "localhost"):
+            raise RuntimeError("UI fixture: no external DNS")
+
+    sys.addaudithook(local_only)
     (tmp / ".isolated").touch()
     os.environ["ASTOCK_TEST_ROOT"] = str(tmp)
 
@@ -79,14 +89,16 @@ def main():
         w.writerows(rows)
 
     last_close = float(rows[-1]["close"])
-    now_bj = dt.datetime.now(BJ_TZ)
+    now_bj = dt.datetime(2026, 12, 30, 10, 40, 15, tzinfo=BJ_TZ)
+    main_app.now_beijing = lambda: now_bj
+    market_data.now_beijing = lambda: now_bj
     day = now_bj.strftime("%Y-%m-%d")
     y, mo, dd = now_bj.year, now_bj.month, now_bj.day
 
     # Seed 55 completed 1m bars via real minute_archive.archive_bars
     m1_bars = []
     p = round(last_close - 0.03, 2)
-    for i in range(55):
+    for i in range(70):
         hh = 9 + (31 + i) // 60
         mm = (31 + i) % 60
         delta = 0.015 if i < 20 else (-0.008 if i < 32 else 0.012)
@@ -188,7 +200,7 @@ def main():
         "ok": True, "code": str(code).zfill(6), "prev_close": last_close,
         "points": [{"time": b["time"], "price": b["close"], "avg": round((b["high"] + b["low"]) / 2, 2), "vol": b["volume"]} for b in m1_bars],
     }
-    forecast_scheduler.get_scheduler_status = lambda: {
+    forecast_scheduler.get_scheduler_status = lambda **kwargs: {
         "running": True,
         "last_m1_sync": f"{day} 10:25:02",
         "queue_status": {"capacity": 25, "active_count": 2, "queued_count": 0, "active": ["603088", "600519"], "queued": []},
@@ -214,7 +226,8 @@ def main():
     console_errors = []
     with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=shutil.which("chromium"), headless=True)
-        page = browser.new_page(viewport={"width": 1440, "height": 960})
+        page = browser.new_page(viewport={"width": 1440, "height": 960}, service_workers="block")
+        page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(f"http://127.0.0.1:{port}/") else route.abort())
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
 
@@ -245,11 +258,18 @@ def main():
         ss1 = ART_DIR / "v194_ui_chart_forecast_canvas.png"
         page.screenshot(path=str(ss1), full_page=True)
 
-        # Test switching to 5m real minute K-line period
-        btn_5m = page.locator("button[data-period='5m']")
-        assert btn_5m.count() == 1, "5m button missing"
-        btn_5m.click()
-        page.wait_for_timeout(700)
+        # Verify all resolutions with archived complete minutes and actual chart data.
+        for minute, count in [(1, 70), (3, 23), (15, 4), (30, 2), (60, 1), (5, 14)]:
+            period = f"{minute}m"
+            button = page.locator(f"button[data-period='{period}']")
+            with page.expect_response(lambda response: "/minute-bars" in response.url and f"period={period}" in response.url) as reply:
+                button.click()
+            assert len(reply.value.json()["bars"]) == count, period
+            page.wait_for_function(f"state.chartPeriod === '{period}' && state.chart.bars.length === {count}")
+        with page.expect_response(lambda response: "/rolling-forecast/run" in response.url) as generated:
+            page.get_by_role("button", name="更新 1/3/5/15/30分滚动预测").click()
+        assert generated.value.json()["generated"] == 15
+        page.wait_for_function("document.querySelector('#trajectoryBody').innerText.includes('15 条短周期预测')")
 
         # Switch to Tab 2 Coach
         page.click(".dock-tab[data-dock-tab='coach']")
@@ -261,6 +281,7 @@ def main():
         page.wait_for_timeout(600)
         assert page.locator("#dockPaneVerify").is_visible(), "Tab 3 Verify/Leaderboard pane not visible"
         verify_text = page.locator("#dockPaneVerify").inner_text()
+        assert "区间命中" in verify_text or "区间偏离" in verify_text, verify_text[:600]
         assert "模型排行榜" in verify_text, f"Leaderboard missing: {verify_text[:300]}"
 
         ss2 = ART_DIR / "v194_ui_leaderboard_verify.png"
@@ -278,6 +299,8 @@ def main():
             return false;
         }""")
         page.wait_for_timeout(6200)
+        page.evaluate("refreshCurrentChartLive(true)")
+        assert page.evaluate("state.chart.bars.length") == 14
 
         active_tab = page.evaluate("document.querySelector('.dock-tab.active')?.dataset.dockTab")
         active_period = page.evaluate("document.querySelector('.seg-btn[data-period].active')?.dataset.period")
@@ -288,6 +311,40 @@ def main():
         assert active_period == "5m", f"K-line period reset during refresh! got {active_period}"
         assert buy_val_after == "9.88", f"Calculator input overwritten during refresh! got {buy_val_after}"
         assert details_still_open is True, "Details panel auto-collapsed during refresh!"
+        page.locator("button[data-period='1m']").click()
+        page.wait_for_function("state.chart.bars.length === 70")
+        viewport_before = page.evaluate("""() => {
+            state.chart.visibleCount = 34;
+            state.chart.offsetRight = 5;
+            const y = window.scrollY;
+            return [state.chart.visibleCount, state.chart.offsetRight, y];
+        }""")
+        page.evaluate("refreshCurrentChartLive(true)")
+        assert page.evaluate("[state.chart.visibleCount, state.chart.offsetRight, window.scrollY]") == viewport_before
+        tags = page.evaluate("""() => layoutPriceTags(
+            Array.from({length: 12}, (_, index) => ({price: 10 + index / 100, bold:index === 11})),
+            p => 55 + p / 100, 10, 106, 18)
+            .filter(x => x.showTag).map(x => [x.tagY,x.bold,x.y])""")
+        assert len(tags) == 6 and any(tag[1] for tag in tags)
+        assert all(b[0] - a[0] >= 18 for a,b in zip(tags,tags[1:]))
+        assert any(abs(tag[0]-tag[2]) > 2 for tag in tags)
+        page.locator("#nav-settings").click()
+        preset = page.locator("#s_obs_daily_max_preset")
+        preset.select_option("10")
+        assert page.locator("#s_obs_daily_max_alerts").input_value() == "10"
+        preset.select_option("custom")
+        page.locator("#s_obs_daily_max_alerts").fill("13")
+        with page.expect_response(lambda response: response.request.method == "PUT" and "/api/settings" in response.url) as saved:
+            page.locator("#btnSaveNotifySettings").click()
+        assert saved.value.ok
+        page.reload(wait_until="networkidle")
+        page.locator("#nav-settings").click()
+        page.wait_for_function("document.getElementById('s_obs_daily_max_alerts').value === '13'")
+        assert page.locator("#s_obs_daily_max_preset").input_value() == "custom"
+        for name in ("dashboard", "screener", "journal", "operations", "settings"):
+            page.locator(f"#nav-{name}").click()
+            page.wait_for_function(f"document.getElementById('page-{name}').classList.contains('active')")
+            page.screenshot(path=str(ART_DIR / f"isolated-{name}.png"))
         assert not errors, f"Uncaught page errors: {errors}"
         assert not console_errors, f"Console errors: {console_errors}"
 
@@ -306,6 +363,8 @@ def main():
         browser.close()
 
     server.should_exit = True
+    th.join(timeout=5)
+    workspace.cleanup()
 
 
 if __name__ == "__main__":

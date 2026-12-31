@@ -5,6 +5,21 @@
  * 2. 盘中分时图（价格蓝线 + 分时均价黄线 VWAP + 0%昨收虚线 + 分钟量柱）
  * 3. 与右侧计算器实时联动的水平价格线（买价 / 软止损 / 硬止损 / 目标止盈 / 支撑 / 压力）
  */
+function layoutPriceTags(lines, yOf, lower, upper, gap = 18) {
+  const capacity = Math.max(0, Math.floor((upper - lower) / gap) + 1);
+  // When the panel is very short, keep the important labels and still draw every line.
+  const labelled = new Set([...lines].sort((a, b) => Number(!!b.bold) - Number(!!a.bold)).slice(0, capacity));
+  const result = lines.map(line => ({...line, y:yOf(line.price), tagY:null, showTag:labelled.has(line)}))
+    .sort((a, b) => a.y - b.y);
+  const tags = result.filter(line => line.showTag);
+  for (let i = 0; i < tags.length; i++) {
+    const min = i ? tags[i - 1].tagY + gap : lower;
+    const max = upper - (tags.length - i - 1) * gap;
+    tags[i].tagY = Math.max(min, Math.min(max, tags[i].y));
+  }
+  return result;
+}
+
 class AStockChart {
   constructor(canvas, hudEl) {
     this.canvas = canvas;
@@ -366,28 +381,10 @@ class AStockChart {
     const minTagY = padT + 10;
     const maxTagY = padT + priceH - 10;
     const tagGap = 19;
-    const drawableLines = this.priceLines
-      .filter((pl) => pl.price >= minP && pl.price <= maxP)
-      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: Math.max(minTagY, Math.min(maxTagY, yOf(pl.price))) }))
-      .sort((a, b) => a.y - b.y);
-
-    // Forward pass (push down)
-    for (let i = 1; i < drawableLines.length; i++) {
-      if (drawableLines[i].tagY - drawableLines[i - 1].tagY < tagGap) {
-        drawableLines[i].tagY = drawableLines[i - 1].tagY + tagGap;
-      }
-    }
-    // Backward pass (clamp bottom & push up so bottom tags don't collide!)
-    if (drawableLines.length) {
-      const last = drawableLines[drawableLines.length - 1];
-      if (last.tagY > maxTagY) last.tagY = maxTagY;
-      for (let i = drawableLines.length - 2; i >= 0; i--) {
-        if (drawableLines[i + 1].tagY - drawableLines[i].tagY < tagGap) {
-          drawableLines[i].tagY = Math.max(minTagY, drawableLines[i + 1].tagY - tagGap);
-        }
-      }
-    }
-
+    const drawableLines = layoutPriceTags(
+      this.priceLines.filter(pl => pl.price >= minP && pl.price <= maxP),
+      yOf, minTagY, maxTagY, tagGap,
+    );
     for (const pl of drawableLines) {
       ctx.save();
       ctx.strokeStyle = pl.color;
@@ -399,6 +396,7 @@ class AStockChart {
       ctx.stroke();
       ctx.restore();
 
+      if (!pl.showTag) continue;
       const tagText = `${pl.label} ${pl.price.toFixed(2)}`;
       ctx.font = "600 10.5px sans-serif";
       const tw = ctx.measureText(tagText).width + 10;
@@ -646,15 +644,10 @@ class AStockChart {
     ctx.stroke();
 
     // Overlay calculator reference lines on intraday/5-day chart when in visible price band
-    const intraLines = this.priceLines
-      .filter((pl) => pl.price >= minP && pl.price <= maxP)
-      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: yOf(pl.price) }))
-      .sort((a, b) => a.y - b.y);
-    for (let i = 1; i < intraLines.length; i++) {
-      if (intraLines[i].tagY - intraLines[i - 1].tagY < 18) {
-        intraLines[i].tagY = intraLines[i - 1].tagY + 18;
-      }
-    }
+    const intraLines = layoutPriceTags(
+      this.priceLines.filter(pl => pl.price >= minP && pl.price <= maxP),
+      yOf, padT + 9, padT + priceH - 9,
+    );
     for (const pl of intraLines) {
       ctx.save();
       ctx.strokeStyle = pl.color;
@@ -666,11 +659,21 @@ class AStockChart {
       ctx.stroke();
       ctx.restore();
 
+      if (!pl.showTag) continue;
       const tagText = `${pl.label} ${pl.price.toFixed(2)}`;
       ctx.font = "600 10px sans-serif";
       const tw = ctx.measureText(tagText).width + 8;
       const tx = padL + plotW - tw - 4;
-      const ty = Math.min(padT + priceH - 9, Math.max(padT + 9, pl.tagY));
+      const ty = pl.tagY;
+      if (Math.abs(ty - pl.y) > 2) {
+        ctx.save();
+        ctx.strokeStyle = pl.color;
+        ctx.beginPath();
+        ctx.moveTo(tx - 6, pl.y);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.fillStyle = pl.color;
       ctx.beginPath();
       ctx.roundRect(tx, ty - 8, tw, 16, 4);

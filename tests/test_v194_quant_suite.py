@@ -261,10 +261,11 @@ class V194QuantSuiteTests(unittest.TestCase):
         self.assertEqual(st1, 200)
         self.assertEqual(len(b1["bars"]), 4)
 
-        st2, b2 = _asgi_request(main_app.app, "POST", "/api/stocks/600701/rolling-forecast/run", {"trade_date": day})
+        st2, b2 = _asgi_request(main_app.app, "POST", "/api/stocks/600701/rolling-forecast/run", {"trade_date": day, "research": True, "as_of": "10:30:05"})
         self.assertEqual(st2, 200)
         self.assertTrue(b2["ok"])
-        self.assertEqual(b2["generated"], 5)
+        self.assertEqual(b2["generated"], 15)
+        self.assertEqual(b2["run_mode"], "research")
 
         st3, b3 = _asgi_request(main_app.app, "GET", f"/api/stocks/600701/trajectory?trade_date={day}")
         self.assertEqual(st3, 200)

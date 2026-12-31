@@ -2,6 +2,8 @@
 const trajectoryView = (() => {
   let _code = "";
   let _activeVer = "V0";
+  const rollingLabels = {ewma_log_return:"现价基准 + EWMA", momentum_reversion:"动量与均值回归", kalman_local_trend:"卡尔曼局部趋势"};
+  let _rollingModel = "ewma_log_return";
   let _activeHorizon = "day"; // 'day' | '1' | '3' | '5' | '15' | '30'
   let _showCompareAll = true;
   let _lbWindow = 20;
@@ -205,6 +207,13 @@ const trajectoryView = (() => {
     render();
   }
 
+  function selectRollingModel(model) {
+    if (!Object.hasOwn(rollingLabels, model)) return;
+    _rollingModel = model;
+    if (_activeHorizon === "day") _activeHorizon = "5";
+    render();
+  }
+
   function toggleCompareAll(checked) {
     _showCompareAll = !!checked;
     _drawForecastCanvas();
@@ -219,6 +228,7 @@ const trajectoryView = (() => {
     }
     _fChart.setData(_data, {
       horizon: _activeHorizon,
+      rollingModel: _rollingModel,
       activeVer: _activeVer,
       showCompareAll: _showCompareAll,
     });
@@ -286,6 +296,16 @@ const trajectoryView = (() => {
       )
       .join("");
 
+    function nodeResult(check) {
+      if (check.status === "excluded" || check.excluded_known)
+        return "不参与评分" + (check.unverified_reason ? " · " + check.unverified_reason : "");
+      if (check.status !== "verified")
+        return "数据不足" + (check.unverified_reason ? " · " + check.unverified_reason : "");
+      const precision = [check.hit_05pct && "0.5%", check.hit_025atr && "0.25 ATR"].filter(Boolean);
+      return (check.in_interval ? "区间命中" : "区间偏离") +
+        (precision.length ? " · 精度命中 " + precision.join(" / ") : " · 未达精度阈值");
+    }
+
     const nodeRows = checks
       .map(
         (c) => `<tr>
@@ -294,7 +314,7 @@ const trajectoryView = (() => {
         <td class="num">${c.actual_price != null ? Number(c.actual_price).toFixed(2) : "未核验"}</td>
         <td class="num">${c.abs_error != null ? Number(c.abs_error).toFixed(2) : "--"}</td>
         <td class="num">${c.rel_error_pct != null ? Number(c.rel_error_pct).toFixed(2) + "%" : "--"}</td>
-        <td>${c.hit == null ? esc(c.unverified_reason || "待核") : c.hit ? "✅命中" : "⚠️偏离"}${c.backfilled_from_m1 ? " (分钟补录)" : ""}</td>
+        <td>${esc(nodeResult(c))}${c.backfilled_from_m1 ? " (分钟补录)" : ""}</td>
       </tr>`
       )
       .join("");
@@ -408,6 +428,9 @@ const trajectoryView = (() => {
         ${verTabs}
         <span style="color:#cbd5e1">|</span>
         ${horizonTabs}
+        <label>分钟模型 <select id="rollingModelSelect" onchange="trajectoryView.selectRollingModel(this.value)">
+          ${Object.entries(rollingLabels).map(([id, label]) => `<option value="${id}" ${id === _rollingModel ? "selected" : ""}>${esc(label)}</option>`).join("")}
+        </select></label>
         <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;margin-left:4px;cursor:pointer">
           <input type="checkbox" ${_showCompareAll ? "checked" : ""} onchange="trajectoryView.toggleCompareAll(this.checked)" />
           <span>叠加对比 V0/V1/V2</span>
@@ -441,7 +464,7 @@ const trajectoryView = (() => {
       : "";
 
     // Rolling horizon cards (1/3/5/15/30m)
-    const latestRoll = (_data.rolling && _data.rolling.latest_by_horizon) || {};
+    const latestRoll = _data.rolling?.latest_by_family?.[_rollingModel] || {};
     const rollCards = [5, 15, 30, 1, 3]
       .map((h) => {
         const r = latestRoll[h] || latestRoll[String(h)];
@@ -457,7 +480,7 @@ const trajectoryView = (() => {
         return `<div class="rolling-card ${actCls}" style="cursor:pointer" onclick="trajectoryView.selectHorizon('${h}')">
           <div><b>未来 ${h} 分钟</b> <span class="badge ${isExp ? "badge-yellow" : "badge-blue"}">${isExp ? "实验研究" : "盘中滚动"}</span></div>
           <div class="num" style="margin-top:2px">中位 <b>${Number(r.pred_price).toFixed(2)}</b> (${pct}%)</div>
-          <div class="num muted">区间 ${Number(r.pred_low).toFixed(2)} ~ ${Number(r.pred_high).toFixed(2)}</div>
+          <div class="num muted">未校准参考带 ${Number(r.pred_low).toFixed(2)} ~ ${Number(r.pred_high).toFixed(2)}</div>
           <div class="muted" style="font-size:11px">截止 ${esc(r.data_cutoff_time)} → 目标 ${esc(r.target_time)}</div>
         </div>`;
       })
@@ -541,6 +564,7 @@ const trajectoryView = (() => {
     exportMd,
     selectVer,
     selectHorizon,
+    selectRollingModel,
     toggleCompareAll,
     setLeaderboardWindow,
     redraw: _drawForecastCanvas,
