@@ -1,15 +1,57 @@
-/* v1.9.0 Trajectory, 3-Scenario 5-Stage Confirmation, 10-Node Verification, Brier Breakdown & Archive Status UI */
+/* v1.9.2 Trajectory, 3-Scenario 5-Stage Confirmation, Live Build Progress, Inline Feedback & Clipboard Fallback UI */
 const trajectoryView = (() => {
   let _code = "";
   let _activeVer = "V0";
   let _data = null;
+  let _busy = false;
+  let _notice = "";
+  let _noticeKind = "info"; // info | ok | warn
+  let _pollTimer = null;
 
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
   const el = (id) => document.getElementById(id);
 
+  function _setNotice(msg, kind = "info") {
+    _notice = msg || "";
+    _noticeKind = kind;
+    render();
+  }
+
+  function _stopPoll() {
+    if (_pollTimer) {
+      clearInterval(_pollTimer);
+      _pollTimer = null;
+    }
+  }
+
+  function _ensureBuildPoll() {
+    if (_pollTimer) return;
+    _pollTimer = setInterval(async () => {
+      try {
+        const cfg = await api("/api/v19/config");
+        const fs = cfg.feature_store || {};
+        if (_data) _data.feature_store = fs;
+        if (fs.running) {
+          const prog = fs.total_stocks ? `${fs.stocks_processed || 0}/${fs.total_stocks} 股` : (fs.phase || "处理中...");
+          _setNotice(`⏳ 正在后台构建全市场特征库：${fs.phase || "计算中"}（${prog}，已写入 ${fs.rows_inserted || 0} 条）`, "info");
+        } else {
+          _stopPoll();
+          if (fs.last_error) {
+            _setNotice(`⚠️ 特征库构建异常：${fs.last_error}`, "warn");
+          } else {
+            _setNotice(`✅ 全市场特征库已就绪：共 ${fs.stocks || 0} 只股票 / ${fs.total_rows || 0} 条样本`, "ok");
+            if (_code) await load(_code);
+          }
+        }
+      } catch (_) {}
+    }, 3000);
+  }
+
   async function load(code) {
     if (!code) return;
+    const changed = _code !== code;
     _code = code;
+    if (changed) _notice = "";
     const box = el("trajectoryBody");
     if (!box) return;
     try {
@@ -20,6 +62,9 @@ const trajectoryView = (() => {
       if (vers.length && !r.versions[_activeVer]) {
         _activeVer = vers[vers.length - 1];
       }
+      if (r.feature_store && r.feature_store.running) {
+        _ensureBuildPoll();
+      }
       render();
     } catch (e) {
       box.innerHTML = `<div class="muted">走势推演暂不可用：${esc(e.message)}</div>`;
@@ -27,26 +72,69 @@ const trajectoryView = (() => {
   }
 
   async function generate(version, isBackfill = false) {
-    if (!_code) return;
+    if (!_code || _busy) return;
+    _busy = true;
+    _setNotice(`⏳ 正在生成 ${version}${isBackfill ? "（研究补算）" : ""}，请稍候...`, "info");
     try {
-      await api(`/api/stocks/${_code}/trajectory/generate`, {
+      const r = await api(`/api/stocks/${_code}/trajectory/generate`, {
         method: "POST",
         body: { version, is_backfill: isBackfill },
       });
       _activeVer = version;
-      toast(isBackfill ? `已生成研究补算版本 ${version}（不计入正式成绩）` : `已冻结不可变版本 ${version}`);
+      const msg = r.already_exists
+        ? (r.message || `今日 ${version} 已冻结保存，不可覆盖`)
+        : isBackfill
+        ? `✅ 已生成研究补算版本 ${version}（不计入正式成绩）`
+        : `✅ 已冻结不可变版本 ${version}`;
+      _busy = false;
+      toast(msg);
+      _notice = msg;
+      _noticeKind = "ok";
       await load(_code);
     } catch (e) {
-      toast(e.message);
+      _busy = false;
+      const msg = `⚠️ ${e.message || "生成失败"}`;
+      toast(msg);
+      _setNotice(msg, "warn");
     }
   }
 
   async function buildFeatureStore() {
     try {
       const r = await api("/api/v19/feature-store/build", { method: "POST", body: {} });
-      toast(r.started || r.status === "started" ? "已在后台启动全市场历史特征库增量构建（约1-2分钟，不阻塞持仓风控）" : "特征库正在构建中，请稍后刷新查看进度");
+      const msg = r.started || r.status === "started"
+        ? "⏳ 已启动全市场历史特征库后台构建（约 1~2 分钟，下方将每 3 秒刷新进度，不阻塞持仓风控）"
+        : "⏳ 特征库正在后台构建中，下方将自动刷新进度...";
+      toast(msg);
+      if (_data && r.feature_store) _data.feature_store = r.feature_store;
+      _setNotice(msg, "info");
+      _ensureBuildPoll();
     } catch (e) {
-      toast(e.message);
+      const msg = `⚠️ 启动特征库构建失败：${e.message}`;
+      toast(msg);
+      _setNotice(msg, "warn");
+    }
+  }
+
+  async function _copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -54,14 +142,20 @@ const trajectoryView = (() => {
     if (!_code) return;
     try {
       const r = await api(`/api/stocks/${_code}/trajectory/export`);
-      if (navigator.clipboard && r.markdown) {
-        await navigator.clipboard.writeText(r.markdown);
-        toast("已复制脱敏分析资料（Markdown），可直接粘贴给 GPT/Gemini");
+      if (r.markdown) {
+        const copied = await _copyText(r.markdown);
+        const msg = copied
+          ? "✅ 已复制脱敏分析资料（Markdown）到剪贴板，可直接粘贴给 GPT / Gemini"
+          : "⚠️ 浏览器拦截了自动复制，请重试或升级浏览器权限";
+        toast(msg);
+        _setNotice(msg, copied ? "ok" : "warn");
       } else {
-        toast("已生成脱敏分析资料");
+        _setNotice("⚠️ 当前股票暂无可导出的今日推演资料", "warn");
       }
     } catch (e) {
-      toast(e.message);
+      const msg = `⚠️ 导出失败：${e.message}`;
+      toast(msg);
+      _setNotice(msg, "warn");
     }
   }
 
@@ -101,16 +195,26 @@ const trajectoryView = (() => {
       })
       .join(" ");
 
+    const dis = _busy ? "disabled" : "";
+    const fsRunning = !!(_data.feature_store && _data.feature_store.running);
     const actions = `
-      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:6px">
         ${verTabs}
-        <button class="btn btn-sm" onclick="trajectoryView.generate('V0', false)">生成 V0 盘前</button>
-        <button class="btn btn-sm" onclick="trajectoryView.generate('V1', false)">生成 V1 竞价修正</button>
-        <button class="btn btn-sm" onclick="trajectoryView.generate('V2', false)">生成 V2 午盘修正</button>
-        <button class="btn btn-sm" onclick="trajectoryView.generate('V0', true)" title="盘后或非盘前仅供研究回看，不计入正式成绩">研究补算 V0</button>
-        <button class="btn btn-sm" onclick="trajectoryView.buildFeatureStore()">构建/更新全市场特征库</button>
+        <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V0', false)" title="仅限交易日 09:25 前冻结正式盘前预测">生成 V0 盘前</button>
+        <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V1', false)" title="仅限交易日 09:25-15:00 有真实开盘价后生成">生成 V1 竞价修正</button>
+        <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V2', false)" title="仅限交易日 11:30-15:00 午盘后生成">生成 V2 午盘修正</button>
+        <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V0', true)" title="盘后或非盘前仅供研究回看，不计入正式成绩">研究补算 V0</button>
+        <button class="btn btn-sm" ${fsRunning ? "disabled" : ""} onclick="trajectoryView.buildFeatureStore()">${fsRunning ? "特征库构建中..." : "构建/更新全市场特征库"}</button>
         <button class="btn btn-sm" onclick="trajectoryView.exportMd()">复制脱敏资料(MD)</button>
       </div>`;
+
+    let noticeHtml = "";
+    if (_notice) {
+      const bg = _noticeKind === "warn" ? "#fff7ed" : _noticeKind === "ok" ? "#f0fdf4" : "#eff6ff";
+      const bd = _noticeKind === "warn" ? "#fdba74" : _noticeKind === "ok" ? "#86efac" : "#93c5fd";
+      const fg = _noticeKind === "warn" ? "#9a3412" : _noticeKind === "ok" ? "#166534" : "#1e40af";
+      noticeHtml = `<div style="font-size:12px;padding:6px 8px;border-radius:6px;background:${bg};border:1px solid ${bd};color:${fg};margin-bottom:6px">${esc(_notice)}</div>`;
+    }
 
     if (title) {
       title.textContent = v
@@ -118,9 +222,9 @@ const trajectoryView = (() => {
         : `智能走势推演 · ${_data.code} · 研究观察模式（不具自动入场推送权限）`;
     }
 
-    let html = actions;
+    let html = actions + noticeHtml;
     if (!v) {
-      html += `<div class="muted">后台调度器将在收盘后自动生成次日盘前草案并在开盘前冻结 V0；您也可点击上方按钮手动触发（盘后请用「研究补算 V0」）。</div>`;
+      html += `<div class="muted">后台调度器将在收盘后自动生成次日盘前草案并在开盘前冻结 V0；您也可点击上方按钮手动触发（09:25 后请点「生成 V1 竞价修正」或「研究补算 V0」）。</div>`;
     } else {
       const sim = v.similarity || {};
       const pd = sim.price_distribution || {};
@@ -188,7 +292,6 @@ const trajectoryView = (() => {
       html += `<div class="table-wrap" style="margin-bottom:6px"><table><thead><tr><th>节点</th><th>参考预测</th><th>参考通道(非80%区间)</th><th>实际价</th><th>误差</th><th>核验状态</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
     }
 
-    // Separated accuracy breakdown (never mix daily OHLC, illustrative V0/V1/V2 nodes, and backfill!)
     const bd = _data.accuracy_breakdown || {};
     const dV0 = bd.daily_v0 || {};
     const nV0 = bd.illustrative_nodes_v0 || {};
@@ -204,7 +307,7 @@ const trajectoryView = (() => {
     const ma = _data.minute_archive || {};
     const fs = _data.feature_store || {};
     html += `<div class="muted" style="font-size:11px;margin-bottom:4px">
-      <b>本地量化底座：</b>特征库 ${fs.stocks || fs.symbols || 0} 股 / ${fs.total_rows || fs.rows || 0} 条样本 ｜ 分钟归档 ${ma.trading_days || 0} 交易日 / ${ma.symbols || 0} 股 / 完整率 ${ma.avg_completeness_pct ?? 0}%（分钟模型训练就绪：${ma.ready_for_minute_knn ? "是" : "否"}）
+      <b>本地量化底座：</b>特征库 ${fs.stocks || fs.symbols || 0} 股 / ${fs.total_rows || fs.rows || 0} 条样本${fs.running ? `（${esc(fs.phase || "构建中...")}）` : ""} ｜ 分钟归档 ${ma.trading_days || 0} 交易日 / ${ma.symbols || 0} 股 / 完整率 ${ma.avg_completeness_pct ?? 0}%（分钟模型训练就绪：${ma.ready_for_minute_knn ? "是" : "否"}）
     </div>`;
 
     const stress = _data.gap_stress_100 || [];

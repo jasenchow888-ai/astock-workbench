@@ -147,6 +147,10 @@ def build_or_update_store(
         return {"ok": False, "status": "busy", "state": dict(_BUILD_STATE)}
     t0 = time.perf_counter()
     _BUILD_STATE["running"] = True
+    _BUILD_STATE["phase"] = "计算大盘与板块环境..."
+    _BUILD_STATE["total_stocks"] = len(stock_bars_map)
+    _BUILD_STATE["stocks_processed"] = 0
+    _BUILD_STATE["rows_inserted"] = 0
     _BUILD_STATE["last_started"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _BUILD_STATE["last_error"] = ""
     try:
@@ -165,6 +169,7 @@ def build_or_update_store(
         inserted = 0
         stocks_done = 0
         pending_rows = []
+        _BUILD_STATE["phase"] = "提取全市场历史特征并入库..."
 
         def flush():
             nonlocal inserted
@@ -180,10 +185,13 @@ def build_or_update_store(
                     pending_rows,
                 )
             inserted += len(pending_rows)
+            _BUILD_STATE["rows_inserted"] = inserted
             pending_rows.clear()
 
         for code, bars in stock_bars_map.items():
             stocks_done += 1
+            if stocks_done % 25 == 0:
+                _BUILD_STATE["stocks_processed"] = stocks_done
             if len(bars) < min_bars + 2:
                 continue
             sec = sector_map.get(code) or ""
@@ -254,6 +262,7 @@ def build_or_update_store(
             total_rows = int(c.execute("SELECT COUNT(*) FROM market_feature_store").fetchone()[0] or 0)
         elapsed = round(time.perf_counter() - t0, 3)
         _BUILD_STATE.update(
+            phase="已完成",
             last_finished=time.strftime("%Y-%m-%d %H:%M:%S"),
             last_elapsed_sec=elapsed,
             stocks_processed=stocks_done,
