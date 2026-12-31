@@ -31,6 +31,16 @@ _SCHEMA_SQL = (
         PRIMARY KEY (code, trade_date, minute_time, bar_kind)
     )""",
     "CREATE INDEX IF NOT EXISTS idx_minute_bars_date_code ON minute_bars(trade_date, code)",
+    """CREATE TABLE IF NOT EXISTS minute_monitor_windows (
+        code TEXT NOT NULL,
+        trade_date TEXT NOT NULL,
+        started_hhmm TEXT NOT NULL,
+        expected_end_hhmm TEXT NOT NULL DEFAULT '15:00',
+        status TEXT NOT NULL DEFAULT 'active',
+        note TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (code, trade_date)
+    )""",
 )
 
 
@@ -69,6 +79,110 @@ def _valid_num(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and isfinite(float(x)) and float(x) > 0
 
 
+def _opt_nonneg_num(x) -> float | None:
+    """Distinguish missing/unknown (None) from genuine zero (0.0)."""
+    if x is None or x == "" or isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    if not isfinite(v) or v < 0.0:
+        return None
+    return v
+
+
+def derive_amount_from_cumulative(rows: list[dict], trade_date: str) -> list[dict]:
+    """Derive per-minute amount from verified monotonic cumulative amounts (never fabricates on date/time mismatch)."""
+    out: list[dict] = []
+    prev_cum: float | None = None
+    prev_t = ""
+    for r in rows or []:
+        item = dict(r)
+        r_date = str(item.get("date") or item.get("trade_date") or trade_date)[:10]
+        mt = str(item.get("time") or item.get("minute_time") or "")[:5]
+        cum = _opt_nonneg_num(item.get("cum_amount"))
+        if item.get("amount") is None and cum is not None:
+            if r_date == trade_date and _is_valid_trading_minute(mt) and (not prev_t or mt > prev_t):
+                if prev_cum is None:
+                    if mt in ("09:30", "09:31"):
+                        item["amount"] = round(cum, 2)
+                elif cum >= prev_cum:
+                    item["amount"] = round(cum - prev_cum, 2)
+                prev_cum = cum
+                prev_t = mt
+            else:
+                prev_cum = None
+                prev_t = ""
+        elif cum is not None and r_date == trade_date and _is_valid_trading_minute(mt):
+            prev_cum = cum
+            prev_t = mt
+        out.append(item)
+    return out
+
+
+def record_monitor_window(
+    code: str,
+    trade_date: str,
+    started_hhmm: str,
+    *,
+    expected_end_hhmm: str = "15:00",
+    status: str = "active",
+    note: str = "",
+) -> dict:
+    """Persist per-(code, trade_date) monitoring start/end window & exception status (keeps earliest start)."""
+    code = db.valid_code(code)
+    st_hhmm = str(started_hhmm or "09:31")[:5]
+    end_hhmm = str(expected_end_hhmm or "15:00")[:5]
+    with db.get_conn() as c:
+        ensure_schema(c)
+        prev = c.execute(
+            "SELECT started_hhmm, expected_end_hhmm, status, note FROM minute_monitor_windows WHERE code=? AND trade_date=?",
+            (code, trade_date),
+        ).fetchone()
+        if prev:
+            kept_start = min(str(prev[0]), st_hhmm) if _is_valid_trading_minute(str(prev[0])) else st_hhmm
+            c.execute(
+                """UPDATE minute_monitor_windows
+                   SET started_hhmm=?, expected_end_hhmm=?, status=?, note=?, updated_at=CURRENT_TIMESTAMP
+                   WHERE code=? AND trade_date=?""",
+                (kept_start, end_hhmm, status, note, code, trade_date),
+            )
+            st_hhmm = kept_start
+        else:
+            c.execute(
+                """INSERT INTO minute_monitor_windows (code, trade_date, started_hhmm, expected_end_hhmm, status, note)
+                   VALUES (?,?,?,?,?,?)""",
+                (code, trade_date, st_hhmm, end_hhmm, status, note),
+            )
+    return {
+        "code": code,
+        "trade_date": trade_date,
+        "started_hhmm": st_hhmm,
+        "expected_end_hhmm": end_hhmm,
+        "status": status,
+        "note": note,
+    }
+
+
+def get_monitor_window(code: str, trade_date: str) -> dict | None:
+    code = db.valid_code(code)
+    with db.get_conn() as c:
+        ensure_schema(c)
+        row = c.execute(
+            "SELECT started_hhmm, expected_end_hhmm, status, note FROM minute_monitor_windows WHERE code=? AND trade_date=?",
+            (code, trade_date),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "started_hhmm": str(row[0]),
+        "expected_end_hhmm": str(row[1]),
+        "status": str(row[2]),
+        "note": str(row[3] or ""),
+    }
+
+
 def archive_bars(
     code: str,
     trade_date: str,
@@ -81,6 +195,7 @@ def archive_bars(
 
     - For 'minute_ohlc': missing O/H/L is NEVER filled with close and marked complete=1;
       invalid OHLC (high < low or high < max(open, close)) is rejected.
+    - Missing amount/volume is stored as NULL (never coerced to 0.0); true 0.0 stays 0.0.
     - A verified complete bar (complete=1) may safely revise a previously saved incomplete bar (complete=0).
     """
     if bar_kind not in ("minute_ohlc", "quote_snapshot"):
@@ -92,9 +207,10 @@ def archive_bars(
     if not rows:
         return {"code": code, "trade_date": trade_date, "inserted": 0, "revised": 0, "rejected": 0, "bar_kind": bar_kind}
 
+    norm_rows = derive_amount_from_cumulative(rows, trade_date)
     with db.get_conn() as c:
         ensure_schema(c)
-        for r in rows:
+        for r in norm_rows:
             mt = str(r.get("time") or r.get("minute_time") or "")[:5]
             if not _is_valid_trading_minute(mt):
                 rejected += 1
@@ -127,6 +243,9 @@ def archive_bars(
                 o_v = h_v = l_v = cl_v = float(px)
                 complete_flag = 0
 
+            vol_v = _opt_nonneg_num(r.get("volume"))
+            amt_v = _opt_nonneg_num(r.get("amount"))
+
             existing = c.execute(
                 "SELECT complete FROM minute_bars WHERE code=? AND trade_date=? AND minute_time=? AND bar_kind=?",
                 (code, trade_date, mt, bar_kind),
@@ -139,7 +258,7 @@ def archive_bars(
                        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,'')""",
                     (
                         code, trade_date, mt, bar_kind, o_v, h_v, l_v, cl_v,
-                        float(r.get("volume") or 0.0), float(r.get("amount") or 0.0),
+                        vol_v, amt_v,
                         source, str(r.get("source_time") or r.get("time") or ""), complete_flag,
                     ),
                 )
@@ -152,7 +271,7 @@ def archive_bars(
                            complete=1, revised=1, revision_note=?, saved_at=CURRENT_TIMESTAMP
                        WHERE code=? AND trade_date=? AND minute_time=? AND bar_kind=?""",
                     (
-                        o_v, h_v, l_v, cl_v, float(r.get("volume") or 0.0), float(r.get("amount") or 0.0),
+                        o_v, h_v, l_v, cl_v, vol_v, amt_v,
                         source, str(r.get("source_time") or r.get("time") or ""),
                         f"已用完整分钟K线({source})修订未完成记录",
                         code, trade_date, mt, bar_kind,
@@ -228,7 +347,7 @@ def _compress_intervals(times: list[str]) -> list[str]:
 
 
 def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
-    """Strictly aggregate completed 1m OHLC bars into 3/5/15/30m bars (never interpolates missing minutes)."""
+    """Strictly aggregate completed 1m OHLC bars into 3/5/15/30m bars (never interpolates missing minutes or amounts)."""
     if period_min not in (3, 5, 15, 30):
         raise ValueError("仅支持从真实 1 分钟聚合 3/5/15/30 分钟 K 线")
     bars_1m = {b["time"]: b for b in get_bars(code, trade_date, "minute_ohlc") if b["complete"]}
@@ -245,6 +364,9 @@ def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
                 continue
             is_full = len(present) == len(win)
             amts = [b["amount"] for b in present if b.get("amount") is not None]
+            vols = [b["volume"] for b in present if b.get("volume") is not None]
+            amt_complete = len(amts) == len(present)
+            vol_complete = len(vols) == len(present)
             out.append(
                 {
                     "time": win[-1],
@@ -254,8 +376,10 @@ def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
                     "high": max(b["high"] for b in present),
                     "low": min(b["low"] for b in present),
                     "close": present[-1]["close"],
-                    "volume": sum(int(b.get("volume") or 0) for b in present),
-                    "amount": round(sum(float(a) for a in amts), 2) if len(amts) == len(present) else None,
+                    "volume": sum(int(v) for v in vols) if vol_complete else None,
+                    "amount": round(sum(float(a) for a in amts), 2) if amt_complete else None,
+                    "volume_complete": vol_complete,
+                    "amount_complete": amt_complete,
                     "bars_count": len(present),
                     "expected_bars": len(win),
                     "complete": is_full,
@@ -268,33 +392,84 @@ def day_completeness(
     code: str,
     trade_date: str,
     *,
-    started_hhmm: str = "09:31",
-    expected_end_hhmm: str = "15:00",
+    started_hhmm: str | None = None,
+    expected_end_hhmm: str | None = None,
+    now_bj=None,
     reason: str = "",
 ) -> dict:
+    """Compute dual-metric completeness (full-day 240-bar vs real expected monitoring window).
+    Never counts future minutes that haven't occurred yet as collection faults!
+    """
+    code = db.valid_code(code)
+    win_meta = get_monitor_window(code, trade_date)
+    st_hhmm = started_hhmm or (win_meta["started_hhmm"] if win_meta else "09:31")
+    end_hhmm = expected_end_hhmm or (win_meta["expected_end_hhmm"] if win_meta else "15:00")
+    mon_status = win_meta["status"] if win_meta else "active"
+    mon_note = win_meta["note"] if win_meta else ""
+
+    # Clamp effective end against current Beijing clock on the same trade_date (never count future bars!)
+    effective_end = end_hhmm
+    future_excluded = 0
+    if now_bj is not None and str(now_bj.date()) == trade_date:
+        import datetime as _dt
+        eff_dt = now_bj - _dt.timedelta(seconds=3)
+        cur_hhmm = eff_dt.strftime("%H:%M")
+        if cur_hhmm < "09:31":
+            effective_end = "00:00"
+        elif "11:30" < cur_hhmm < "13:01":
+            effective_end = min(end_hhmm, "11:30")
+        else:
+            effective_end = min(end_hhmm, cur_hhmm)
+        future_excluded = sum(1 for t in _TRADING_MINUTES_240 if t > effective_end)
+
     bars = get_bars(code, trade_date, "minute_ohlc")
     complete_set = {b["time"] for b in bars if b["complete"]}
     complete_n = len(complete_set)
     incomplete_n = len(bars) - complete_n
     missing_all = [t for t in _TRADING_MINUTES_240 if t not in complete_set]
-    expected_win = [t for t in _TRADING_MINUTES_240 if started_hhmm <= t <= expected_end_hhmm]
+    expected_win = (
+        [t for t in _TRADING_MINUTES_240 if st_hhmm <= t <= effective_end]
+        if effective_end >= st_hhmm
+        else []
+    )
     exp_complete = sum(1 for t in expected_win if t in complete_set)
     missing_win = [t for t in expected_win if t not in complete_set]
+    exp_pct = round(100.0 * exp_complete / len(expected_win), 1) if expected_win else None
+
+    if reason:
+        eff_reason = reason
+    elif mon_status == "suspended":
+        eff_reason = mon_note or "标的停牌，当日无连续分钟成交"
+    elif not expected_win:
+        eff_reason = "尚未进入应采集时段（未发生分钟不计入缺失）"
+    elif missing_win:
+        eff_reason = mon_note or "应采集时段内存在缺失（可能临时加入、断线或数据源限流）"
+    elif missing_all and future_excluded > 0:
+        eff_reason = "盘中采集正常（未发生未来分钟已自动排除）"
+    elif missing_all:
+        eff_reason = mon_note or f"从 {st_hhmm} 起加入监控，此前时段非采集故障"
+    else:
+        eff_reason = ""
+
     return {
-        "code": db.valid_code(code),
+        "code": code,
         "trade_date": trade_date,
+        "monitor_status": mon_status,
+        "started_hhmm": st_hhmm,
+        "effective_end_hhmm": effective_end,
+        "future_bars_excluded": future_excluded,
         "complete_bars": complete_n,
         "incomplete_bars": incomplete_n,
         "missing_bars": max(0, 240 - complete_n),
         "completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
         "full_day_completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
-        "expected_window": f"{started_hhmm}~{expected_end_hhmm}",
+        "expected_window": f"{st_hhmm}~{effective_end}" if expected_win else "尚未开始",
         "expected_bars": len(expected_win),
         "expected_complete_bars": exp_complete,
-        "expected_window_completeness_pct": round(100.0 * exp_complete / max(1, len(expected_win)), 1),
+        "expected_window_completeness_pct": exp_pct,
         "missing_intervals": _compress_intervals(missing_win)[:12],
         "missing_all_intervals": _compress_intervals(missing_all)[:12],
-        "missing_reason": reason or ("午间/盘中部分时段未采集或停牌" if missing_all else ""),
+        "missing_reason": eff_reason,
     }
 
 

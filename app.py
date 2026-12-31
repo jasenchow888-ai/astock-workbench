@@ -101,7 +101,7 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.3")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.3.1")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -168,7 +168,7 @@ def _on_startup():
     operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.3 started")
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.3.1 started")
     except Exception:
         pass
 
@@ -300,7 +300,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.9.3",
+        "version": "1.9.3.1",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -391,7 +391,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.9.3",
+        "version": "1.9.3.1",
         "instance":_instance,
         "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
@@ -618,7 +618,7 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "indicators": ind,
         "gap_stress_100": gap_stress,
         "minute_archive": minute_archive.archive_stats(),
-        "minute_day_completeness": minute_archive.day_completeness(code, day),
+        "minute_day_completeness": minute_archive.day_completeness(code, day, now_bj=now),
         "feature_store": feature_store.store_stats(),
         "scheduler": forecast_scheduler.get_scheduler_status(),
     }

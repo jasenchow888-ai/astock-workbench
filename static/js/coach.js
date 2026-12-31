@@ -1,8 +1,8 @@
 const chartCoach=(()=>{
  let view,serial=0,emphasis=[];
  const fmt=(x,d=2)=>x==null?"待核":Number(x).toFixed(d);
- const reasons={VOIDED:"当日作废",HOLDING:"已有持仓，加买需独立终审",WINDOW_CLOSED:"非新仓时段",MARKET_RED:"大盘红灯，限制新仓",MARKET_UNCONFIRMED:"指数时效或 V1 资格待核",QUOTE_STALE:"报价过期或缺失",NO_BOOK:"盘口或成交量待核",CASH_OR_POSITION:"现金或估值待核",HISTORY:"连续日线或收盘待确认",REFERENCE:"昨收口径不同，需核对除权",WAIT_ZONE:"尚未到形态区",OVER_PRICE:"卖一高于形态区",NO_LOT:"无合规整手或结构不成立",M1_UNVERIFIED:"完整分钟企稳待终审",ANN_INCOMPLETE:"公告待终审"};
- const labels={HOLDING:"持仓管理",VOIDED:"当日作废",PREPLAN:"盘前或休市观察",BLOCKED:"受限",WAIT_STABILIZE:"等待企稳"};
+ const reasons={VOIDED:"当日作废",HOLDING:"已有持仓，加买需独立终审",WINDOW_CLOSED:"非新仓时段",MARKET_RED:"大盘红灯，逆势观察（正式策略暂不放行）",MARKET_UNCONFIRMED:"指数时效或 V1 资格待核",QUOTE_STALE:"报价过期或缺失",NO_BOOK:"盘口或成交量待核",CASH_OR_POSITION:"现金或估值待核",HISTORY:"连续日线或收盘待确认",REFERENCE:"昨收口径不同，需核对除权",WAIT_ZONE:"尚未到形态区",OVER_PRICE:"卖一高于形态区",NO_LOT:"无合规整手或结构不成立",M1_UNVERIFIED:"完整分钟企稳待终审",ANN_INCOMPLETE:"公告待终审",REVERIFY_REQUIRED:"变灯后须重检行情/资金/公告，旧观察不得自动升级"};
+ const labels={HOLDING:"持仓管理",VOIDED:"当日作废",COUNTERTREND_OBSERVED:"红灯逆势观察（非正式）",PREPLAN:"盘前或休市观察",BLOCKED:"受限",WAIT_STABILIZE:"等待企稳"};
  const el=id=>document.getElementById(id);
  const line=(label,price,color="#2563eb")=>({label,price,color,dashed:true});
  const coach=el("coach");
@@ -66,9 +66,12 @@ const chartCoach=(()=>{
    ${h.sellable>=100?`<button class="btn btn-sm" onclick="chartCoach.trial(${i})">底仓做 T 双向试算</button>`:""}`).join("");
    const entry=p?`<p>观察参考 · 硬 ${fmt(p.hard_stop)} / 软 ${fmt(p.soft_stop)}<br>前高折算目标 ${fmt(p.target_price)} · 条件价<br>
    ${p.eligible?`卖一试算 ${m.rec_shares} 股 · 参考带 ${fmt(p.min_buy_price)}–${fmt(p.max_buy_price)}<br>上限占款 ${fmt(p.ceiling_metrics.buy_amt+p.ceiling_metrics.buy_fee)} 元<br>卖一净亏 ${m.hard_net_loss} / 目标净赚 ${m.target_net_profit} · 净比 ${m.exact_rr}`:esc(p.reject_reason)}</p>`:"";
+   const ctBanner=(v.red_countertrend||v.plan_status==="COUNTERTREND_OBSERVED"||v.formal_allowed===false)
+     ?`<div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;font-size:12px;">⚠ ${esc(v.formal_block_reason||"正式策略受限（仅作观察，不占正式额度与资金）")}</div>`:"";
    el("planCard").innerHTML=`<b>${held?"持仓管理":"实时交易计划 · V1"}　${v.code}</b>
    <div class="muted">腾讯轮询 · ${esc(v.source_time||"时间未知")} · ${fmt(v.age,1)} 秒 ${v.fresh?"":"（旧值或缺失）"}</div>
    最新 ${fmt(v.price)} · 卖一 ${fmt(v.ask)} · 买一 ${fmt(v.bid)}<br>
+   ${ctBanner}
    ${held||entry}
    <div>本地估计现金余 ${fmt(v.cash)} 元 · 占位 ${fmt(v.reserved)} 元<br>预算 ${v.budget} 元 · 最低净比 ${v.min_rr}</div>
    <b>${held?"加买":"正式入场"} ${v.formal_shares||0} 股 · ${v.plan_status||labels[v.phase]}${v.plan_version?` · 计划版本 ${v.plan_version}`:""}</b>
@@ -81,7 +84,7 @@ const chartCoach=(()=>{
    ${v.exit_plan?`<div>FIFO 可卖 ${v.exit_plan.sellable} · 锁定 ${v.exit_plan.locked}${v.exit_plan.split_more_expensive?" · 分批费用高于整笔":""}</div>`:""}
    ${v.add_preview?`<div>加仓对照：现 ${v.add_preview.before.total} 股 → 若加 100 股摊薄 ${fmt(v.add_preview.after.diluted,5)}，新买锁定 ${v.add_preview.after.locked_new}。${esc(v.add_preview.note)}</div>`:""}
    ${v.expiry?.length?`<div>持有期到期 ${v.expiry.length} 笔，请人工复核。</div>`:""}`;
-   el("coachTitle").textContent=`看图教练 · 日线 ${v.coach.trend} · ${labels[v.phase]} · ${reasons[v.reasons[0]]||"待核"}`;
+   el("coachTitle").textContent=`看图教练 · 日线 ${v.coach.trend} · ${labels[v.phase]||v.phase} · ${reasons[v.reasons[0]]||"待核"}`;
    el("coachBody").innerHTML=`<div>${esc(f.date||"日线未知")} · ${v.confirmed_close?"已确认收盘":"收盘或日线完整性待核"} · ${f.n||0} 根 · 盘中累计 VWAP ${fmt(v.vwap)}。其他周期单独看图。</div>
    <div>缺失状态：日线 ${esc(v.missing?.daily||"待核")} · 成交量 ${esc(v.missing?.volume||"待核")} · MACD ${esc(v.missing?.macd||"待核")} · RSI ${esc(v.missing?.rsi||"待核")} · BOLL ${esc(v.missing?.boll||"待核")}</div>
    <div>周线近况：${(v.weekly||[]).slice(-3).map(w=>`${w.start}~${w.end} 收 ${fmt(w.close)} ${w.complete?"已完成":"形成中"}`).join("；")||"周线不足"}</div>

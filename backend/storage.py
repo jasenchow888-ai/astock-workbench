@@ -18,29 +18,37 @@ from pathlib import Path
 VERSION = "1.8.0"
 BASE = Path(__file__).resolve().parents[1]
 TEST = os.environ.get("ASTOCK_TEST_ROOT")
-if TEST is not None:
-    if not Path(TEST).is_absolute() or not (Path(TEST) / ".isolated").is_file():
-        raise RuntimeError("拒绝在未隔离环境下运行测试")
-    HOME = Path(TEST).resolve()
-else:
-    _custom_home = (os.environ.get("ASTOCK_DATA_HOME") or "").strip()
-    if not _custom_home:
-        _cfg_file = BASE / "data_home.txt"
-        if _cfg_file.is_file():
+
+
+def resolve_data_home(base_dir: Path | None = None, *, ignore_test_root: bool = False) -> Path:
+    """Single source of truth for data-home resolution shared by runtime app and upgrade_inplace.py.
+    Priority: ASTOCK_TEST_ROOT (unless ignore_test_root) > ASTOCK_DATA_HOME > <base_dir>/data_home.txt (UTF-8-SIG/GBK) > OS default.
+    """
+    test_root = None if ignore_test_root else os.environ.get("ASTOCK_TEST_ROOT")
+    if test_root is not None:
+        if not Path(test_root).is_absolute() or not (Path(test_root) / ".isolated").is_file():
+            raise RuntimeError("拒绝在未隔离环境下运行测试")
+        return Path(test_root).resolve()
+    custom_home = (os.environ.get("ASTOCK_DATA_HOME") or "").strip()
+    if not custom_home:
+        cfg_file = (Path(base_dir) if base_dir is not None else BASE) / "data_home.txt"
+        if cfg_file.is_file():
             try:
-                raw = _cfg_file.read_bytes()
+                raw = cfg_file.read_bytes()
                 try:
-                    _custom_home = raw.decode("utf-8-sig").strip()
+                    custom_home = raw.decode("utf-8-sig").strip()
                 except UnicodeDecodeError:
-                    _custom_home = raw.decode("gbk", errors="ignore").strip()
+                    custom_home = raw.decode("gbk", errors="ignore").strip()
             except OSError:
-                _custom_home = ""
-    if _custom_home:
-        HOME = Path(_custom_home).expanduser().resolve()
-    elif os.name == "nt":
-        HOME = Path(os.environ["LOCALAPPDATA"]) / "AStockWorkbench"
-    else:
-        HOME = Path.home() / ".local/share/AStockWorkbench"
+                custom_home = ""
+    if custom_home:
+        return Path(custom_home).expanduser().resolve()
+    if os.name == "nt":
+        return Path(os.environ["LOCALAPPDATA"]) / "AStockWorkbench"
+    return Path.home() / ".local/share/AStockWorkbench"
+
+
+HOME = resolve_data_home(BASE)
 
 DB = "workbench.db"
 MUTEX = threading.RLock()

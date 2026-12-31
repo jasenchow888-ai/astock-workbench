@@ -46,7 +46,11 @@ SCHEMA = (
         plan_id TEXT NOT NULL, version INTEGER NOT NULL, code TEXT NOT NULL, trade_date TEXT NOT NULL,
         source TEXT NOT NULL, status TEXT NOT NULL, shares INTEGER NOT NULL, buy_price INTEGER,
         max_buy INTEGER, hard_stop INTEGER, target INTEGER, fingerprint TEXT NOT NULL,
-        expires TEXT, created TEXT NOT NULL, PRIMARY KEY(plan_id, version))""",
+        expires TEXT, created TEXT NOT NULL,
+        formal_allowed INTEGER NOT NULL DEFAULT 1,
+        red_countertrend INTEGER NOT NULL DEFAULT 0,
+        formal_block_reason TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY(plan_id, version))""",
     """CREATE TABLE IF NOT EXISTS alert_channel_receipts(
         alert_id INTEGER NOT NULL, channel TEXT NOT NULL, confirmed_at TEXT NOT NULL,
         PRIMARY KEY(alert_id, channel))""",

@@ -7,7 +7,7 @@ so every forecast snapshot records an immutable config_version + fingerprint.
 import hashlib
 import json
 
-MODEL_CONFIG_VERSION = "v1.9.3-fix-1"
+MODEL_CONFIG_VERSION = "v1.9.3.1-fix-1"
 
 # Chapter 3.1: Shenwan Hongyuan A-share chart defaults
 CHART_COLORS = {

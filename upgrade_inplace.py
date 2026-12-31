@@ -1,13 +1,20 @@
-"""Safe in-place upgrade tool (v1.9.3, GPT Section 8 hardened).
+"""Safe in-place upgrade tool (v1.9.3.1, GPT P0-6 hardened).
 
+- Uses the EXACT same data-home priority as backend/storage.py:
+  ASTOCK_DATA_HOME > <target_dir>/data_home.txt (UTF-8-SIG / GBK) > OS default.
+- Rejects ambiguous dual workbench.db (root AND storage/workbench.db both present).
 - Checks port 127.0.0.1:8765 before upgrading to ensure old server is stopped.
-- Resolves active data_home.txt with UTF-8 / GBK fallback and verifies exact workbench.db path.
-- Backs up SQLite DB via sqlite3.Connection.backup(), archives old program files + config/logs.
-- Only touches program files (never overwrites data_home.txt or user ledgers).
-- Rolls back program files first on failure; only restores DB if DB integrity check failed.
+- Verifies PRAGMA integrity_check on BOTH live DB and backup DB, plus ledger_identity UUID
+  and deterministic SHA-256 content hashes of trades, fills, cashflows, forecast_versions,
+  and forecast_node_checks before & after upgrade (not just row counts!).
+- On failure: restores program files first; if DB integrity or pre-existing hashes were
+  affected, FIRST quarantines current DB + WAL/SHM + logs into failed_state_preserved
+  before restoring backup so no new data or forensic evidence is lost.
 """
 
 import datetime as dt
+import hashlib
+import json
 import os
 import shutil
 import socket
@@ -30,6 +37,14 @@ PROGRAM_ITEMS = (
     "tests",
 )
 
+HASHED_TABLES = (
+    ("trades", "id"),
+    ("fills", "id"),
+    ("cashflows", "id"),
+    ("forecast_versions", "code, trade_date, version"),
+    ("forecast_node_checks", "code, trade_date, version, node_time"),
+)
+
 
 def _is_port_listening(port: int = 8765) -> bool:
     try:
@@ -41,18 +56,44 @@ def _is_port_listening(port: int = 8765) -> bool:
 
 
 def _resolve_data_home(target_dir: Path) -> Path:
-    cfg = target_dir / "data_home.txt"
-    if cfg.is_file():
-        raw_bytes = cfg.read_bytes()
-        try:
-            raw = raw_bytes.decode("utf-8-sig").strip()
-        except UnicodeDecodeError:
-            raw = raw_bytes.decode("gbk", errors="ignore").strip()
-        if raw:
-            return Path(raw).expanduser().resolve()
+    """Identical priority to backend/storage.py::resolve_data_home(target_dir, ignore_test_root=True)."""
+    try:
+        from backend.storage import resolve_data_home
+        return resolve_data_home(target_dir, ignore_test_root=True)
+    except Exception:
+        pass
+    custom_home = (os.environ.get("ASTOCK_DATA_HOME") or "").strip()
+    if not custom_home:
+        cfg = target_dir / "data_home.txt"
+        if cfg.is_file():
+            raw_bytes = cfg.read_bytes()
+            try:
+                custom_home = raw_bytes.decode("utf-8-sig").strip()
+            except UnicodeDecodeError:
+                custom_home = raw_bytes.decode("gbk", errors="ignore").strip()
+    if custom_home:
+        return Path(custom_home).expanduser().resolve()
     if os.name == "nt":
         return Path(os.environ["LOCALAPPDATA"]) / "AStockWorkbench"
     return Path.home() / ".local/share/AStockWorkbench"
+
+
+def _locate_active_db(data_home: Path) -> Path:
+    """Locate workbench.db strictly; refuse to guess if both root and storage/ copies exist."""
+    root_db = data_home / "workbench.db"
+    sub_db = data_home / "storage" / "workbench.db"
+    has_root = root_db.is_file()
+    has_sub = sub_db.is_file()
+    if has_root and has_sub and root_db.resolve() != sub_db.resolve():
+        raise ValueError(
+            f"同时检测到根目录({root_db})与 storage 子目录({sub_db})存在两份 workbench.db，"
+            "禁止盲选！请先确认实际运行账本并移走旧副本后再升级。"
+        )
+    if has_root:
+        return root_db
+    if has_sub:
+        return sub_db
+    raise ValueError(f"未找到原账本数据库 {root_db}，拒绝静默创建空账本")
 
 
 def _sqlite_safe_backup(src_db: Path, dst_db: Path):
@@ -61,14 +102,49 @@ def _sqlite_safe_backup(src_db: Path, dst_db: Path):
         src.backup(dst)
 
 
+def _table_content_hash(conn: sqlite3.Connection, tbl: str, order_by: str) -> str:
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+    order_cols = [c.strip() for c in order_by.split(",") if c.strip() in cols]
+    order_sql = f" ORDER BY {', '.join(order_cols)}" if order_cols else ""
+    h = hashlib.sha256()
+    cur = conn.execute(f"SELECT * FROM {tbl}{order_sql}")
+    for row in cur:
+        h.update(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
 def _db_stats(db_path: Path) -> dict:
     with sqlite3.connect(str(db_path), timeout=15) as c:
         integ = c.execute("PRAGMA integrity_check").fetchone()[0]
+        ledger_id = None
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_identity'").fetchone():
+            row = c.execute("SELECT id FROM ledger_identity LIMIT 1").fetchone()
+            ledger_id = str(row[0]) if row else None
         counts = {}
         for tbl in ("trades", "watchlist", "fills", "cashflows", "forecast_versions", "forecast_node_checks"):
             if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
                 counts[tbl] = int(c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
-        return {"integrity": integ, "counts": counts}
+        hashes = {}
+        for tbl, order_by in HASHED_TABLES:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
+                hashes[tbl] = _table_content_hash(c, tbl, order_by)
+        return {"integrity": integ, "ledger_id": ledger_id, "counts": counts, "hashes": hashes}
+
+
+def _preserve_failed_state(db_path: Path, data_home: Path, preserve_dir: Path) -> Path:
+    """Before restoring backup during rollback, preserve current DB + WAL/SHM + logs so nothing is ever lost."""
+    preserve_dir.mkdir(parents=True, exist_ok=True)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        p = Path(f"{db_path}{suffix}")
+        if p.is_file():
+            shutil.copy2(p, preserve_dir / p.name)
+    for log_sub in ("storage/telemetry", "telemetry"):
+        lp = data_home / log_sub
+        if lp.is_dir():
+            shutil.copytree(lp, preserve_dir / "telemetry", dirs_exist_ok=True)
+            break
+    return preserve_dir
 
 
 def _zip_program_backup(target_dir: Path, zip_path: Path):
@@ -95,14 +171,10 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
         raise ValueError(f"目标目录 {target_dir} 中未找到旧版 app.py，拒绝盲目覆盖")
 
     data_home = _resolve_data_home(target_dir)
-    db_path = data_home / "workbench.db"
-    if not db_path.is_file():
-        db_path = data_home / "storage" / "workbench.db"
-    if not db_path.is_file():
-        raise ValueError(f"未找到原账本数据库 {data_home / 'workbench.db'}，拒绝静默创建空账本")
+    db_path = _locate_active_db(data_home)
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_root = data_home / "backups" / f"pre-v193-{stamp}"
+    backup_root = data_home / "backups" / f"pre-v1931-{stamp}"
     db_backup = backup_root / "workbench.db"
     prog_backup = backup_root / "program-old.zip"
 
@@ -111,6 +183,11 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
         raise ValueError(f"升级前数据库完整性异常: {before['integrity']}")
 
     _sqlite_safe_backup(db_path, db_backup)
+    # P0-6: Verify backup DB integrity & fingerprint BEFORE touching any program file!
+    backup_check = _db_stats(db_backup)
+    if backup_check["integrity"] != "ok" or backup_check["hashes"] != before["hashes"]:
+        raise RuntimeError("备份数据库完整性或内容哈希校验失败，已中止升级")
+
     _zip_program_backup(target_dir, prog_backup)
 
     # Also archive recent telemetry/log files if present (frozen baseline snapshot!)
@@ -131,21 +208,27 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
             elif src_item.is_dir():
                 shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
 
-        # Ensure additive v1.9.3 tables/indexes without modifying ANY existing rows
+        # Ensure additive v1.9.3.1 tables/columns/indexes without modifying ANY existing rows
         if str(target_dir) not in sys.path:
             sys.path.insert(0, str(target_dir))
         with sqlite3.connect(str(db_path), timeout=15) as c:
-            from backend import feature_store, minute_archive, trajectory_engine
+            from backend import feature_store, minute_archive, trajectory_engine, trade_plan
             feature_store.ensure_schema(c)
             minute_archive.ensure_schema(c)
             trajectory_engine.ensure_schema(c)
+            trade_plan.ensure_schema(c)
 
         after = _db_stats(db_path)
+        if after["integrity"] != "ok":
+            raise RuntimeError(f"升级后数据库完整性异常: {after['integrity']}")
+        if before["ledger_id"] and after["ledger_id"] != before["ledger_id"]:
+            raise RuntimeError(f"升级后账本 ID 发生变化: before={before['ledger_id']}, after={after['ledger_id']}")
         for tbl, cnt in before["counts"].items():
             if after["counts"].get(tbl, 0) < cnt:
                 raise RuntimeError(f"升级后表 {tbl} 行数减少: before={cnt}, after={after['counts'].get(tbl)}")
-        if after["integrity"] != "ok":
-            raise RuntimeError(f"升级后数据库完整性异常: {after['integrity']}")
+        for tbl, h_before in before["hashes"].items():
+            if after["hashes"].get(tbl) != h_before:
+                raise RuntimeError(f"升级后表 {tbl} 既有内容哈希发生变化（拒绝静默篡改）")
 
         return {
             "ok": True,
@@ -153,21 +236,32 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
             "data_home": str(data_home),
             "db_path": str(db_path),
             "backup_dir": str(backup_root),
+            "ledger_id": after["ledger_id"],
             "before": before,
             "after": after,
         }
     except Exception as exc:
-        # Program-first rollback (GPT Section 8): always restore program files;
-        # only restore DB if DB integrity was actually compromised!
+        # P0-6: Program-first rollback; if DB was compromised or mutated, FIRST preserve
+        # current DB + WAL/SHM + logs into failed_state_preserved before restoring db_backup!
         with zipfile.ZipFile(prog_backup, "r") as zf:
             zf.extractall(target_dir)
+        need_db_restore = False
         try:
             post_err = _db_stats(db_path)
-            if post_err["integrity"] != "ok":
-                _sqlite_safe_backup(db_backup, db_path)
+            if (
+                post_err["integrity"] != "ok"
+                or (before["ledger_id"] and post_err["ledger_id"] != before["ledger_id"])
+                or any(post_err["hashes"].get(t) != h for t, h in before["hashes"].items())
+            ):
+                need_db_restore = True
         except Exception:
+            need_db_restore = True
+        preserved = None
+        if need_db_restore:
+            preserved = _preserve_failed_state(db_path, data_home, backup_root / "failed_state_preserved")
             _sqlite_safe_backup(db_backup, db_path)
-        raise RuntimeError(f"升级失败并已自动回滚程序（原账本已保护）: {exc}") from exc
+        note = f"（异常现场已先保全至 {preserved} 再恢复备份）" if preserved else "（原账本完好未回写）"
+        raise RuntimeError(f"升级失败并已自动回滚程序{note}: {exc}") from exc
 
 
 def main():
@@ -179,10 +273,11 @@ def main():
         target = Path(raw)
     print(f"开始原地安全升级：{target} <- {src}")
     res = upgrade_inplace(src, target, check_port=True)
-    print("✅ 升级并校验成功！")
+    print("✅ 升级并校验成功（完整性 + 账本 ID + 历史内容 SHA-256 全部一致）！")
     print(f"   程序目录：{res['target_dir']}")
     print(f"   永久数据目录：{res['data_home']}")
     print(f"   实际运行数据库：{res['db_path']}")
+    print(f"   账本唯一 ID：{res.get('ledger_id') or '未初始化'}")
     print(f"   自动备份位置（含上午日志与预测冻结快照）：{res['backup_dir']}")
     print(f"   账本与预测记录核对：{res['after']['counts']}")
     input("按回车键退出，之后可直接用原快捷方式启动...")

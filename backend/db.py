@@ -1556,6 +1556,19 @@ def get_quota_usage(trade_date: str, *, include_shadow: bool = False) -> dict:
             """,
             (trade_date,),
         ).fetchall()
+        obs_rows = conn.execute(
+            """
+            SELECT code, session_bucket, status
+            FROM opportunity_events
+            WHERE trade_date = ?
+              AND status IN (
+                'countertrend_shadow', 'countertrend_local', 'countertrend_pending',
+                'countertrend_sent', 'countertrend_unknown',
+                'pattern_obs_shadow', 'pattern_obs_local', 'pattern_obs_sent'
+              )
+            """,
+            (trade_date,),
+        ).fetchall()
     rows = list(live_rows) + (list(shadow_rows) if include_shadow else [])
     morning = sum(1 for r in rows if r["session_bucket"] == "morning")
     afternoon = sum(1 for r in rows if r["session_bucket"] == "afternoon")
@@ -1572,12 +1585,15 @@ def get_quota_usage(trade_date: str, *, include_shadow: bool = False) -> dict:
         "shadow_total_used": len(shadow_rows),
         "shadow_morning_used": sum(1 for r in shadow_rows if r["session_bucket"] == "morning"),
         "shadow_afternoon_used": sum(1 for r in shadow_rows if r["session_bucket"] == "afternoon"),
+        "observation_used": len(obs_rows),
+        "observation_codes": sorted({r["code"] for r in obs_rows}),
     }
 
 
 def get_active_reserved_cash(trade_date: str, *, include_shadow: bool = False) -> tuple[float, list[dict]]:
     """返回当日未释放的已推送/待发实盘机会计划资金占位总额（防同一笔钱同时推两只股票）。
     include_shadow=True 时同时计入 shadow_ready，用于工程观察模式演练资金互斥。
+    注意：红灯逆势观察(countertrend_*)与形态观察(pattern_obs_*)绝不计入正式资金占位。
     """
     statuses = ("pending", "sent", "unknown", "shadow_ready") if include_shadow else ("pending", "sent", "unknown")
     placeholders = ",".join("?" for _ in statuses)
@@ -1606,11 +1622,15 @@ def reserve_opportunity_event(
     shadow_mode: bool = False,
     check_cash_mutex: bool = True,
     check_per_code_dedup: bool | None = None,
+    observation_mode: bool = False,
 ) -> dict:
     """在单一短写事务（BEGIN IMMEDIATE）中原子校验并落盘机会事件（绝不把网络调用放入事务）。
-    1. 当 consume_quota=True 或 check_per_code_dedup=True（含手动星标发送前原子占位）时，在同一写事务内原子核验同交易日、同代码唯一占位，
+    1. 当 observation_mode=True（红灯逆势观察或低级形态观察）：
+       - 强制不占正式额度、不占正式资金（reserved_cash=0, cash_released=1）；
+       - 使用独立观察配额（默认每日 obs_daily_max_alerts=6）与观察层单股去重，绝不阻断变灯后的正式重检与正式入场！
+    2. 当 consume_quota=True 或 check_per_code_dedup=True（含手动星标发送前原子占位）时，在同一写事务内原子核验同交易日、同代码唯一占位，
        彻底消除「星标发送中 vs 动态终审」并发双发窗口；
-    2. 当 consume_quota=True（仅动态机会，手动星标 consume_quota=False 不消耗动态额度）时，原子核验：
+    3. 当 consume_quota=True（仅正式动态机会）时，原子核验：
        - 上午 ≤ morning_max_alerts (默认2)、下午 ≤ afternoon_max_alerts (默认2)、全天 ≤ daily_max_alerts (默认3)；
        - 当 check_cash_mutex=True 且 reserved_cash > 0 时，原子核对实时持仓市值、单股/总仓上限与未释放共享资金占位。
     """
@@ -1620,12 +1640,19 @@ def reserve_opportunity_event(
     max_daily = int(cfg.get("daily_max_alerts", 3))
     max_morning = int(cfg.get("morning_max_alerts", 2))
     max_afternoon = int(cfg.get("afternoon_max_alerts", 2))
+    obs_daily_max = int(cfg.get("obs_daily_max_alerts", 6))
 
     trade_date = str(event["trade_date"])
     code = str(event["code"]).zfill(6)
     bucket = str(event.get("session_bucket") or "morning")
     now = event.get("created_at") or dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    need_cash = float(event.get("reserved_cash") or 0.0)
+    if observation_mode:
+        consume_quota = False
+        check_cash_mutex = False
+        need_cash = 0.0
+        event = dict(event, reserved_cash=0.0, cash_released=1)
+    else:
+        need_cash = float(event.get("reserved_cash") or 0.0)
     buy_amt = float(event.get("buy_amt") or 0.0)
     enforced_dedup = consume_quota if check_per_code_dedup is None else bool(check_per_code_dedup)
 
@@ -1638,7 +1665,24 @@ def reserve_opportunity_event(
                         (trade_date, code, event["plan_id"], trade_date, code)).fetchone()
             if not active:
                 return {"ok":False, "reason":"voided", "message":"计划已作废或被替换"}
-        if enforced_dedup or consume_quota:
+        if observation_mode:
+            obs_rows = conn.execute(
+                """
+                SELECT code, status FROM opportunity_events
+                WHERE trade_date = ?
+                  AND status IN (
+                    'countertrend_shadow', 'countertrend_local', 'countertrend_pending',
+                    'countertrend_sent', 'countertrend_unknown',
+                    'pattern_obs_shadow', 'pattern_obs_local', 'pattern_obs_sent'
+                  )
+                """,
+                (trade_date,),
+            ).fetchall()
+            if any(r["code"] == code for r in obs_rows):
+                return {"ok": False, "reason": "obs_per_code_dedup", "message": f"{code} 今日已发过观察提醒，观察通道去重跳过"}
+            if len(obs_rows) >= obs_daily_max:
+                return {"ok": False, "reason": "obs_quota_full", "message": f"今日观察提醒配额({obs_daily_max}只)已满（不影响正式额度与后续发现记录）"}
+        elif enforced_dedup or consume_quota:
             if shadow_mode:
                 rows = conn.execute(
                     """

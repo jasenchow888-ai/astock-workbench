@@ -12,17 +12,58 @@ def version(data):
     return hashlib.sha256(ledger.dump(data).encode()).hexdigest()[:16]
 
 
+def _ensure_plan_columns(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(trade_plan_versions)").fetchall()}
+    if not cols:
+        return
+    if "formal_allowed" not in cols:
+        conn.execute("ALTER TABLE trade_plan_versions ADD COLUMN formal_allowed INTEGER NOT NULL DEFAULT 1")
+    if "red_countertrend" not in cols:
+        conn.execute("ALTER TABLE trade_plan_versions ADD COLUMN red_countertrend INTEGER NOT NULL DEFAULT 0")
+    if "formal_block_reason" not in cols:
+        conn.execute("ALTER TABLE trade_plan_versions ADD COLUMN formal_block_reason TEXT NOT NULL DEFAULT ''")
+
+
+def ensure_schema(conn=None):
+    if conn is not None:
+        _ensure_plan_columns(conn)
+        return
+    with db.get_conn() as c:
+        _ensure_plan_columns(c)
+
+
 def freeze(payload):
-    """Persist an immutable plan version shared by stars, dynamic candidates and alerts."""
+    """Persist an immutable plan version shared by stars, dynamic candidates and alerts.
+    P0-2: Red-light / non-formal observations MUST persist as COUNTERTREND_OBSERVED (or OBSERVED)
+    with formal_allowed=0 and formal shares=0, NEVER status='READY'.
+    """
     day = payload["trade_date"]
     code = db.valid_code(payload["code"])
-    plan_id = payload.get("plan_id") or ("计划-" + version([code, day, payload.get("source")]))
+    p_inner = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+    red_ct = bool(payload.get("red_countertrend", p_inner.get("red_countertrend", False)))
+    formal_allowed = bool(payload.get("formal_allowed", p_inner.get("formal_allowed", not red_ct)))
+    if red_ct:
+        formal_allowed = False
+    formal_block_reason = str(
+        payload.get("formal_block_reason")
+        or p_inner.get("formal_block_reason")
+        or ("大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行。" if red_ct else "")
+    )
+    raw_status = str(payload.get("status") or ("COUNTERTREND_OBSERVED" if red_ct else "READY"))
+    if (not formal_allowed) or red_ct:
+        if raw_status in ("READY", "SENT", "pending", "shadow_ready"):
+            raw_status = "COUNTERTREND_OBSERVED" if red_ct else "OBSERVED"
+    stored_shares = 0 if ((not formal_allowed) or red_ct) else int(payload.get("shares") or 0)
+    plan_id = payload.get("plan_id") or (("逆势观察-" if red_ct else "计划-") + version([code, day, payload.get("source"), raw_status]))
     fingerprint = version(
         [
             code,
             day,
             payload.get("source"),
-            payload.get("shares"),
+            raw_status,
+            formal_allowed,
+            red_ct,
+            stored_shares,
             payload.get("buy_price"),
             payload.get("max_buy_price"),
             payload.get("hard_stop"),
@@ -30,22 +71,24 @@ def freeze(payload):
         ]
     )
     with db.get_conn() as c:
+        _ensure_plan_columns(c)
         last = c.execute(
             "SELECT MAX(version) FROM trade_plan_versions WHERE plan_id=?", (plan_id,)
         ).fetchone()[0]
         ver = int(last or 0) + 1
         c.execute(
             """INSERT INTO trade_plan_versions
-               (plan_id,version,code,trade_date,source,status,shares,buy_price,max_buy,hard_stop,target,fingerprint,expires,created)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (plan_id,version,code,trade_date,source,status,shares,buy_price,max_buy,hard_stop,target,fingerprint,expires,created,
+                formal_allowed,red_countertrend,formal_block_reason)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 plan_id,
                 ver,
                 code,
                 day,
                 payload.get("source") or "dynamic",
-                payload.get("status") or "READY",
-                int(payload.get("shares") or 0),
+                raw_status,
+                stored_shares,
                 None if payload.get("buy_price") is None else ledger.cents(payload["buy_price"]),
                 None if payload.get("max_buy_price") is None else ledger.cents(payload["max_buy_price"]),
                 None if payload.get("hard_stop") is None else ledger.cents(payload["hard_stop"]),
@@ -53,14 +96,27 @@ def freeze(payload):
                 fingerprint,
                 payload.get("expires"),
                 payload.get("created") or md.now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
+                1 if formal_allowed else 0,
+                1 if red_ct else 0,
+                formal_block_reason,
             ),
         )
-    return dict(plan_id=plan_id, version=ver, fingerprint=fingerprint, shares=int(payload.get("shares") or 0))
+    return dict(
+        plan_id=plan_id,
+        version=ver,
+        status=raw_status,
+        fingerprint=fingerprint,
+        shares=stored_shares,
+        formal_allowed=formal_allowed,
+        red_countertrend=red_ct,
+        formal_block_reason=formal_block_reason,
+    )
 
 
 def current_version(code, day, now=None):
     try:
         with db.get_conn() as c:
+            _ensure_plan_columns(c)
             row = c.execute(
                 """SELECT * FROM trade_plan_versions WHERE code=? AND trade_date=?
                    ORDER BY created DESC, rowid DESC LIMIT 1""",
@@ -68,7 +124,13 @@ def current_version(code, day, now=None):
             ).fetchone()
     except Exception:
         return None
-    return dict(row) if row else None
+    if not row:
+        return None
+    d = dict(row)
+    d["formal_allowed"] = bool(d.get("formal_allowed", 1)) and not bool(d.get("red_countertrend", 0))
+    d["red_countertrend"] = bool(d.get("red_countertrend", 0))
+    d["formal_block_reason"] = str(d.get("formal_block_reason") or "")
+    return d
 
 
 def revoke(plan_id, ver, status):
@@ -330,9 +392,16 @@ def assessment(code, now=None):
     formal = 0
     plan_status = None
     dynamic_ready = False
+    frozen_formal_allowed = True
+    frozen_red_ct = False
+    frozen_block_reason = ""
+    reverify_required = False
     if frozen:
         plan_status = frozen["status"]
-        if frozen["status"] in ("READY", "SENT", "OBSERVED", "DELIVERY_UNKNOWN") and not held:
+        frozen_red_ct = bool(frozen.get("red_countertrend", False)) or (plan_status == "COUNTERTREND_OBSERVED")
+        frozen_formal_allowed = bool(frozen.get("formal_allowed", True)) and not frozen_red_ct
+        frozen_block_reason = str(frozen.get("formal_block_reason") or "")
+        if frozen["status"] in ("READY", "SENT", "OBSERVED", "COUNTERTREND_OBSERVED", "DELIVERY_UNKNOWN") and not held:
             if _is_expired(frozen.get("expires"), now):
                 revoke(frozen["plan_id"], frozen["version"], "EXPIRED")
                 blocks.append("EXPIRED")
@@ -341,6 +410,13 @@ def assessment(code, now=None):
                 revoke(frozen["plan_id"], frozen["version"], "PLAN_CHANGED")
                 blocks.append("PLAN_CHANGED")
                 plan_status = "PLAN_CHANGED"
+            elif frozen_red_ct or not frozen_formal_allowed or plan_status == "COUNTERTREND_OBSERVED":
+                # P0-2: Countertrend / non-formal observation NEVER holds formal shares and NEVER auto-upgrades on light flip!
+                formal = 0
+                dynamic_ready = False
+                if gate in ("green", "yellow"):
+                    reverify_required = True
+                    blocks.append("REVERIFY_REQUIRED")
             else:
                 formal = int(frozen["shares"] or 0)
                 if frozen["status"] == "READY" and formal > 0 and (frozen.get("source") or "") == "dynamic":
@@ -376,6 +452,7 @@ def assessment(code, now=None):
         if frozen
         else (active.get("plan_id") if active and not after else None)
     )
+    eff_formal_allowed = bool(gate in ("green", "yellow") and frozen_formal_allowed and not frozen_red_ct and not reverify_required)
     result = dict(
         code=code,
         plan_id=identity or "观察-" + version([code, cutoff, zone]),
@@ -394,6 +471,8 @@ def assessment(code, now=None):
         if held
         else "VOIDED"
         if void
+        else "COUNTERTREND_OBSERVED"
+        if (frozen_red_ct and not held)
         else "PREPLAN"
         if not window
         else "BLOCKED"
@@ -410,8 +489,12 @@ def assessment(code, now=None):
         formal_shares=formal,
         plan_version=None if not frozen else frozen["version"],
         plan_status=plan_status,
+        formal_allowed=eff_formal_allowed,
+        red_countertrend=bool(frozen_red_ct or gate == "red"),
+        formal_block_reason=frozen_block_reason or ("大盘红灯，逆势机会观察，正式策略暂不放行。" if gate == "red" else ("变灯后须重检行情/资金/公告，旧观察不得自动升级" if reverify_required else "")),
+        reverify_required=reverify_required,
         last_audit=audit,
-        executable=bool(formal and not blocks and frozen and frozen["status"] == "READY"),
+        executable=bool(formal and not blocks and frozen and frozen["status"] == "READY" and frozen_formal_allowed and not frozen_red_ct),
         features=f,
         confirmed_close=final == expected and bool(f),
         coach=coach(f, gate, blocks),

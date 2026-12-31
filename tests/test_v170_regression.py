@@ -561,10 +561,12 @@ class TestV170CoreRules(IsolatedV170TestCase):
              patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
             r_0940 = monitor.evaluate_intraday_once(force=True, now_bj=t_0940)
         self.assertIsNotNone(db.is_code_voided_today("2026-12-25", "600801", reasons=("soft_stop",)))
-        self.assertEqual([a for a in r_0940["new_alerts"] if a["code"] == "600802"], [])
-        self.assertTrue(all(a["alert_type"] == "info" and "作废" in a["title"] for a in r_0940["new_alerts"]))
+        # P0-3: 09:40 morning guard NEVER fires formal buy_hit; only independent obs_morning observation + void info!
+        self.assertEqual([a for a in r_0940["new_alerts"] if a["alert_type"] == "buy_hit"], [])
+        self.assertTrue(any(a["code"] == "600801" and a["alert_type"] == "info" and "作废" in a["title"] for a in r_0940["new_alerts"]))
+        self.assertTrue(any(a["code"] == "600802" and a["alert_type"] == "obs_morning" for a in r_0940["new_alerts"]))
 
-        # 2) Simulate restart (clear in-memory delivery keys) + GREEN light at 09:45 (still morning_guard!) -> 600802 suppressed!
+        # 2) Simulate restart (clear in-memory delivery keys) + GREEN light at 09:45 (still morning_guard!) -> NO formal buy_hit!
         monitor._RECENT_ALERT_KEYS.clear()
         t_0945 = dt.datetime(2026, 12, 25, 9, 45, 0, tzinfo=market_data.BJ_TZ)
         q_rebound = {
@@ -575,9 +577,10 @@ class TestV170CoreRules(IsolatedV170TestCase):
              patch("backend.monitor.fetch_realtime_quotes", return_value=q_rebound), \
              patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
             r_0945 = monitor.evaluate_intraday_once(force=True, now_bj=t_0945)
-        self.assertEqual(r_0945["new_alerts"], [])
+        self.assertEqual([a for a in r_0945["new_alerts"] if a["alert_type"] == "buy_hit"], [])
+        self.assertEqual([a for a in r_0945["new_alerts"] if a["code"] == "600801"], [])
 
-        # 3) 10:00 under GREEN light: 600801 STILL voided (persisted!), 600802 NOW alerts buy_hit!
+        # 3) 10:00 under GREEN light: 600801 STILL voided (persisted!), 600802 NOW alerts formal buy_hit!
         t_1000 = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=market_data.BJ_TZ)
         q_1000 = {
             "600801": {**q_rebound["600801"], "time": "20261225095950"},
@@ -587,11 +590,11 @@ class TestV170CoreRules(IsolatedV170TestCase):
              patch("backend.monitor.fetch_realtime_quotes", return_value=q_1000), \
              patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
             r_1000 = monitor.evaluate_intraday_once(force=True, now_bj=t_1000)
-        codes_1000 = [a["code"] for a in r_1000["new_alerts"]]
+        codes_1000 = [a["code"] for a in r_1000["new_alerts"] if a["alert_type"] == "buy_hit"]
         self.assertNotIn("600801", codes_1000)
         self.assertIn("600802", codes_1000)
 
-        # 4) 14:51 cutoff: new buy_hit suppressed!
+        # 4) 14:51 cutoff: NO formal buy_hit, only independent obs_tail observation!
         db.upsert_watchlist({"code": "600803", "name": "尾盘截止测", "status": "focus", "buy_plan_price": 10.0, "soft_stop_price": 9.55, "hard_stop_price": 9.25, "target_price": 11.0})
         t_1451 = dt.datetime(2026, 12, 25, 14, 51, 0, tzinfo=market_data.BJ_TZ)
         q_1451 = {"600803": {"code": "600803", "price": 9.95, "open": 10.0, "high": 10.02, "prev_close": 10.0, "is_live": True, "is_demo": False, "time": "20261225145050"}}
@@ -599,7 +602,8 @@ class TestV170CoreRules(IsolatedV170TestCase):
              patch("backend.monitor.fetch_realtime_quotes", return_value=q_1451), \
              patch("backend.monitor.dispatch_external_notification", return_value=ok_push):
             r_1451 = monitor.evaluate_intraday_once(force=True, now_bj=t_1451)
-        self.assertNotIn("600803", [a["code"] for a in r_1451["new_alerts"]])
+        self.assertNotIn("600803", [a["code"] for a in r_1451["new_alerts"] if a["alert_type"] == "buy_hit"])
+        self.assertTrue(any(a["code"] == "600803" and a["alert_type"] == "obs_tail" for a in r_1451["new_alerts"]))
 
     def test_06_429_isolation_holding_p95_latency_and_toggle_off_preserves_state(self):
         """验证 429 隔离不污染 domestic、持仓巡检 P95 增量 ≤ 0.5s、关闭发现保留作废/额度且持仓风控照常"""

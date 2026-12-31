@@ -162,8 +162,8 @@ class V193PhaseAAcceptanceTest(unittest.TestCase):
             mon_mod.evaluate_intraday_once(force=True, now_bj=now_dt)
 
         alerts = db.list_alerts(limit=10)
-        hit = [a for a in alerts if a["code"] == "600701" and a["alert_type"] == "buy_hit"]
-        self.assertTrue(hit, f"Expected red-light buy_hit alert, got: {alerts}")
+        hit = [a for a in alerts if a["code"] == "600701" and a["alert_type"] == "obs_red"]
+        self.assertTrue(hit, f"Expected red-light obs_red alert, got: {alerts}")
         self.assertIn("红灯逆势机会", hit[0]["title"])
         self.assertIn("大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行", hit[0]["message"])
 
@@ -232,8 +232,8 @@ class V193PhaseAAcceptanceTest(unittest.TestCase):
         self.assertIn("max_same_sector_share_pct", res)
 
     def test_05_late_v1_single_anchor_band_and_version_bump(self):
-        """验证开盘后 V1 显式标迟到修正、单锚点支撑带自动展开、模型配置版本升级为 v1.9.3-fix-1。"""
-        self.assertEqual(model_config.MODEL_CONFIG_VERSION, "v1.9.3-fix-1")
+        """验证开盘后 V1 显式标迟到修正、单锚点支撑带自动展开、模型配置版本升级为 v1.9.3.1-fix-1。"""
+        self.assertEqual(model_config.MODEL_CONFIG_VERSION, "v1.9.3.1-fix-1")
         bars = _synth_bars(110, 10.0, 0.02)
         day = bars[-1]["date"]
         samples = sim_mod.build_historical_samples({"600701": bars}, bars[-2]["date"], max_per_stock=20)

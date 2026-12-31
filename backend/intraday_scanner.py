@@ -1311,8 +1311,9 @@ def audit_and_dispatch_candidate(
         }
 
     # Pre-check against currently reserved cash to size shares accurately if cash is partially occupied
+    # P0-1: Red-light countertrend observations NEVER collide with or consume formal reserved_cash!
     final_struct = base_struct
-    if reserved_cash > 0:
+    if (not is_red_market) and reserved_cash > 0:
         eff_cash = max(0.0, round(base_cash - reserved_cash, 2))
         eff_struct = build_structural_opportunity_plan(
             buy_price=ref_buy_price,
@@ -1330,17 +1331,18 @@ def audit_and_dispatch_candidate(
             stop_max_pct=stop_max_pct,
             soft_ratio=soft_ratio,
             is_demo_data=False,
-            allow_red_countertrend_alert=is_red_market,
+            allow_red_countertrend_alert=False,
         )
         if not eff_struct["eligible"]:
             _record_freshness_metrics(dual, code, now_final, "cash_conflict_standby")
             p_base = base_struct["plan"]
             need_cash = round(p_base["buy_amt"] + p_base["buy_fee"], 2)
-            c_reason = f"共享可用资金互斥：本计划需 {need_cash:.2f} 元，今日未放弃候选已占位 {reserved_cash:.2f} 元，剩余可用约 {eff_cash:.2f} 元；暂列为互斥备选，不推送手机。"
+            c_reason = f"共享可用资金互斥：本计划需 {need_cash:.2f} 元，今日未放弃候选已占位 {reserved_cash:.2f} 元，剩余可用约 {eff_cash:.2f} 元；暂列为互斥备选（低级观察），不推送正式入场。"
             _record_standby_event(
                 today_str, code, name, strategy_id, bucket, ref_buy_price, base_struct, mkt, idx_q, stk_q, ann_checked_at, m1_res, c_reason, now_str
             )
-            return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": base_struct}
+            add_alert(code, name, "obs_pattern", f"【低级形态观察·资金互斥】{name}({code})", f"{name}({code}) 形态达标，但{c_reason}", ref_buy_price)
+            return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": base_struct, "low_level_observed": True}
         final_struct = eff_struct
 
     # 9) Format unified opportunity message from THIS single final audit snapshot
@@ -1372,7 +1374,10 @@ def audit_and_dispatch_candidate(
     expires=min([now_final.replace(hour=11 if now_final.hour<12 else 14,minute=30 if now_final.hour<12 else 50,second=0,microsecond=0)]+[t+dt.timedelta(seconds=30) for t in source_times if t])
     band=final_struct.get("min_buy_price")
     if band:
-        msg+=f"\n计划 {stage1_res.get('plan_id') or '待核'} · 参考带 {band:.2f}–{final_struct['max_buy_price']:.2f} 元，按上限占款 {need_cash_fin:.2f} 元，计划净亏 {worst['hard_net_loss']:.2f} 元。最迟 {expires:%H:%M:%S} 失效，超价或门禁变化立即作废。新仓 T+1 锁定，跳空可能超预算，仅供人工复核。"
+        if is_red_market:
+            msg+=f"\n逆势观察参考 {stage1_res.get('plan_id') or '待核'} · 参考带 {band:.2f}–{final_struct['max_buy_price']:.2f} 元，试算占款 {need_cash_fin:.2f} 元（不占正式额度与资金），试算净亏 {worst['hard_net_loss']:.2f} 元。最迟 {expires:%H:%M:%S} 失效，变灯须重检，不自动升级为正式计划。"
+        else:
+            msg+=f"\n计划 {stage1_res.get('plan_id') or '待核'} · 参考带 {band:.2f}–{final_struct['max_buy_price']:.2f} 元，按上限占款 {need_cash_fin:.2f} 元，计划净亏 {worst['hard_net_loss']:.2f} 元。最迟 {expires:%H:%M:%S} 失效，超价或门禁变化立即作废。新仓 T+1 锁定，跳空可能超预算，仅供人工复核。"
     # 9.5) Pre-reservation freshness & window re-check against CURRENT clock (prevents post-quote stall from leaking!)
     now_pre_res = _current_time()
     in_win_res, _, win_res_reason = _session_bucket_for_time(now_pre_res)
@@ -1390,6 +1395,17 @@ def audit_and_dispatch_candidate(
     local_only_live = (not is_shadow) and (len(enabled_chs) == 0)
 
     sig_id = f"{today_str}:{code}:{strategy_id}:{uuid.uuid4().hex[:8]}"
+    formal_allowed_flag = bool(final_struct.get("formal_allowed", not is_red_market)) and (not is_red_market)
+    red_ct_flag = bool(final_struct.get("red_countertrend", is_red_market)) or is_red_market
+    formal_blk_reason = str(
+        final_struct.get("formal_block_reason")
+        or ("大盘红灯，个股策略条件满足，逆势机会观察，正式策略暂不放行。" if red_ct_flag else "")
+    )
+    init_status = (
+        ("countertrend_shadow" if is_shadow else ("countertrend_local" if local_only_live else "countertrend_pending"))
+        if red_ct_flag
+        else ("shadow_ready" if is_shadow else ("local_only" if local_only_live else "pending"))
+    )
     ev_payload = {
         "plan_id": stage1_res.get("plan_id"),
         "signal_id": sig_id,
@@ -1399,7 +1415,7 @@ def audit_and_dispatch_candidate(
         "strategy_id": strategy_id,
         "source": "dynamic",
         "session_bucket": bucket,
-        "status": "shadow_ready" if is_shadow else ("local_only" if local_only_live else "pending"),
+        "status": init_status,
         "delivery_status": "shadow" if is_shadow else ("local_only" if local_only_live else "pending"),
         "buy_price": ref_buy_price,
         "max_buy_price": final_struct["max_buy_price"],
@@ -1412,8 +1428,8 @@ def audit_and_dispatch_candidate(
         "target_net_profit": p_fin["target_net_profit"],
         "exact_rr": p_fin["exact_rr"],
         "buy_amt": worst["buy_amt"],
-        "reserved_cash": need_cash_fin,
-        "cash_released": 0,
+        "reserved_cash": 0.0 if red_ct_flag else need_cash_fin,
+        "cash_released": 1 if red_ct_flag else 0,
         "market_prev_light": (mkt.get("prev_close") or {}).get("light", ""),
         "market_today_light": mkt.get("light", ""),
         "idx_quote_time": idx_qt,
@@ -1425,9 +1441,11 @@ def audit_and_dispatch_candidate(
             "title": title,
             "message": msg,
             "sector": sector_lbl,
-            "formal_allowed": bool(final_struct.get("formal_allowed", not is_red_market)),
-            "red_countertrend": bool(final_struct.get("red_countertrend", is_red_market)),
-            "formal_block_reason": str(final_struct.get("formal_block_reason") or ""),
+            "formal_allowed": formal_allowed_flag,
+            "red_countertrend": red_ct_flag,
+            "formal_block_reason": formal_blk_reason,
+            "observation_only": red_ct_flag,
+            "trial_shares": p_fin["rec_shares"],
             "plan_id":stage1_res.get("plan_id"),"min_buy_price":band,"expires":expires.isoformat(),
             "ceiling_metrics":worst,
             "dual_freshness": dual_res,
@@ -1441,19 +1459,49 @@ def audit_and_dispatch_candidate(
         },
         "created_at": now_str,
     }
-    # 10) SINGLE ATOMIC BEGIN IMMEDIATE transaction for quota + per-code dedup + shared-cash & cap mutex!
-    resv = reserve_opportunity_event(ev_payload, consume_quota=True, shadow_mode=is_shadow, check_cash_mutex=True)
+    # 10) SINGLE ATOMIC BEGIN IMMEDIATE transaction!
+    # P0-1: Red-light countertrend uses observation_mode=True (zero formal quota & zero formal cash!)
+    if red_ct_flag:
+        resv = reserve_opportunity_event(
+            ev_payload,
+            consume_quota=False,
+            shadow_mode=is_shadow,
+            check_cash_mutex=False,
+            observation_mode=True,
+        )
+    else:
+        resv = reserve_opportunity_event(ev_payload, consume_quota=True, shadow_mode=is_shadow, check_cash_mutex=True)
     if not resv.get("ok"):
         reason_code = resv.get("reason", "quota_blocked")
+        if red_ct_flag:
+            _record_freshness_metrics(dual_res, code, now_pre_res, f"obs_blocked_{reason_code}")
+            return {"ok": False, "status": reason_code, "reason": resv.get("message", "观察去重或配额已满"), "formal_allowed": False, "red_countertrend": True}
         if reason_code == "cash_conflict_standby":
             _record_freshness_metrics(dual_res, code, now_pre_res, "cash_conflict_standby_atomic")
             c_reason = resv.get("message", "共享可用资金互斥")
             _record_standby_event(
                 today_str, code, name, strategy_id, bucket, ref_buy_price, final_struct, mkt, idx_q, stk_q, ann_checked_at, m1_res, c_reason, now_str
             )
-            return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": final_struct}
+            add_alert(code, name, "obs_pattern", f"【低级形态观察·资金互斥】{name}({code})", f"{name}({code}) 形态达标，但{c_reason}", ref_buy_price)
+            return {"ok": False, "status": "cash_conflict_standby", "reason": c_reason, "struct_plan": final_struct, "low_level_observed": True}
         _record_freshness_metrics(dual_res, code, now_pre_res, f"quota_blocked_{reason_code}")
-        return {"ok": False, "status": "quota_blocked", "reason": resv.get("message", "额度已满")}
+        q_msg = resv.get("message", "额度已满")
+        # P0-1: Even when formal quota is full, preserve low-level pattern observation (not blocking discovery!)
+        if reason_code in ("daily_quota_full", "morning_quota_full", "afternoon_quota_full"):
+            obs_sig = f"{today_str}:{code}:pattern_obs:{now_pre_res.strftime('%H%M')}"
+            obs_ev = dict(
+                ev_payload,
+                signal_id=obs_sig,
+                status="pattern_obs_shadow" if is_shadow else "pattern_obs_local",
+                delivery_status="local_only",
+                reserved_cash=0.0,
+                cash_released=1,
+                reject_reason=f"正式额度已满({q_msg})，降级为低级形态观察",
+            )
+            obs_resv = reserve_opportunity_event(obs_ev, consume_quota=False, check_cash_mutex=False, observation_mode=True)
+            if obs_resv.get("ok"):
+                add_alert(code, name, "obs_pattern", f"【低级形态观察·正式额度已满】{name}({code})", f"{name}({code}) 形态与风控均达标，但{q_msg}；已记入低级观察列表（不占正式额度与资金）。", ref_buy_price)
+        return {"ok": False, "status": "quota_blocked", "reason": q_msg, "low_level_observed": reason_code in ("daily_quota_full", "morning_quota_full", "afternoon_quota_full")}
 
     if not _current_plan(today_str,code,stage1_res,m1_res,_current_time()):
         update_opportunity_delivery(sig_id,status="cancelled",delivery_status="cancelled",
@@ -1461,16 +1509,33 @@ def audit_and_dispatch_candidate(
         return dict(ok=False,status="cancelled",reason="占位期间计划或分钟变化")
     try:
         from backend.trade_plan import freeze
-        freeze(dict(ev_payload, status="READY", expires=expires.strftime("%Y-%m-%d %H:%M:%S")))
+        freeze(
+            dict(
+                ev_payload,
+                status="COUNTERTREND_OBSERVED" if red_ct_flag else "READY",
+                formal_allowed=formal_allowed_flag,
+                red_countertrend=red_ct_flag,
+                formal_block_reason=formal_blk_reason,
+                shares=0 if red_ct_flag else p_fin["rec_shares"],
+                expires=expires.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        )
     except Exception:
         pass
-    _record_freshness_metrics(dual_res, code, now_pre_res, "shadow_ready" if is_shadow else ("local_only" if local_only_live else "live_dispatch"))
+    _record_freshness_metrics(
+        dual_res,
+        code,
+        now_pre_res,
+        init_status if red_ct_flag else ("shadow_ready" if is_shadow else ("local_only" if local_only_live else "live_dispatch")),
+    )
 
     # Shadow / Engineering-Observe mode: NEVER push externally!
     if is_shadow:
         return {
             "ok": True,
-            "status": "shadow_ready",
+            "status": "countertrend_shadow" if red_ct_flag else "shadow_ready",
+            "formal_allowed": formal_allowed_flag,
+            "red_countertrend": red_ct_flag,
             "signal_id": sig_id,
             "title": title,
             "message": msg,
@@ -1480,11 +1545,13 @@ def audit_and_dispatch_candidate(
 
     # No external phone channel configured -> NEVER mark platform_accepted!
     if local_only_live:
-        add_alert(code, name, "buy_hit", title, msg, ref_buy_price)
+        add_alert(code, name, "obs_red" if red_ct_flag else "buy_hit", title, msg, ref_buy_price)
         return {
             "ok": True,
-            "status": "local_only",
+            "status": "countertrend_local" if red_ct_flag else "local_only",
             "delivery_status": "local_only",
+            "formal_allowed": formal_allowed_flag,
+            "red_countertrend": red_ct_flag,
             "signal_id": sig_id,
             "title": title,
             "message": msg,
@@ -1524,17 +1591,20 @@ def audit_and_dispatch_candidate(
         outcome, accepted_chs, err_summary = _classify_dispatch_result(raw_dispatch)
         if outcome == "platform_accepted":
             acc_at = _current_time().strftime("%Y-%m-%d %H:%M:%S")
-            add_alert(code, name, "buy_hit", title, msg, ref_buy_price)
+            add_alert(code, name, "obs_red" if red_ct_flag else "buy_hit", title, msg, ref_buy_price)
+            sent_status = "countertrend_sent" if red_ct_flag else "sent"
             update_opportunity_delivery(
                 sig_id,
-                status="sent",
+                status=sent_status,
                 delivery_status="platform_accepted",
                 payload_patch={"platform_accepted_at": acc_at, "accepted_channels": accepted_chs},
             )
             return {
                 "ok": True,
-                "status": "sent",
+                "status": sent_status,
                 "delivery_status": "platform_accepted",
+                "formal_allowed": formal_allowed_flag,
+                "red_countertrend": red_ct_flag,
                 "accepted_channels": accepted_chs,
                 "platform_accepted_at": acc_at,
                 "signal_id": sig_id,
@@ -1544,18 +1614,21 @@ def audit_and_dispatch_candidate(
             }
         if outcome == "unknown":
             # Timeout / connection reset -> KEEP quota & cash reserved so restart NEVER double-sends!
+            unk_status = "countertrend_unknown" if red_ct_flag else "unknown"
             update_opportunity_delivery(
                 sig_id,
-                status="unknown",
+                status=unk_status,
                 delivery_status="unknown",
-                reject_reason=f"发送超时或结果未知({err_summary})，保留额度与占位防重启重复发送",
-                release_cash=False,
+                reject_reason=f"发送超时或结果未知({err_summary})，保留占位防重启重复发送",
+                release_cash=red_ct_flag,
                 payload_patch={"unknown_at": _current_time().strftime("%Y-%m-%d %H:%M:%S")},
             )
             return {
                 "ok": False,
-                "status": "unknown",
+                "status": unk_status,
                 "delivery_status": "unknown",
+                "formal_allowed": formal_allowed_flag,
+                "red_countertrend": red_ct_flag,
                 "signal_id": sig_id,
                 "reason": err_summary,
             }
@@ -1564,23 +1637,26 @@ def audit_and_dispatch_candidate(
             sig_id,
             status="failed",
             delivery_status="failed",
-            reject_reason=f"外部通道明确拒绝/失败({err_summary})，已释放额度与资金占位",
+            reject_reason=f"外部通道明确拒绝/失败({err_summary})，已释放占位",
             release_cash=True,
         )
         return {
             "ok": False,
             "status": "failed",
             "delivery_status": "failed",
+            "formal_allowed": formal_allowed_flag,
+            "red_countertrend": red_ct_flag,
             "signal_id": sig_id,
             "reason": err_summary,
         }
     except Exception as e:
+        unk_status = "countertrend_unknown" if red_ct_flag else "unknown"
         update_opportunity_delivery(
             sig_id,
-            status="unknown",
+            status=unk_status,
             delivery_status="unknown",
-            reject_reason=f"发送异常/结果未知({e})，保留额度与占位防重启重复发送",
-            release_cash=False,
+            reject_reason=f"发送异常/结果未知({e})，保留占位防重启重复发送",
+            release_cash=red_ct_flag,
             payload_patch={"unknown_at": _current_time().strftime("%Y-%m-%d %H:%M:%S")},
         )
         return {"ok": False, "status": "unknown", "delivery_status": "unknown", "signal_id": sig_id, "reason": str(e)}

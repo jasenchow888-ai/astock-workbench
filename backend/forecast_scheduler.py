@@ -85,6 +85,83 @@ def _past_nodes(now_bj: dt.datetime) -> list[str]:
     return out
 
 
+def _log_sched_error(source: str, code: str, err: Exception | str, now_bj: dt.datetime) -> None:
+    msg = f"{code}: {err}" if code else str(err)
+    _SCHED_STATE["last_error"] = msg
+    errs = _SCHED_STATE.setdefault("m1_errors", [])
+    errs.append({"at": now_bj.isoformat(timespec="seconds"), "source": source, "code": code, "error": str(err)})
+    if len(errs) > 30:
+        del errs[:-30]
+    try:
+        from .operations import event as op_event
+        op_event(source, "SCHEDULER_ERROR", code or None, str(err)[:160], at=now_bj)
+    except Exception:
+        pass
+
+
+def _maybe_trigger_postclose_feature_store(
+    today: str,
+    hhmm: tuple[int, int],
+    now_bj: dt.datetime,
+    idx_bars: list[dict],
+    fmap: dict,
+    umap: dict,
+    actions: dict,
+    *,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 120.0,
+    sync_feature_store: bool = False,
+) -> None:
+    """P0-5: Post-close incremental feature-store update decoupled from holdings/watchlist count.
+    Never marks day complete before build succeeds; retries up to max_retries on failure.
+    """
+    if hhmm < (15, 45):
+        return
+    if _SCHED_STATE.get("last_fs_auto_success_day") == today:
+        return
+    if feature_store._BUILD_STATE.get("running"):
+        return
+    if _SCHED_STATE.get("fs_retry_day") != today:
+        _SCHED_STATE["fs_retry_day"] = today
+        _SCHED_STATE["fs_retry_count"] = 0
+        _SCHED_STATE["fs_last_attempt_ts"] = 0.0
+    if int(_SCHED_STATE.get("fs_retry_count", 0)) >= max_retries:
+        return
+    now_ts = now_bj.timestamp()
+    last_ts = float(_SCHED_STATE.get("fs_last_attempt_ts") or 0.0)
+    if last_ts > 0.0 and (now_ts - last_ts) < retry_backoff_sec:
+        return
+
+    _SCHED_STATE["fs_retry_count"] = int(_SCHED_STATE.get("fs_retry_count", 0)) + 1
+    _SCHED_STATE["fs_last_attempt_ts"] = now_ts
+    actions["feature_store_auto"] = 1
+
+    def _run_inc():
+        try:
+            all_codes = md.list_local_stock_codes()
+            s_map = {}
+            for c in all_codes:
+                b_list, is_d = md.load_stock_bars(c, limit=200)
+                if not is_d and len(b_list) >= 67:
+                    s_map[c] = b_list
+            if not s_map:
+                raise RuntimeError("本地无可用有效日线数据，增量更新未执行")
+            sec_m = {c: (fmap.get(c) or {}).get("sector") or (umap.get(c) or {}).get("sector") or "" for c in s_map}
+            res = feature_store.build_or_update_store(s_map, index_bars=idx_bars, sector_map=sec_m)
+            if isinstance(res, dict) and res.get("error"):
+                raise RuntimeError(str(res["error"]))
+            _SCHED_STATE["last_fs_auto_success_day"] = today
+            _SCHED_STATE["last_fs_auto_day"] = today
+        except Exception as exc:
+            feature_store._BUILD_STATE["last_error"] = str(exc)
+            _log_sched_error("feature_store", "", f"收盘增量更新失败(第{_SCHED_STATE['fs_retry_count']}次): {exc}", now_bj)
+
+    if sync_feature_store:
+        _run_inc()
+    else:
+        threading.Thread(target=_run_inc, name="v19-auto-fs-inc", daemon=True).start()
+
+
 def run_forecast_cycle(
     now_bj: dt.datetime | None = None,
     *,
@@ -92,8 +169,10 @@ def run_forecast_cycle(
     quotes_override: dict[str, dict] | None = None,
     samples_override: list[dict] | None = None,
     minutes_fetcher=None,
+    sync_feature_store: bool = False,
+    fs_retry_backoff_sec: float = 120.0,
 ) -> dict:
-    """Execute one idempotent automation tick for V0/V1/V2, 10-node checks, and minute archive."""
+    """Execute one idempotent automation tick for V0/V1/V2, 10-node checks, minute archive, and post-close feature store."""
     now_bj = now_bj or md.now_beijing()
     today = str(now_bj.date())
     hhmm = (now_bj.hour, now_bj.minute)
@@ -109,17 +188,6 @@ def run_forecast_cycle(
         _SCHED_STATE["last_summary"] = "午间休市，推演与核验待机"
         return {"ok": True, "skipped": "lunch_break", "trade_date": today}
 
-    codes = codes_override if codes_override is not None else collect_target_codes(today)
-    if not codes:
-        _SCHED_STATE["last_summary"] = "无持仓或重点跟踪股票"
-        return {"ok": True, "skipped": "no_targets", "trade_date": today}
-
-    try:
-        from .strategies import get_shared_market_state
-        mkt = get_shared_market_state(max_age_sec=60.0, allow_live_fetch=False) or {"level": "unknown"}
-    except Exception:
-        mkt = {"level": "unknown"}
-    mkt_level = str((mkt or {}).get("level") or "unknown")
     idx_bars: list[dict] = []
     try:
         ib, idx_demo = md.load_index_bars()
@@ -131,6 +199,30 @@ def run_forecast_cycle(
     umap = md.load_universe_map() or {}
     actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0}
 
+    # P0-5: Post-close automatic incremental feature-store update runs EVEN IF holdings & watchlist are empty!
+    _maybe_trigger_postclose_feature_store(
+        today, hhmm, now_bj, idx_bars, fmap, umap, actions,
+        retry_backoff_sec=fs_retry_backoff_sec,
+        sync_feature_store=sync_feature_store,
+    )
+
+    codes = codes_override if codes_override is not None else collect_target_codes(today)
+    if not codes:
+        _SCHED_STATE["last_run"] = now_str
+        _SCHED_STATE["last_summary"] = (
+            "无持仓或重点跟踪股票（已触发收盘特征库增量更新）"
+            if actions["feature_store_auto"]
+            else "无持仓或重点跟踪股票"
+        )
+        return {"ok": True, "skipped": "no_targets", "trade_date": today, "actions": actions}
+
+    try:
+        from .strategies import get_shared_market_state
+        mkt = get_shared_market_state(max_age_sec=60.0, allow_live_fetch=False) or {"level": "unknown"}
+    except Exception:
+        mkt = {"level": "unknown"}
+    mkt_level = str((mkt or {}).get("level") or "unknown")
+
     # Fetch live quotes once for all targets if intraday
     quotes: dict[str, dict] = {}
     if quotes_override is not None:
@@ -138,7 +230,8 @@ def run_forecast_cycle(
     elif (9, 25) <= hhmm <= (15, 10):
         try:
             quotes = md.fetch_realtime_quotes(codes) or {}
-        except Exception:
+        except Exception as exc:
+            _log_sched_error("forecast_quotes", "", exc, now_bj)
             quotes = {}
 
     def get_samples(as_of_day: str, code: str, sector: str = "") -> list[dict]:
@@ -153,9 +246,6 @@ def run_forecast_cycle(
         return []
 
     def _completed_hhmm(dt_bj: dt.datetime) -> str:
-        # Tencent mkline m1 timestamps mark bar-close (09:31..11:30, 13:01..15:00).
-        # Any bar strictly <= current HH:MM (with >=3s settle buffer after minute boundary) is completed;
-        # otherwise step back 1 minute so an in-progress forming bar is NEVER archived as complete=1.
         eff = dt_bj - dt.timedelta(seconds=3)
         return eff.strftime("%H:%M")
 
@@ -187,8 +277,8 @@ def run_forecast_cycle(
                 )
                 actions["v0"] += 1
                 versions = traj_mod.get_versions(code, today)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_sched_error("forecast_v0", code, exc, now_bj)
 
         # 2) Evening next-trading-day V0 draft (>= 15:35)
         if hhmm >= (15, 35):
@@ -204,8 +294,8 @@ def run_forecast_cycle(
                         market_breadth=ctx_e["market_breadth"], sector_rs=ctx_e["sector_rs5"], name=stock_name,
                     )
                     actions["v0"] += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log_sched_error("forecast_v0_next", code, exc, now_bj)
 
         # 3) Post-auction V1 (09:25 - 09:40) when real auction open is confirmed
         if (9, 25) <= hhmm <= (9, 40) and "V1" not in versions and q_live and q_fresh and float(q.get("open") or 0) > 0:
@@ -220,8 +310,8 @@ def run_forecast_cycle(
                 )
                 actions["v1"] += 1
                 versions = traj_mod.get_versions(code, today)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_sched_error("forecast_v1", code, exc, now_bj)
 
         # 4) Midday V2 (11:30 - 11:35)
         if (11, 30) <= hhmm <= (11, 35) and "V2" not in versions and ("V1" in versions or "V0" in versions) and q_live and q_fresh and float(q.get("price") or 0) > 0:
@@ -233,8 +323,8 @@ def run_forecast_cycle(
                 )
                 actions["v2"] += 1
                 versions = traj_mod.get_versions(code, today)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_sched_error("forecast_v2", code, exc, now_bj)
 
         # 5) 10-node live check at active node window
         active_node = _target_window_node(now_bj)
@@ -255,12 +345,25 @@ def run_forecast_cycle(
 
         # 6) Archive REAL completed 1m OHLC bars via fetch_intraday_m1_ohlc & backfill missed nodes
         if (9, 31) <= hhmm <= (15, 20):
+            try:
+                is_susp = bool(q.get("is_suspended"))
+                start_tag = min("15:00", max("09:31", completed_cutoff))
+                minute_archive.record_monitor_window(
+                    code, today, start_tag,
+                    expected_end_hhmm="15:00",
+                    status="suspended" if is_susp else "active",
+                    note="当日停牌" if is_susp else "",
+                )
+            except Exception as exc:
+                _log_sched_error("forecast_m1_window", code, exc, now_bj)
             fetcher = minutes_fetcher or (
                 lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
             )
             try:
                 m1_raw = fetcher(code)
                 if isinstance(m1_raw, dict):
+                    if m1_raw.get("error"):
+                        _log_sched_error("forecast_m1", code, m1_raw.get("error"), now_bj)
                     m1_list = m1_raw.get("bars", []) if m1_raw.get("is_live", True) else []
                 else:
                     m1_list = m1_raw or []
@@ -272,8 +375,8 @@ def run_forecast_cycle(
                 if completed_bars:
                     ar = minute_archive.archive_bars(code, today, completed_bars, source="tencent_m1", bar_kind="minute_ohlc")
                     actions["m1_archived"] += ar["inserted"] + ar["revised"]
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_sched_error("forecast_m1", code, exc, now_bj)
 
             # Backfill any missed past nodes from verified complete local minute_bars
             if versions:
@@ -302,27 +405,8 @@ def run_forecast_cycle(
                             float(q.get("low") or q["price"]), float(q["price"]), version=ver,
                         )
                         actions["daily_eval"] += 1
-                    except Exception:
-                        pass
-
-    # 8) Post-close automatic incremental feature-store update (>= 15:45, once per trading day, non-blocking)
-    if hhmm >= (15, 45) and _SCHED_STATE.get("last_fs_auto_day") != today and not feature_store._BUILD_STATE.get("running"):
-        _SCHED_STATE["last_fs_auto_day"] = today
-        actions["feature_store_auto"] = 1
-        def _bg_inc():
-            try:
-                all_codes = md.list_local_stock_codes()
-                s_map = {}
-                for c in all_codes:
-                    b_list, is_d = md.load_stock_bars(c, limit=200)
-                    if not is_d and len(b_list) >= 67:
-                        s_map[c] = b_list
-                if s_map:
-                    sec_m = {c: (fmap.get(c) or {}).get("sector") or (umap.get(c) or {}).get("sector") or "" for c in s_map}
-                    feature_store.build_or_update_store(s_map, index_bars=idx_bars, sector_map=sec_m)
-            except Exception as exc:
-                feature_store._BUILD_STATE["last_error"] = str(exc)
-        threading.Thread(target=_bg_inc, name="v19-auto-fs-inc", daemon=True).start()
+                    except Exception as exc:
+                        _log_sched_error("forecast_daily_eval", code, exc, now_bj)
 
     _SCHED_STATE["last_run"] = now_str
     _SCHED_STATE["last_summary"] = (

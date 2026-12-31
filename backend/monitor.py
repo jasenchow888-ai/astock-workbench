@@ -915,14 +915,9 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             if is_red_market:
                 event("star", "RED_COUNTERTREND_OBS", c, at=now_dt)
 
-            # 4) 09:25-09:55 早盘保护期 & 14:50 后：不播报新买点提醒（保护期触达须在 09:55 后重新确认）
-            if in_morning_guard or after_buy_cutoff:
-                event("star","WINDOW_CLOSED",c,at=now_dt)
-                continue
-
-            # 5) 同代码当日去重：若动态扫描或星标当日已占位/触发，先快速跳过（最终由下方 BEGIN IMMEDIATE 原子锁裁决）
-            if c in occupied_dynamic_codes or is_code_voided_today(today_str,c):
-                event("star","DEDUP" if c in occupied_dynamic_codes else "VOIDED",c,at=now_dt)
+            # 3.5) 午休时段（11:30 < t < 13:00）严禁将旧行情伪装为实时机会
+            if (11 * 60 + 30) < mins_now < (13 * 60):
+                event("star", "LUNCH_BREAK", c, at=now_dt)
                 continue
 
             red_tag = "【红灯逆势机会】" if is_red_market else ""
@@ -932,8 +927,49 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                 else ""
             )
 
+            # 4) P0-3: 早盘保护期(09:25-09:55) & 尾盘保护期(14:50-15:00)：保留正式策略时间保护（不发 buy_hit，不占正式槽位），
+            #    改为发送独立观察提醒（竞价观察 / 早盘形态机会观察 / 尾盘机会观察与次日候选），绝不冒充正式入场信号！
+            if in_morning_guard or after_buy_cutoff:
+                if 9 * 60 + 25 <= mins_now < 9 * 60 + 30:
+                    obs_type, obs_ev, obs_title, obs_note = (
+                        "obs_auction",
+                        "auction_observe",
+                        f"{red_tag}【竞价观察·非正式】{name}({c})",
+                        "集合竞价阶段观察，非正式入场信号，正式策略须待09:55后确认。",
+                    )
+                elif 9 * 60 + 30 <= mins_now < 9 * 60 + 55:
+                    obs_type, obs_ev, obs_title, obs_note = (
+                        "obs_morning",
+                        "morning_observe",
+                        f"{red_tag}【早盘形态机会观察·非正式】{name}({c})",
+                        "09:30–09:55 早盘保护期观察，非正式入场信号，正式策略须待09:55后重新确认。",
+                    )
+                elif 14 * 60 + 50 <= mins_now <= 15 * 60:
+                    obs_type, obs_ev, obs_title, obs_note = (
+                        "obs_tail",
+                        "tail_observe",
+                        f"{red_tag}【尾盘机会观察·次日候选】{name}({c})",
+                        "14:50后非正式入场信号，仅作尾盘观察与下一交易日候选参考。",
+                    )
+                else:
+                    event("star", "WINDOW_CLOSED", c, at=now_dt)
+                    continue
+                if price <= buy_plan or (near_pct > 0.0 and price <= buy_plan * (1.0 + near_pct)):
+                    obs_msg = (
+                        f"{obs_title}：现价 {price:.2f} 元（计划买价 {buy_plan:.2f}，防守参考软{soft_stop:.2f}/硬{hard_stop:.2f}，目标 {float(w.get('target_price') or 0.0):.2f}）。"
+                        f"{obs_note}{red_note}"
+                    )
+                    _emit(c, name, entity, obs_ev, f"{buy_plan:.2f}", obs_type, obs_title, obs_msg, price)
+                event("star", "WINDOW_CLOSED", c, at=now_dt)
+                continue
+
+            # 5) 同代码当日去重：若动态扫描或星标当日已占位/触发，先快速跳过（最终由下方 BEGIN IMMEDIATE 原子锁裁决）
+            if (not is_red_market and c in occupied_dynamic_codes) or is_code_voided_today(today_str,c):
+                event("star","DEDUP" if c in occupied_dynamic_codes else "VOIDED",c,at=now_dt)
+                continue
+
             if price <= buy_plan:
-                wl_sig_id = f"{today_str}:{c}:wl_buy_hit"
+                wl_sig_id = f"{today_str}:{c}:{'wl_red_obs' if is_red_market else 'wl_buy_hit'}"
                 is_shadow_mode = not bool(settings.get("discovery", {}).get("push_live_enabled", False))
                 resv = reserve_opportunity_event(
                     {
@@ -944,19 +980,22 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                         "strategy_id": w.get("strategy_id") or "watchlist",
                         "source": "watchlist",
                         "session_bucket": wl_bucket,
-                        "status": "watchlist_sending",
-                        "delivery_status": "pending",
+                        "status": "countertrend_local" if is_red_market else "watchlist_sending",
+                        "delivery_status": "local_only" if is_red_market else "pending",
                         "buy_price": buy_plan,
                         "soft_stop": soft_stop,
                         "hard_stop": hard_stop,
                         "target_price": float(w.get("target_price") or 0.0),
+                        "reserved_cash": 0.0,
+                        "cash_released": 1,
                         "market_today_light": mkt.get("light", ""),
                         "created_at": now_str,
                     },
                     consume_quota=False,
                     shadow_mode=is_shadow_mode,
                     check_cash_mutex=False,
-                    check_per_code_dedup=True,
+                    check_per_code_dedup=not is_red_market,
+                    observation_mode=is_red_market,
                 )
                 if not resv.get("ok"):
                     continue
@@ -966,11 +1005,13 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                     shared = current_version(c, today_str)
                     if not shared or shared.get("status") in ("EXPIRED", "PLAN_CHANGED", "VOIDED"):
                         shared = freeze(dict(
-                            plan_id=f"星标-{today_str}-{c}",
+                            plan_id=f"{'星标逆势观察' if is_red_market else '星标'}-{today_str}-{c}",
                             code=c,
                             trade_date=today_str,
                             source="star",
-                            status="OBSERVED",
+                            status="COUNTERTREND_OBSERVED" if is_red_market else "OBSERVED",
+                            formal_allowed=not is_red_market,
+                            red_countertrend=is_red_market,
                             shares=0,
                             buy_price=buy_plan,
                             max_buy_price=buy_plan,
@@ -982,35 +1023,43 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                     shared = None
                 shares_txt = (
                     f"，正式计划 {shared['plan_id']} v{shared['version']} · {shared['shares']} 股"
-                    if (not is_red_market) and shared and int(shared.get("shares") or 0) > 0
-                    else "（仅星标到价观察，未做仓位终审）"
+                    if (not is_red_market) and shared and shared.get("formal_allowed", True) and int(shared.get("shares") or 0) > 0
+                    else ("（红灯逆势星标观察，不占正式额度与资金）" if is_red_market else "（仅星标到价观察，未做仓位终审）")
                 )
                 msg = (
                     f"价格触达：{name}({c})已到达计划买价 {buy_plan:.2f} 元（现价 {price:.2f} 元，防守参考软{soft_stop:.2f}/硬{hard_stop:.2f}，目标 {float(w.get('target_price') or 0.0):.2f}）"
                     f"{shares_txt}。{red_note}请人工核对大盘、分时与仓位纪律后再决定。"
                 )
-                em_res = _emit(c, name, entity, "buy_hit", f"{buy_plan:.2f}", "buy_hit", f"{red_tag}到达计划买价", msg, price)
+                em_res = _emit(
+                    c, name, entity,
+                    "buy_hit_red" if is_red_market else "buy_hit",
+                    f"{buy_plan:.2f}",
+                    "obs_red" if is_red_market else "buy_hit",
+                    f"{red_tag}到达计划买价",
+                    msg,
+                    price,
+                )
                 try:
                     if em_res in ("delivered","partial"):
                         update_opportunity_delivery(
                             wl_sig_id,
-                            status="watchlist_notified",
+                            status="countertrend_sent" if is_red_market else "watchlist_notified",
                             delivery_status="platform_accepted",
                         )
                     elif em_res == "local_only":
                         update_opportunity_delivery(
                             wl_sig_id,
-                            status="watchlist_notified",
+                            status="countertrend_local" if is_red_market else "watchlist_notified",
                             delivery_status="local_only",
                         )
                     elif em_res == "unknown":
                         # 超时/结果未知：保留防重占位，重启不重发
                         update_opportunity_delivery(
                             wl_sig_id,
-                            status="unknown",
+                            status="countertrend_unknown" if is_red_market else "unknown",
                             delivery_status="unknown",
                             reject_reason="手动星标到价提醒发送超时/结果未知，保留防重占位",
-                            release_cash=False,
+                            release_cash=is_red_market,
                         )
                     else:
                         # 明确失败或重试中：释放占位以便按规则重试或交由其他路径
