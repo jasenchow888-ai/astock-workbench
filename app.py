@@ -976,6 +976,16 @@ def plan_history(code:str, as_of:str=""):
 def portfolio_snapshot():
     return portfolio_risk.snapshot()
 
+@app.get("/api/portfolio/trade-replay")
+def portfolio_trade_replay(account_type:str="real", limit:int=100):
+    from backend import trade_replay
+    try:
+        return trade_replay.review(account_type=account_type,limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+    except sqlite3.OperationalError:
+        raise HTTPException(503,"本地复盘数据暂不可用，请核对账本与分钟归档")
+
 @app.post("/api/portfolio/add-preview")
 def add_preview(payload:dict):
     try:

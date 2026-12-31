@@ -217,7 +217,7 @@ def add_preview(code, shares, price, hard_stop=None, day=None):
     if (px - hard) / px * 100 > float(cfg.get("hard_stop_pct") or 7.5) + 1e-9:
         blocked.append("新增保护距离超过已设置硬保护比例")
     return dict(
-        code=code, executable=False, cash=trust,
+        code=code, executable=False, constraints_passed=not blocked, cash=trust,
         before=dict(total=before_total, diluted=None if not pos else pos["diluted"],
                     breakeven=None if not pos else pos["breakeven"],
                     sellable=0 if not pos else pos["sellable"],

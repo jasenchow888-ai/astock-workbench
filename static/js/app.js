@@ -1520,7 +1520,32 @@ async function recalculateAndDrawLines(opts = {}) {
 }
 
 // ---------------- 4. 操盘日记（实盘 / 模拟盘双账本隔离） ----------------
+let replayRequest = 0;
+async function loadTradeReplay() {
+  const request = ++replayRequest;
+  const acct = state.journalAccountType || "real";
+  const summary = $("tradeReplaySummary"), body = $("tradeReplayBody");
+  summary.textContent = "正在读取当前账本及本地分钟归档…";
+  body.replaceChildren();
+  try {
+    const data = await api("/api/portfolio/trade-replay?account_type=" + acct);
+    if (request !== replayRequest || acct !== (state.journalAccountType || "real")) return;
+    summary.textContent = `FIFO 分配 ${data.allocation_count} 条，完整三日 ${data.complete_count} 条（${data.distinct_buys} 次买入 / ${data.independent_buy_dates} 个买入日），完整样本触价 ${data.touch_count} 条；待核 ${data.incomplete_count} 条。 ${data.note}`;
+    const px = v => Number.isFinite(v) ? v.toFixed(2) : "—";
+    const dayCell = d => d?.status === "complete"
+      ? esc(d.day) + "<br>高 " + px(d.high) + " (" + esc(d.high_time) + ") / 低 " + px(d.low) + "<br>" +
+        (d.touch ? "触价 " + esc(d.first_touch_time) : "未触及") + "<br>高点净益估算 " + px(d.high_net_estimate) + " / 低点 " + px(d.low_net_estimate)
+      : "数据待核";
+    body.innerHTML = data.rows.map(r => `<tr><td>${esc(r.code)}<br>${r.shares} 股</td><td>${esc(r.buy_date)} @ ${px(r.buy_price)}<br>${esc(r.sell_date)} @ ${px(r.sell_price)}</td><td>${px(r.realized_net)} 元</td><td>${px(r.breakeven_estimate)}</td>${r.status === "ledger_review_required" ? '<td colspan="3">成交或公司行动待核</td>' : [0,1,2].map(i => "<td>" + dayCell(r.days[i]) + "</td>").join("")}<td>当日：${esc(r.same_day_after_sell_status === "verified" ? (r.same_day_after_sell_touch || "未观察到") : "待核")}<br>后续：${esc(r.after_sell_touch || (r.status === "complete" ? "未观察到" : "待核"))}</td></tr>`).join("");
+  } catch (error) {
+    if (request === replayRequest) summary.textContent = "读取失败：" + (error.message || "请核对本地数据");
+  }
+}
+
 function switchJournalLedger(acctType) {
+  ++replayRequest;
+  $("tradeReplayBody").replaceChildren();
+  $("tradeReplaySummary").textContent = "已切换账本，点击计算本地复盘。";
   state.journalAccountType = acctType === "paper" ? "paper" : "real";
   const isPaper = state.journalAccountType === "paper";
   $("btnLedgerReal").classList.toggle("active", !isPaper);
@@ -1749,6 +1774,8 @@ async function loadSettingsPage() {
 
   const sch = state.settings.schedule || {};
   $("s_near_alert_pct").value = sch.near_alert_pct ?? 0.5;
+  $("s_holding_exit_observation").checked = sch.holding_exit_observation === true;
+  $("s_holding_add_observation").checked = sch.holding_add_observation === true;
   $("s_poll_seconds").value = sch.intraday_poll_seconds ?? 30;
   $("s_auto_start_monitor").checked = sch.auto_start_monitor !== false;
   $("s_auto_scan_enabled").checked = !!sch.auto_scan_enabled;
@@ -2188,6 +2215,7 @@ function bindEvents() {
   }
 
   // Dual-ledger tabs on Journal page
+  $("btnTradeReplay")?.addEventListener("click", loadTradeReplay);
   if ($("btnLedgerReal")) {
     $("btnLedgerReal").addEventListener("click", () => switchJournalLedger("real"));
   }
@@ -2851,6 +2879,8 @@ function bindEvents() {
           near_alert_pct: $("s_near_alert_pct").value.trim() === "" ? 0.5 : Math.max(0, Number($("s_near_alert_pct").value)),
           intraday_poll_seconds: Math.max(15, Number($("s_poll_seconds").value || 30)),
           auto_start_monitor: $("s_auto_start_monitor").checked,
+          holding_exit_observation: $("s_holding_exit_observation").checked,
+          holding_add_observation: $("s_holding_add_observation").checked,
         },
         discovery: {
           obs_daily_max_alerts: obsDailyMax,

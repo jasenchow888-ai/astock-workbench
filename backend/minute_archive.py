@@ -334,8 +334,8 @@ def get_bars(code: str, trade_date: str, bar_kind: str = "minute_ohlc") -> list[
             time=r[0], open=r[1], high=r[2], low=r[3], close=r[4],
             volume=r[5], amount=r[6], source=r[7], source_time=r[8],
             complete=bool(r[9]), revised=bool(r[10]), revision_note=r[11],
-            volume_unit=r[12] or ("shares" if r[6] == "tencent_m1" else None),
-            amount_unit=r[13] or ("yuan" if r[6] == "tencent_m1" and r[5] is not None else None),
+            volume_unit=r[12] or ("shares" if r[7] == "tencent_m1" else None),
+            amount_unit=r[13] or ("yuan" if r[7] == "tencent_m1" and r[6] is not None else None),
             trade_date=trade_date, bar_kind=bar_kind,
         )
         for r in rows
