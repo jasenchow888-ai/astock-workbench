@@ -16,12 +16,14 @@ from . import (
     market_data as md,
     minute_archive,
     operations,
+    rolling_forecast,
     trajectory_engine as traj_mod,
 )
-from .model_config import VERIFICATION_NODES
+from .model_config import ROLLING_CONFIG, VERIFICATION_NODES
 
 _SCHED_THREAD = None
 _SCHED_STOP = threading.Event()
+_ACTIVE_VIEW_CODES: list[str] = []
 _SCHED_STATE = {
     "running": False,
     "heartbeat": None,
@@ -29,7 +31,18 @@ _SCHED_STATE = {
     "last_summary": "待机",
     "last_error": "",
     "cycles": 0,
+    "queue_status": {},
 }
+
+
+def register_active_view_code(code: str) -> None:
+    """Chapter 3.2 & GPT Section 3: Register any searched/viewed stock for temporary minute tracking within capacity."""
+    c = str(code or "").strip().zfill(6)
+    if len(c) == 6 and c.isdigit():
+        if c in _ACTIVE_VIEW_CODES:
+            _ACTIVE_VIEW_CODES.remove(c)
+        _ACTIVE_VIEW_CODES.insert(0, c)
+        del _ACTIVE_VIEW_CODES[5:]
 
 
 def get_scheduler_status() -> dict:
@@ -40,28 +53,21 @@ def get_scheduler_status() -> dict:
     }
 
 
-def collect_target_codes(trade_date: str, max_codes: int = 25) -> list[str]:
-    """Priority order: real open holdings -> focus watchlist -> active dynamic candidates."""
-    ordered: list[str] = []
-    seen = set()
-
-    def add(c):
-        c = str(c or "").strip()
-        if len(c) == 6 and c.isdigit() and c not in seen and len(ordered) < max_codes:
-            seen.add(c)
-            ordered.append(c)
-
+def collect_target_codes(trade_date: str, max_codes: int | None = None) -> list[str]:
+    """Priority order: real open holdings -> focus watchlist -> active user-viewed stock -> dynamic candidates."""
+    cap = int(ROLLING_CONFIG["minute_capacity_limit"] if max_codes is None else max_codes)
+    holdings: list[str] = []
+    stars: list[str] = []
+    dynamics: list[str] = []
     try:
-        for t in db.list_trades("open", "real"):
-            add(t.get("code"))
-        for w in db.list_watchlist():
-            if w.get("status") == "focus":
-                add(w.get("code"))
-        for ev in db.list_opportunity_events(trade_date):
-            add(ev.get("code"))
+        holdings = [str(t.get("code") or "") for t in db.list_trades("open", "real")]
+        stars = [str(w.get("code") or "") for w in db.list_watchlist() if w.get("status") == "focus"]
+        dynamics = [str(ev.get("code") or "") for ev in db.list_opportunity_events(trade_date)]
     except Exception:
         pass
-    return ordered
+    q = minute_archive.prioritize_minute_targets(holdings, stars, list(_ACTIVE_VIEW_CODES), dynamics, capacity=cap)
+    _SCHED_STATE["queue_status"] = q
+    return q["active_codes"]
 
 
 def _target_window_node(now_bj: dt.datetime) -> str | None:
@@ -375,6 +381,15 @@ def run_forecast_cycle(
                 if completed_bars:
                     ar = minute_archive.archive_bars(code, today, completed_bars, source="tencent_m1", bar_kind="minute_ohlc")
                     actions["m1_archived"] += ar["inserted"] + ar["revised"]
+                    # Chapter 4.2 & 4.3: Verify pending rolling predictions & generate new 1/3/5/15/30m forecasts on completed 1m bars
+                    try:
+                        all_today_m1 = [b for b in minute_archive.get_bars(code, today, "minute_ohlc") if b["complete"]]
+                        if all_today_m1:
+                            rolling_forecast.verify_pending_predictions(code, today, all_today_m1, now_bj=now_bj)
+                            if (9, 31) <= hhmm <= (14, 59):
+                                rolling_forecast.generate_rolling_forecasts(code, today, all_today_m1, now_bj=now_bj)
+                    except Exception as rf_exc:
+                        _log_sched_error("rolling_forecast", code, rf_exc, now_bj)
             except Exception as exc:
                 _log_sched_error("forecast_m1", code, exc, now_bj)
 

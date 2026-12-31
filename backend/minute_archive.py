@@ -347,12 +347,33 @@ def _compress_intervals(times: list[str]) -> list[str]:
 
 
 def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
-    """Strictly aggregate completed 1m OHLC bars into 3/5/15/30m bars (never interpolates missing minutes or amounts)."""
-    if period_min not in (3, 5, 15, 30):
-        raise ValueError("仅支持从真实 1 分钟聚合 3/5/15/30 分钟 K 线")
+    """Strictly aggregate completed 1m OHLC bars into 1/3/5/15/30/60m bars (never interpolates missing minutes or amounts)."""
+    if period_min not in (1, 3, 5, 15, 30, 60):
+        raise ValueError("仅支持从真实 1 分钟聚合 1/3/5/15/30/60 分钟 K 线")
     bars_1m = {b["time"]: b for b in get_bars(code, trade_date, "minute_ohlc") if b["complete"]}
     if not bars_1m:
         return []
+    if period_min == 1:
+        return [
+            {
+                "time": t,
+                "start_time": t,
+                "end_time": t,
+                "open": bars_1m[t]["open"],
+                "high": bars_1m[t]["high"],
+                "low": bars_1m[t]["low"],
+                "close": bars_1m[t]["close"],
+                "volume": bars_1m[t]["volume"],
+                "amount": bars_1m[t]["amount"],
+                "volume_complete": bars_1m[t]["volume"] is not None,
+                "amount_complete": bars_1m[t]["amount"] is not None,
+                "bars_count": 1,
+                "expected_bars": 1,
+                "complete": True,
+            }
+            for t in _TRADING_MINUTES_240
+            if t in bars_1m
+        ]
     out: list[dict] = []
     # Morning session: 120 mins (09:31..11:30), Afternoon session: 120 mins (13:01..15:00)
     sessions = (_TRADING_MINUTES_240[:120], _TRADING_MINUTES_240[120:])
@@ -386,6 +407,48 @@ def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
                 }
             )
     return out
+
+
+def prioritize_minute_targets(
+    holdings: list[str],
+    stars: list[str],
+    active_view: list[str],
+    dynamic_cands: list[str],
+    *,
+    capacity: int = 25,
+) -> dict:
+    """Chapter 3.2: Priority queue for real 1m archiving under free-source capacity limits.
+    Returns active targets + explicitly queued/overflow codes with reason (never silently pretends all are live!).
+    """
+    cap = max(1, int(capacity))
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tier, group in (
+        ("holding", holdings or []),
+        ("star", stars or []),
+        ("viewing", active_view or []),
+        ("dynamic", dynamic_cands or []),
+    ):
+        for raw in group:
+            c = str(raw or "").strip().zfill(6)
+            if len(c) == 6 and c.isdigit() and c not in seen:
+                seen.add(c)
+                ordered.append((c, tier))
+    active = ordered[:cap]
+    queued = ordered[cap:]
+    return {
+        "capacity": cap,
+        "active_codes": [c for c, _ in active],
+        "active_tiers": {c: t for c, t in active},
+        "queued_codes": [c for c, _ in queued],
+        "queued_count": len(queued),
+        "capacity_limited": len(queued) > 0,
+        "status_note": (
+            f"已达免费分钟源容量上限({cap}只)，另有 {len(queued)} 只在排队降级等待（持仓/星标优先）"
+            if queued
+            else f"分钟采集容量充裕（{len(active)}/{cap} 只）"
+        ),
+    }
 
 
 def day_completeness(

@@ -43,6 +43,7 @@ HASHED_TABLES = (
     ("cashflows", "id"),
     ("forecast_versions", "code, trade_date, version"),
     ("forecast_node_checks", "code, trade_date, version, node_time"),
+    ("rolling_predictions", "pred_id"),
 )
 
 
@@ -122,7 +123,7 @@ def _db_stats(db_path: Path) -> dict:
             row = c.execute("SELECT id FROM ledger_identity LIMIT 1").fetchone()
             ledger_id = str(row[0]) if row else None
         counts = {}
-        for tbl in ("trades", "watchlist", "fills", "cashflows", "forecast_versions", "forecast_node_checks"):
+        for tbl in ("trades", "watchlist", "fills", "cashflows", "forecast_versions", "forecast_node_checks", "rolling_predictions"):
             if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
                 counts[tbl] = int(c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
         hashes = {}
@@ -174,7 +175,7 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
     db_path = _locate_active_db(data_home)
 
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_root = data_home / "backups" / f"pre-v1931-{stamp}"
+    backup_root = data_home / "backups" / f"pre-v194-{stamp}"
     db_backup = backup_root / "workbench.db"
     prog_backup = backup_root / "program-old.zip"
 
@@ -208,15 +209,16 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
             elif src_item.is_dir():
                 shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
 
-        # Ensure additive v1.9.3.1 tables/columns/indexes without modifying ANY existing rows
+        # Ensure additive v1.9.4 tables/columns/indexes without modifying ANY existing rows
         if str(target_dir) not in sys.path:
             sys.path.insert(0, str(target_dir))
         with sqlite3.connect(str(db_path), timeout=15) as c:
-            from backend import feature_store, minute_archive, trajectory_engine, trade_plan
+            from backend import feature_store, minute_archive, trajectory_engine, trade_plan, rolling_forecast
             feature_store.ensure_schema(c)
             minute_archive.ensure_schema(c)
             trajectory_engine.ensure_schema(c)
             trade_plan.ensure_schema(c)
+            rolling_forecast.ensure_schema(c)
 
         after = _db_stats(db_path)
         if after["integrity"] != "ok":

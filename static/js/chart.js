@@ -111,12 +111,18 @@ class AStockChart {
     this.render();
   }
 
-  setKlineData(bars, ma, macd) {
+  setKlineData(bars, ma, macd, preserveViewport = false) {
     this.bars = bars || [];
     this.ma = ma || { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
     this.macd = macd || { dif: [], dea: [], hist: [] };
-    this.visibleCount = Math.min(Math.max(this.bars.length, 24), 76);
-    this.offsetRight = 0;
+    if (!preserveViewport || !this.visibleCount) {
+      this.visibleCount = Math.min(Math.max(this.bars.length, 24), 76);
+      this.offsetRight = 0;
+    } else {
+      this.visibleCount = Math.max(24, Math.min(Math.max(this.bars.length, 24), this.visibleCount));
+      const maxOffset = Math.max(0, this.bars.length - this.visibleCount);
+      this.offsetRight = Math.max(0, Math.min(maxOffset, this.offsetRight));
+    }
     this._resize();
   }
 
@@ -355,15 +361,30 @@ class AStockChart {
       ctx.stroke();
     }
 
-    // Dynamic Horizontal Price Lines (Calculator & Support/Resistance) with label anti-overlap
+    // Dynamic Horizontal Price Lines (Calculator & Support/Resistance) with bidirectional anti-overlap
+    // True price line position pl.y NEVER changes; only tagY shifts cleanly with a leader tick!
+    const minTagY = padT + 10;
+    const maxTagY = padT + priceH - 10;
+    const tagGap = 19;
     const drawableLines = this.priceLines
       .filter((pl) => pl.price >= minP && pl.price <= maxP)
-      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: yOf(pl.price) }))
+      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: Math.max(minTagY, Math.min(maxTagY, yOf(pl.price))) }))
       .sort((a, b) => a.y - b.y);
 
+    // Forward pass (push down)
     for (let i = 1; i < drawableLines.length; i++) {
-      if (drawableLines[i].tagY - drawableLines[i - 1].tagY < 19) {
-        drawableLines[i].tagY = drawableLines[i - 1].tagY + 19;
+      if (drawableLines[i].tagY - drawableLines[i - 1].tagY < tagGap) {
+        drawableLines[i].tagY = drawableLines[i - 1].tagY + tagGap;
+      }
+    }
+    // Backward pass (clamp bottom & push up so bottom tags don't collide!)
+    if (drawableLines.length) {
+      const last = drawableLines[drawableLines.length - 1];
+      if (last.tagY > maxTagY) last.tagY = maxTagY;
+      for (let i = drawableLines.length - 2; i >= 0; i--) {
+        if (drawableLines[i + 1].tagY - drawableLines[i].tagY < tagGap) {
+          drawableLines[i].tagY = Math.max(minTagY, drawableLines[i + 1].tagY - tagGap);
+        }
       }
     }
 
@@ -382,7 +403,18 @@ class AStockChart {
       ctx.font = "600 10.5px sans-serif";
       const tw = ctx.measureText(tagText).width + 10;
       const tx = padL + plotW - tw - 4;
-      const ty = Math.min(padT + priceH - 10, Math.max(padT + 9, pl.tagY));
+      const ty = Math.min(maxTagY, Math.max(minTagY, pl.tagY));
+      // Leader connector from displaced label back to exact true price line y
+      if (Math.abs(ty - pl.y) > 2) {
+        ctx.save();
+        ctx.strokeStyle = pl.color;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(tx - 6, pl.y);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.fillStyle = pl.color;
       ctx.beginPath();
       ctx.roundRect(tx, ty - 9, tw, 17, 4);
@@ -429,6 +461,7 @@ class AStockChart {
     const ma5 = this.ma.ma5?.[gIdx] ?? "-";
     const ma10 = this.ma.ma10?.[gIdx] ?? "-";
     const ma20 = this.ma.ma20?.[gIdx] ?? "-";
+    const ma30 = this.ma.ma30?.[gIdx] ?? "-";
     const ma60 = this.ma.ma60?.[gIdx] ?? "-";
     const biasTxt = (mv) => {
       if (mv == null || mv === "-" || Number(mv) <= 0) return "";
@@ -442,10 +475,11 @@ class AStockChart {
         <span>高 <b class="num up">${b.high.toFixed(2)}</b></span>
         <span>低 <b class="num down">${b.low.toFixed(2)}</b></span>
         <span>收 <b class="num ${chgCls}">${b.close.toFixed(2)} (${Number(chg) >= 0 ? "+" : ""}${chg}%)</b></span>
-        <span style="color:#f59e0b">MA5:${ma5}</span>
-        <span style="color:#2563eb">MA10:${ma10}</span>
-        <span style="color:#8b5cf6">MA20:${ma20}${biasTxt(ma20)}</span>
-        <span style="color:#10b981">MA60:${ma60}${biasTxt(ma60)}</span>
+        <span style="color:#6b7280">MA5:${ma5}</span>
+        <span style="color:#9333ea">MA10:${ma10}</span>
+        <span style="color:#ca8a04">MA20:${ma20}${biasTxt(ma20)}</span>
+        <span style="color:#1d4ed8">MA30:${ma30}</span>
+        <span style="color:#0284c7">MA60:${ma60}${biasTxt(ma60)}</span>
       `;
     }
   }

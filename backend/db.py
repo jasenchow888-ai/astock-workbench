@@ -86,6 +86,7 @@ DEFAULT_SETTINGS = {
         "daily_max_alerts": 3,
         "morning_max_alerts": 2,
         "afternoon_max_alerts": 2,
+        "obs_daily_max_alerts": 0,  # 0 = 不限制有效观察机会数量（可设为 0 / 6 / 10 / 20 / 自定义）
         "strategies": ["v1_ultrashort", "v2_slowbull"],
         "struct_stop_min_pct": 3.0,
         "struct_stop_max_pct": 7.5,
@@ -1640,7 +1641,8 @@ def reserve_opportunity_event(
     max_daily = int(cfg.get("daily_max_alerts", 3))
     max_morning = int(cfg.get("morning_max_alerts", 2))
     max_afternoon = int(cfg.get("afternoon_max_alerts", 2))
-    obs_daily_max = int(cfg.get("obs_daily_max_alerts", 6))
+    # Chapter 2.2: 0 = unlimited observation alerts (default); >0 enforces user-selected cap while STILL recording overflow!
+    obs_daily_max = int(cfg.get("obs_daily_max_alerts", 0))
 
     trade_date = str(event["trade_date"])
     code = str(event["code"]).zfill(6)
@@ -1666,22 +1668,85 @@ def reserve_opportunity_event(
             if not active:
                 return {"ok":False, "reason":"voided", "message":"计划已作废或被替换"}
         if observation_mode:
+            from .model_config import ALERT_STAGE_RANKS
             obs_rows = conn.execute(
                 """
-                SELECT code, status FROM opportunity_events
+                SELECT code, status, payload_json FROM opportunity_events
                 WHERE trade_date = ?
                   AND status IN (
                     'countertrend_shadow', 'countertrend_local', 'countertrend_pending',
                     'countertrend_sent', 'countertrend_unknown',
-                    'pattern_obs_shadow', 'pattern_obs_local', 'pattern_obs_sent'
+                    'pattern_obs_shadow', 'pattern_obs_local', 'pattern_obs_sent',
+                    'window_obs_local', 'window_obs_sent'
                   )
+                ORDER BY id ASC
                 """,
                 (trade_date,),
             ).fetchall()
-            if any(r["code"] == code for r in obs_rows):
-                return {"ok": False, "reason": "obs_per_code_dedup", "message": f"{code} 今日已发过观察提醒，观察通道去重跳过"}
-            if len(obs_rows) >= obs_daily_max:
-                return {"ok": False, "reason": "obs_quota_full", "message": f"今日观察提醒配额({obs_daily_max}只)已满（不影响正式额度与后续发现记录）"}
+            ev_payload_dict = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+            new_stage = str(event.get("event_stage") or ev_payload_dict.get("event_stage") or "red_countertrend")
+            new_rank = int(ALERT_STAGE_RANKS.get(new_stage, 40))
+
+            # Chapter 2.3: Same-stage dedup, but state escalation (higher rank) or re-arming after voided is ALLOWED!
+            same_code_rows = [r for r in obs_rows if r["code"] == code]
+            if same_code_rows:
+                last_stage = ""
+                last_rank = 0
+                for r in same_code_rows:
+                    try:
+                        pj = json.loads(r["payload_json"] or "{}")
+                        st_s = str(pj.get("event_stage") or "red_countertrend")
+                        st_r = int(ALERT_STAGE_RANKS.get(st_s, 40))
+                    except Exception:
+                        st_s, st_r = "red_countertrend", 40
+                    if st_s == "voided":
+                        # Condition voided resets prior cycle so a fresh valid re-signal can fire!
+                        last_stage, last_rank = "voided", 0
+                    elif st_r >= last_rank:
+                        last_stage, last_rank = st_s, st_r
+                if new_stage != "voided" and new_rank <= last_rank:
+                    return {
+                        "ok": False,
+                        "reason": "obs_per_code_dedup",
+                        "message": f"{code} 今日已发过同级或更高级观察提醒({last_stage})，观察通道去重跳过",
+                    }
+
+            obs_distinct_codes = {r["code"] for r in obs_rows}
+            if obs_daily_max > 0 and code not in obs_distinct_codes and len(obs_distinct_codes) >= obs_daily_max and new_stage != "voided":
+                # Chapter 2.2: Overflow candidates MUST still be recorded in dynamic list & logs!
+                ov_sig = str(event.get("signal_id") or f"{trade_date}:{code}:obs_overflow") + ":ov"
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO opportunity_events (
+                        signal_id, trade_date, code, name, strategy_id, source, session_bucket,
+                        status, delivery_status, buy_price, max_buy_price, soft_stop, hard_stop,
+                        target_price, invalid_price, shares, hard_net_loss, target_net_profit,
+                        exact_rr, buy_amt, reserved_cash, cash_released, market_prev_light,
+                        market_today_light, idx_quote_time, stk_quote_time, ann_checked_at,
+                        reason_text, reject_reason, payload_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'obs_quota_overflow', 'none', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ov_sig, trade_date, code, str(event.get("name") or code),
+                        str(event.get("strategy_id") or ""), str(event.get("source") or "dynamic"), bucket,
+                        float(event.get("buy_price") or 0.0), float(event.get("max_buy_price") or 0.0),
+                        float(event.get("soft_stop") or 0.0), float(event.get("hard_stop") or 0.0),
+                        float(event.get("target_price") or 0.0), float(event.get("invalid_price") or 0.0),
+                        int(event.get("shares") or 0), float(event.get("hard_net_loss") or 0.0),
+                        float(event.get("target_net_profit") or 0.0), float(event.get("exact_rr") or 0.0),
+                        buy_amt, str(event.get("market_prev_light") or ""), str(event.get("market_today_light") or ""),
+                        str(event.get("idx_quote_time") or ""), str(event.get("stk_quote_time") or ""),
+                        str(event.get("ann_checked_at") or ""), str(event.get("reason_text") or ""),
+                        f"已达用户设定观察提醒上限({obs_daily_max}只)，保留在动态列表供查看",
+                        json.dumps(ev_payload_dict, ensure_ascii=False), now, now,
+                    ),
+                )
+                return {
+                    "ok": False,
+                    "reason": "obs_quota_full",
+                    "overflow_recorded": True,
+                    "message": f"今日观察提醒配额({obs_daily_max}只)已满，候选已记入动态列表（不影响正式额度）",
+                }
         elif enforced_dedup or consume_quota:
             if shadow_mode:
                 rows = conn.execute(

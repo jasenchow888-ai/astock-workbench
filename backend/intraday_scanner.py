@@ -218,6 +218,24 @@ def _session_bucket_for_time(now_dt: dt.datetime) -> tuple[bool, str, str]:
     return False, "closed", "非交易时段"
 
 
+def _observation_window_for_time(now_dt: dt.datetime) -> tuple[bool, str, str]:
+    """Chapter 2.4 全天时段观察窗口（独立于正式入场窗，绝不冒充正式入场信号，午休与休市严格静默）"""
+    mins = now_dt.hour * 60 + now_dt.minute
+    if 9 * 60 + 15 <= mins < 9 * 60 + 30:
+        return True, "auction_obs", "集合竞价观察(09:15–09:30)"
+    if 9 * 60 + 30 <= mins < 9 * 60 + 55:
+        return True, "morning_guard_obs", "早盘机会观察(09:30–09:55)"
+    if 9 * 60 + 55 <= mins < 11 * 60 + 30:
+        return True, "morning", "上午正常交易时段(09:55–11:30)"
+    if 11 * 60 + 30 <= mins < 13 * 60:
+        return False, "lunch", "午间休市（严禁使用旧行情冒充实时机会）"
+    if 13 * 60 <= mins < 14 * 60 + 50:
+        return True, "afternoon", "下午正常交易时段(13:00–14:50)"
+    if 14 * 60 + 50 <= mins <= 15 * 60:
+        return True, "tail_obs", "尾盘观察与次日候选(14:50–15:00)"
+    return False, "closed", "休市时段"
+
+
 def _hhmm_to_min(hhmm: str) -> int | None:
     try:
         s = str(hhmm or "").strip()
@@ -2008,6 +2026,7 @@ def run_discovery_round(
             backlog_cnt = 0
 
         in_win, _, _ = _session_bucket_for_time(now_dt)
+        in_obs_win, obs_bucket, obs_win_lbl = _observation_window_for_time(now_dt)
         dispatched_results = []
         stage2_checked = 0
         samples = 0
@@ -2018,6 +2037,59 @@ def run_discovery_round(
         if SCANNER_STATE.get("needs_reverify"):
             degrade_reasons.append("恢复后须重新核验行情、分钟、公告与时间窗")
             event("dynamic", "REVERIFY", at=now_dt)
+        # Chapter 2.4: Outside formal window (auction 09:15-09:30, early morning 09:30-09:55, tail 14:50-15:00),
+        # emit non-formal dynamic observation alerts (never consuming formal quota/cash, never during lunch/closed!)
+        if (not in_win) and in_obs_win and (not rate_limited) and coverage_pct >= 85.0 and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
+            obs_targets = stage2_slice[:8] if stage2_slice else tail_v2[:8]
+            for cand in obs_targets:
+                c = cand["code"]
+                if is_code_voided_today(today_str, c):
+                    continue
+                is_red = mkt_live.get("level") == "red"
+                ev_stage = "pullback_shrink" if obs_bucket == "morning_guard_obs" else ("approaching" if obs_bucket == "auction_obs" else "stabilized")
+                obs_sig = f"{today_str}:{c}:{obs_bucket}:{ev_stage}"
+                obs_resv = reserve_opportunity_event(
+                    {
+                        "signal_id": obs_sig,
+                        "trade_date": today_str,
+                        "code": c,
+                        "name": cand.get("name", c),
+                        "strategy_id": cand.get("v1_strategy_id") or "v1_ultrashort",
+                        "source": "dynamic",
+                        "session_bucket": obs_bucket,
+                        "status": "window_obs_local",
+                        "delivery_status": "local_only",
+                        "buy_price": float(cand.get("price") or 0.0),
+                        "reserved_cash": 0.0,
+                        "cash_released": 1,
+                        "market_today_light": mkt_live.get("light", ""),
+                        "reason_text": f"{obs_win_lbl} · 动态候选观察（非正式入场）",
+                        "event_stage": ev_stage,
+                        "payload": {
+                            "event_stage": ev_stage,
+                            "formal_allowed": False,
+                            "red_countertrend": is_red,
+                            "observation_window": obs_bucket,
+                            "observation_only": True,
+                        },
+                        "created_at": now_str,
+                    },
+                    consume_quota=False,
+                    check_cash_mutex=False,
+                    observation_mode=True,
+                )
+                if obs_resv.get("ok"):
+                    red_pfx = "【红灯逆势·" if is_red else "【"
+                    add_alert(
+                        c,
+                        cand.get("name", c),
+                        f"obs_{obs_bucket}",
+                        f"{red_pfx}{obs_win_lbl}】{cand.get('name', c)}({c})",
+                        f"全市场动态扫描在{obs_win_lbl}发现形态候选 {cand.get('name', c)}({c})，现价 {float(cand.get('price') or 0):.2f} 元（非正式入场信号，不占正式额度与资金）。",
+                        float(cand.get("price") or 0.0),
+                    )
+                    dispatched_results.append({"code": c, "ok": True, "status": "window_obs_local", "formal_allowed": False, "observation_window": obs_bucket})
+
         if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:
                 c = cand["code"]

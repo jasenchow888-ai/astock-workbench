@@ -1118,6 +1118,7 @@ async function switchChartPeriod(period) {
   if (!state.chart) {
     state.chart = new AStockChart($("mainChartCanvas"), $("chartHud"));
   }
+  const _minPeriods = new Set(["1m", "3m", "5m", "15m", "30m", "60m"]);
   if (period === "intraday") {
     await loadIntradayForCurrent();
     state.chart.setMode("intraday");
@@ -1126,20 +1127,46 @@ async function switchChartPeriod(period) {
     await loadFiveDayForCurrent();
     state.chart.setMode("intraday");
     await recalculateAndDrawLines();
+  } else if (_minPeriods.has(period)) {
+    const mRes = await api(`/api/stocks/${state.currentCode}/minute-bars?period=${period}`);
+    if (mRes.code !== state.currentCode) return;
+    if (mRes.unavailable_reason) toast(mRes.unavailable_reason);
+    const maEmpty = { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
+    state.chart.setKlineData(mRes.bars || [], maEmpty, { dif: [], dea: [], hist: [] }, false);
+    state.chart.setMode("kline");
+    await recalculateAndDrawLines();
   } else {
     const detail = await api(`/api/stocks/${state.currentCode}/detail?period=${period}`);
     if (detail.code !== state.currentCode) return;
     state.currentDetail = detail;
     chartCoach.refresh(detail.code,chartGeneration);
-    state.chart.setKlineData(detail.bars, detail.ma, detail.macd);
+    state.chart.setKlineData(detail.bars, detail.ma, detail.macd, false);
     state.chart.setMode("kline");
     await recalculateAndDrawLines();
   }
 }
 
+window.switchChartBottomTab = function (tab) {
+  const valid = ["forecast", "coach", "verify"].includes(tab) ? tab : "forecast";
+  window._chartBottomTab = valid;
+  try { localStorage.setItem("chartBottomTab", valid); } catch (_) {}
+  document.querySelectorAll("#chartBottomDock .dock-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dockTab === valid);
+  });
+  const map = { forecast: "dockPaneForecast", coach: "dockPaneCoach", verify: "dockPaneVerify" };
+  Object.entries(map).forEach(([k, id]) => {
+    const p = $(id);
+    if (p) p.classList.toggle("active", k === valid);
+  });
+  if (valid === "forecast" && window.trajectoryView && typeof trajectoryView.redraw === "function") {
+    setTimeout(() => trajectoryView.redraw(), 30);
+  }
+};
+
 let chartGeneration = 0, _calcDebounceTimer = null;
 let chartAbort;
 window.openStockChart = async function (code, forceResetPlan = false, tradeId = null) {
+  const prevCode = state.currentCode;
   const generation = ++chartGeneration;
   stopChartLiveLoop();
   chartAbort?.abort();
@@ -1149,6 +1176,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
   state.currentDetail = state.lastCalcResult = state.selectedTrade = null;
   chartCoach.clear();
   state.currentCode = String(code).padStart(6, "0");
+  const isSameStock = prevCode === state.currentCode;
   renderWatchlist();
   try {
     const kPeriod = state.chartPeriod === "week" || state.chartPeriod === "month" ? state.chartPeriod : "day";
@@ -1227,14 +1255,20 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     if (!state.chart) {
       state.chart = new AStockChart($("mainChartCanvas"), $("chartHud"));
     }
-    state.chart.setKlineData(detail.bars, detail.ma, detail.macd);
+    const _minPeriodsOpen = new Set(["1m", "3m", "5m", "15m", "30m", "60m"]);
     if (state.chartPeriod === "intraday") {
       await loadIntradayForCurrent();
       state.chart.setMode("intraday");
     } else if (state.chartPeriod === "fiveday") {
       await loadFiveDayForCurrent();
       state.chart.setMode("intraday");
+    } else if (_minPeriodsOpen.has(state.chartPeriod)) {
+      const mRes = await api(`/api/stocks/${state.currentCode}/minute-bars?period=${state.chartPeriod}`);
+      const maEmpty = { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
+      state.chart.setKlineData(mRes.bars || [], maEmpty, { dif: [], dea: [], hist: [] }, isSameStock);
+      state.chart.setMode("kline");
     } else {
+      state.chart.setKlineData(detail.bars, detail.ma, detail.macd, isSameStock);
       state.chart.setMode("kline");
     }
     if (generation !== chartGeneration) return;
@@ -1665,6 +1699,12 @@ async function loadSettingsPage() {
   $("s_auto_start_monitor").checked = sch.auto_start_monitor !== false;
   $("s_auto_scan_enabled").checked = !!sch.auto_scan_enabled;
   $("s_auto_scan_time").value = sch.auto_scan_time || "16:30";
+  const disc = state.settings.discovery || {};
+  const obsMax = Math.max(0, Number(disc.obs_daily_max_alerts ?? 0));
+  if ($("s_obs_daily_max_alerts")) $("s_obs_daily_max_alerts").value = obsMax;
+  if ($("s_obs_daily_max_preset")) {
+    $("s_obs_daily_max_preset").value = ["0", "6", "10", "20"].includes(String(obsMax)) ? String(obsMax) : "custom";
+  }
   syncNotifyQuickPanel();
   loadDataInventory();
 }
@@ -2710,6 +2750,8 @@ function bindEvents() {
   async function saveNotifySettings(silent = false) {
     const notify = notifyForm();
     if (notify.desktop_popup) requestDesktopNotifPermissionIfNeeded();
+    const obsMaxRaw = $("s_obs_daily_max_alerts") ? Number($("s_obs_daily_max_alerts").value || 0) : 0;
+    const obsDailyMax = Number.isFinite(obsMaxRaw) ? Math.max(0, Math.round(obsMaxRaw)) : 0;
     const res = await api("/api/settings", {
       method: "PUT",
       body: {
@@ -2718,6 +2760,9 @@ function bindEvents() {
           near_alert_pct: $("s_near_alert_pct").value.trim() === "" ? 0.5 : Math.max(0, Number($("s_near_alert_pct").value)),
           intraday_poll_seconds: Math.max(15, Number($("s_poll_seconds").value || 30)),
           auto_start_monitor: $("s_auto_start_monitor").checked,
+        },
+        discovery: {
+          obs_daily_max_alerts: obsDailyMax,
         },
       },
     });

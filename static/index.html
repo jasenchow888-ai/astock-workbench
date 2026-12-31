@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.9.3.1</title>
+  <title>A股一体化选股与盯盘工作台 v1.9.4</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.9.3.1" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.9.4" />
 </head>
 <body>
   <div class="app-shell">
@@ -16,7 +16,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">浅色个人版 · v1.9.3.1 审计加固补丁版</div>
+        <div class="brand-sub">浅色个人版 · v1.9.4 智能量化整合版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -470,12 +470,18 @@
               <!-- 5 盏体检灯 -->
               <div id="healthLightsStrip" class="lights-strip"></div>
 
-              <!-- 多周期切换栏：分时 / 5日 / 日K / 周K / 月K -->
+              <!-- 多周期切换栏：分时 / 5日 / 1~60分 / 日K / 周K / 月K -->
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   <div class="seg-group" id="chartPeriodGroup">
                     <button id="btnModeIntraday" class="seg-btn" data-period="intraday">分时</button>
                     <button id="btnModeFiveDay" class="seg-btn" data-period="fiveday">5日</button>
+                    <button id="btnMode1m" class="seg-btn" data-period="1m">1分</button>
+                    <button id="btnMode3m" class="seg-btn" data-period="3m">3分</button>
+                    <button id="btnMode5m" class="seg-btn" data-period="5m">5分</button>
+                    <button id="btnMode15m" class="seg-btn" data-period="15m">15分</button>
+                    <button id="btnMode30m" class="seg-btn" data-period="30m">30分</button>
+                    <button id="btnMode60m" class="seg-btn" data-period="60m">60分</button>
                     <button id="btnModeDay" class="seg-btn active" data-period="day">日K</button>
                     <button id="btnModeWeek" class="seg-btn" data-period="week">周K</button>
                     <button id="btnModeMonth" class="seg-btn" data-period="month">月K</button>
@@ -497,11 +503,7 @@
                 </div>
               </div>
 
-              <details id="coach" class="coach-box" open>
-                <summary id="coachTitle">看图教练 · 等待选股</summary>
-                <div id="coachBody"></div>
-              </details>
-              <!-- 图表 + 右侧免费五档与成交明细 -->
+              <!-- 图表 + 右侧可折叠五档与成交明细（优先保证主图面积） -->
               <div class="chart-stage">
                 <div class="chart-box">
                   <div id="chartHud" class="chart-hud">移动鼠标查看详情</div>
@@ -521,16 +523,12 @@
                   </div>
                 </aside>
               </div>
-              <details id="trajectoryBox" class="coach-box" style="margin-top:8px">
-                <summary id="trajectoryTitle">智能走势推演 · V0/V1/V2 · 三套剧本 · 十节点核验（v1.9）</summary>
-                <div id="trajectoryBody" class="muted">选择股票后可生成盘前 V0 / 竞价 V1 / 午盘 V2 不可变推演。</div>
-              </details>
             </div>
 
             <!-- 右栏：实时联动仓位与盈亏比计算器 -->
             <div class="calc-panel">
               <section id="planCard" class="coach-box">实时交易计划 · 等待选股</section>
-              <details open><summary style="cursor:pointer;margin-bottom:10px">手动试算 · 不会更改实际持仓</summary>
+              <details id="manualCalcDetails" open><summary style="cursor:pointer;margin-bottom:10px">手动试算 · 不会更改实际持仓</summary>
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:10px;flex-wrap:wrap">
                 <span style="font-weight:700;font-size:15px">联动仓位计算器</span>
                 <div style="display:flex;align-items:center;gap:8px">
@@ -633,6 +631,30 @@
                 </div>
                 <button id="btnAiCritiquePlan" class="btn" style="width:100%">让 AI 给这笔计划挑刺</button>
               </div></details>
+            </div>
+          </div>
+
+          <!-- 下方全宽三标签研究与教学区（Chapter 11 & 12：消除狭小嵌套滚动条） -->
+          <div class="chart-bottom-dock" id="chartBottomDock">
+            <div class="dock-tabs" role="tablist">
+              <button type="button" class="dock-tab active" data-dock-tab="forecast" onclick="switchChartBottomTab('forecast')">📈 智能走势推演（可视化走势图 + 1/3/5/15/30分滚动）</button>
+              <button type="button" class="dock-tab" data-dock-tab="coach" onclick="switchChartBottomTab('coach')">🧭 看图教练（形态解读 · 依据与反例）</button>
+              <button type="button" class="dock-tab" data-dock-tab="verify" onclick="switchChartBottomTab('verify')">📊 预测核验与长期模型排行榜</button>
+            </div>
+            <div id="dockPaneForecast" class="dock-pane active">
+              <details id="trajectoryBox" class="coach-box" open>
+                <summary id="trajectoryTitle">智能走势推演 · V0/V1/V2 · 1/3/5/15/30分滚动预测（v1.9.4）</summary>
+                <div id="trajectoryBody" class="muted" style="margin-top:8px">选择股票后可查看真实走势与预测轨迹对比图、盘前 V0 / 竞价 V1 / 午盘 V2 及短周期滚动预测。</div>
+              </details>
+            </div>
+            <div id="dockPaneCoach" class="dock-pane">
+              <details id="coach" class="coach-box" open>
+                <summary id="coachTitle">看图教练 · 等待选股</summary>
+                <div id="coachBody" style="margin-top:8px"></div>
+              </details>
+            </div>
+            <div id="dockPaneVerify" class="dock-pane">
+              <div id="verifyLeaderboardBody" class="muted">选择股票后加载今日十节点核验、1/3/5/15/30 分钟核验及 5/10/20/60 日长期模型排行榜...</div>
             </div>
           </div>
         </section>
@@ -923,7 +945,7 @@
                     </select>
                   </div>
                 </div>
-                <div class="grid-2" style="gap:10px;margin-bottom:8px">
+                <div class="grid-3" style="gap:10px;margin-bottom:8px">
                   <div class="field">
                     <label>接近买点预警阈值 (%) <span class="tip" data-tip="默认 0.5%：重点盯盘池股票距计划买入价 ≤ 0.5% 时触发接近买点提醒。">?</span></label>
                     <input id="s_near_alert_pct" type="number" step="0.1" min="0" max="5" />
@@ -931,6 +953,19 @@
                   <div class="field">
                     <label>盘中自动巡检间隔 (秒)</label>
                     <input id="s_poll_seconds" type="number" step="5" min="15" max="300" />
+                  </div>
+                  <div class="field">
+                    <label>观察提醒每日上限 <span class="tip" data-tip="0 = 不限制有效观察机会数量（默认）；也可填 6 / 10 / 20 或任意自定义上限。与正式交易计划配额完全独立，超额候选仍记录在动态列表。">?</span></label>
+                    <div style="display:flex;gap:4px">
+                      <select id="s_obs_daily_max_preset" onchange="if(this.value!=='custom')document.getElementById('s_obs_daily_max_alerts').value=this.value" style="padding:4px 6px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px">
+                        <option value="0">不限(默认)</option>
+                        <option value="6">最多6只</option>
+                        <option value="10">最多10只</option>
+                        <option value="20">最多20只</option>
+                        <option value="custom">自定义</option>
+                      </select>
+                      <input id="s_obs_daily_max_alerts" type="number" step="1" min="0" max="500" value="0" style="width:74px" title="0 表示不限制" />
+                    </div>
                   </div>
                 </div>
                 <label class="checkbox-row" style="padding-top:4px;margin-bottom:8px">
@@ -1165,11 +1200,12 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.9.3.1"></script>
-  <script src="/static/js/operations.js?v=1.9.3.1"></script>
-  <script src="/static/js/coach.js?v=1.9.3.1"></script>
-  <script src="/static/js/trajectory.js?v=1.9.3.1"></script>
-  <script src="/static/js/ledger.js?v=1.9.3.1"></script>
-  <script src="/static/js/app.js?v=1.9.3.1"></script>
-<script src="/static/js/storage.js?v=1.9.3.1"></script></body>
+  <script src="/static/js/chart.js?v=1.9.4"></script>
+  <script src="/static/js/forecast_chart.js?v=1.9.4"></script>
+  <script src="/static/js/operations.js?v=1.9.4"></script>
+  <script src="/static/js/coach.js?v=1.9.4"></script>
+  <script src="/static/js/trajectory.js?v=1.9.4"></script>
+  <script src="/static/js/ledger.js?v=1.9.4"></script>
+  <script src="/static/js/app.js?v=1.9.4"></script>
+<script src="/static/js/storage.js?v=1.9.4"></script></body>
 </html>

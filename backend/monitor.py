@@ -582,22 +582,29 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             title: str,
             msg: str,
             live_price: float,
+            *,
+            bypass_cooldown: bool = False,
         ) -> str:
             """返回状态：'delivered' | 'local_only' | 'retrying' | 'exhausted' | 'cooled'"""
             nonlocal state_dirty
             full_key = f"{today_str}:{entity_key}:{event_type}:{threshold_tag}"
             now_ts = now_dt.timestamp()
             rec = _RECENT_ALERT_KEYS.get(full_key)
+            # Chapter 2.3: Risk/invalidation/escalation events use their own key & bypass lower-tier cooldown
+            is_high_priority = bypass_cooldown or alert_type in ("stop_loss", "take_profit") or event_type in (
+                "hard_stop", "soft_stop", "buy_void_soft", "high_open_void", "holding_quote_lost",
+            )
 
             # Determine if a previous completed cycle has cooled down (only in 30m mode)
             if rec and rec.get("alert_id") and "unknown" in delivery_results(rec["alert_id"]).values() and rec.get("completed"):
                 return "unknown"
-            if rec and rec.get("completed"):
+            if rec and rec.get("completed") and not bypass_cooldown:
                 if cooldown_mode == "daily":
                     return "cooled"
-                if now_ts - float(rec.get("completed_at") or 0.0) < 1800.0:
+                cooldown_sec = 900.0 if is_high_priority else 1800.0
+                if now_ts - float(rec.get("completed_at") or 0.0) < cooldown_sec:
                     return "cooled"
-                # 30m window expired -> start fresh cycle
+                # Cooldown window expired -> start fresh cycle
                 rec = None
 
             if rec is None:

@@ -101,7 +101,7 @@ from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_even
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.3.1")
+app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.4")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -168,7 +168,7 @@ def _on_startup():
     operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.3.1 started")
+        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.4 started")
     except Exception:
         pass
 
@@ -300,7 +300,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.9.3.1",
+        "version": "1.9.4",
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -391,7 +391,7 @@ def _read_status():
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.9.3.1",
+        "version": "1.9.4",
         "instance":_instance,
         "report":dict(review.state),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
@@ -590,15 +590,121 @@ def _load_similarity_corpus(as_of_day: str, target_code: str, sector: str = "") 
             stock_map[c] = bars
     return sim_mod.build_historical_samples(stock_map, as_of_day, max_per_stock=20)
 
+@app.get("/api/stocks/{code}/minute-bars")
+def api_stock_minute_bars(code: str, period: str = "5m", trade_date: str = ""):
+    """Chapter 3.1: Real 1/3/5/15/30/60m K-lines strictly aggregated from completed 1m OHLC bars (zero fabrication)."""
+    from backend import minute_archive, market_data as md_mod, forecast_scheduler
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    pm_map = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
+    p_min = pm_map.get(str(period or "5m").lower())
+    if not p_min:
+        raise HTTPException(400, "period 必须为 1m/3m/5m/15m/30m/60m")
+    now = now_beijing()
+    day = trade_date or str(now.date())
+    forecast_scheduler.register_active_view_code(code)
+
+    # Refresh latest completed 1m bars on-demand if today is a trading day and archive is light
+    m1_existing = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
+    if day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
+        try:
+            raw = md_mod.fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="domestic", cache_ttl=15.0)
+            m1_list = raw.get("bars", []) if isinstance(raw, dict) and raw.get("is_live", True) else []
+            cutoff = (now - dt.timedelta(seconds=3)).strftime("%H:%M")
+            comp_bars = [b for b in m1_list if str(b.get("time") or "") and ((now.hour, now.minute) >= (15, 1) or str(b["time"]) <= cutoff)]
+            if comp_bars:
+                minute_archive.archive_bars(code, day, comp_bars, source="tencent_m1", bar_kind="minute_ohlc")
+                m1_existing = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
+        except Exception:
+            pass
+
+    agg = minute_archive.aggregate_bars(code, day, p_min)
+    bars_out = [
+        {
+            "date": f"{day[5:]} {b['time']}",
+            "time": b["time"],
+            "open": b["open"],
+            "high": b["high"],
+            "low": b["low"],
+            "close": b["close"],
+            "volume": int(b["volume"] or 0),
+            "amount": b["amount"],
+            "complete": b["complete"],
+            "amount_complete": b["amount_complete"],
+            "bars_count": b["bars_count"],
+            "expected_bars": b["expected_bars"],
+        }
+        for b in agg
+    ]
+    return {
+        "code": code,
+        "trade_date": day,
+        "period": period,
+        "period_min": p_min,
+        "bars": bars_out,
+        "m1_complete_count": len(m1_existing),
+        "completeness": minute_archive.day_completeness(code, day, now_bj=now),
+        "unavailable_reason": "" if bars_out else f"{day} 暂无真实已完成 1 分钟行情数据，无法聚合 {period} K线（禁止插值伪造）",
+    }
+
+
+@app.get("/api/v19/leaderboard")
+def api_v19_leaderboard(window_days: int = 20, code: str = ""):
+    from backend import rolling_forecast, trajectory_engine as traj_mod
+    c_clean = db.valid_code(code) if code else None
+    wd = None if int(window_days or 0) <= 0 else int(window_days)
+    lb = rolling_forecast.compute_leaderboard(window_days=wd, code=c_clean)
+    lb["daily_breakdown"] = traj_mod.evaluate_accuracy_breakdown(code=c_clean)
+    return lb
+
+
+@app.post("/api/stocks/{code}/rolling-forecast/run")
+def api_run_rolling_forecast(code: str, payload: dict | None = Body(default=None)):
+    """On-demand causal 1/3/5/15/30m rolling forecast + verification for any searched stock."""
+    from backend import rolling_forecast, minute_archive, market_data as md_mod, forecast_scheduler
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    body = payload or {}
+    now = now_beijing()
+    day = str(body.get("trade_date") or now.date())
+    forecast_scheduler.register_active_view_code(code)
+    if day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
+        try:
+            raw = md_mod.fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="domestic", cache_ttl=15.0)
+            m1_list = raw.get("bars", []) if isinstance(raw, dict) and raw.get("is_live", True) else []
+            cutoff = (now - dt.timedelta(seconds=3)).strftime("%H:%M")
+            comp_bars = [b for b in m1_list if str(b.get("time") or "") and ((now.hour, now.minute) >= (15, 1) or str(b["time"]) <= cutoff)]
+            if comp_bars:
+                minute_archive.archive_bars(code, day, comp_bars, source="tencent_m1", bar_kind="minute_ohlc")
+        except Exception:
+            pass
+    m1_bars = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
+    if not m1_bars:
+        return {"ok": False, "reason": "当日暂无真实已完成 1 分钟行情，暂无法生成盘中滚动预测", "summary": rolling_forecast.get_stock_rolling_summary(code, day)}
+    ver_res = rolling_forecast.verify_pending_predictions(code, day, m1_bars, now_bj=now)
+    gen_res = rolling_forecast.generate_rolling_forecasts(code, day, m1_bars, now_bj=now)
+    return {
+        "ok": True,
+        "verified": ver_res["verified"],
+        "generated": len(gen_res),
+        "summary": rolling_forecast.get_stock_rolling_summary(code, day),
+    }
+
+
 @app.get("/api/stocks/{code}/trajectory")
 def api_stock_trajectory(code: str, trade_date: str = ""):
-    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, feature_store, forecast_scheduler, market_data as md_mod
+    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, feature_store, forecast_scheduler, market_data as md_mod, rolling_forecast
     try:
         code = db.valid_code(code)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     now = now_beijing()
     day = trade_date or str(now.date())
+    forecast_scheduler.register_active_view_code(code)
     versions = traj_mod.get_versions(code, day)
     checks = traj_mod.get_node_checks(code, day)
     acc = traj_mod.evaluate_accuracy(code=code)
@@ -607,6 +713,27 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
     ind = ind_mod.compute_all(bars) if bars else {}
     last_close = float(bars[-1]["close"]) if bars else 0.0
     gap_stress = traj_mod.gap_stress_test(last_close, 100) if last_close > 0 else []
+    real_m1 = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
+    rolling = rolling_forecast.get_stock_rolling_summary(code, day)
+    # Objective deviation attribution on latest completed 1m price vs active trajectory
+    active_v = versions.get("V2") or versions.get("V1") or versions.get("V0")
+    latest_px = float(real_m1[-1]["close"]) if real_m1 else None
+    pred_p = pred_l = pred_h = sup_l = res_l = None
+    if active_v:
+        struct = active_v.get("structure") or {}
+        sup_l = (struct.get("support_band") or {}).get("low")
+        res_l = (struct.get("resistance_band") or {}).get("high")
+        traj_pts = active_v.get("trajectory") or []
+        if traj_pts:
+            # Match closest trajectory point to latest completed minute (or latest point)
+            cur_t = real_m1[-1]["time"] if real_m1 else now.strftime("%H:%M")
+            pt = min(traj_pts, key=lambda x: abs((int(x["time"][:2]) * 60 + int(x["time"][3:5])) - (int(cur_t[:2]) * 60 + int(cur_t[3:5]))))
+            pred_p, pred_l, pred_h = pt.get("pred"), pt.get("low"), pt.get("high")
+    vwap_info = rolling_forecast.compute_vwap_verified(real_m1) if real_m1 else {"vwap": None}
+    deviation = rolling_forecast.analyze_deviation(
+        actual_price=latest_px, pred_price=pred_p, pred_low=pred_l, pred_high=pred_h,
+        vwap=vwap_info.get("vwap"), support=sup_l, resistance=res_l,
+    )
     return {
         "code": code,
         "trade_date": day,
@@ -617,6 +744,10 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "accuracy_breakdown": breakdown,
         "indicators": ind,
         "gap_stress_100": gap_stress,
+        "real_m1_bars": [{"time": b["time"], "close": b["close"], "high": b["high"], "low": b["low"], "volume": b["volume"]} for b in real_m1],
+        "rolling": rolling,
+        "deviation": deviation,
+        "leaderboard": rolling_forecast.compute_leaderboard(window_days=20),
         "minute_archive": minute_archive.archive_stats(),
         "minute_day_completeness": minute_archive.day_completeness(code, day, now_bj=now),
         "feature_store": feature_store.store_stats(),

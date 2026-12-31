@@ -7,7 +7,40 @@ so every forecast snapshot records an immutable config_version + fingerprint.
 import hashlib
 import json
 
-MODEL_CONFIG_VERSION = "v1.9.3.1-fix-1"
+MODEL_CONFIG_VERSION = "v1.9.4-quant-1"
+
+# Chapter 4 & 5: Rolling intraday forecast & minute archive capacity parameters
+ROLLING_CONFIG = {
+    "horizons_min": (1, 3, 5, 15, 30),
+    "intraday_rolling_horizons": (5, 15, 30),
+    "experimental_horizons": (1, 3),
+    "ewma_lambda": 0.94,
+    "ewma_min_bars": 5,
+    "band_z_80": 1.2816,
+    "interval_alpha": 0.20,
+    "minute_capacity_limit": 25,
+    "min_training_days": 30,
+    "obs_daily_max_default": 0,  # 0 = 不限制有效观察机会数量
+}
+
+# Chapter 2.3: Opportunity alert state escalation hierarchy
+ALERT_STAGE_RANKS = {
+    "approaching": 10,         # 接近买点
+    "pullback_shrink": 20,     # 缩量回踩
+    "stabilized": 30,          # 企稳确认
+    "entry_ready": 40,         # 个股入场条件满足
+    "red_countertrend": 40,    # 红灯逆势机会
+    "volume_breakout": 45,     # 放量突破
+    "breakout_retest": 50,     # 突破回踩确认
+    "add_obs": 60,             # 补仓条件观察
+    "t_obs": 60,               # 做T条件观察
+    "tp_watch": 70,            # 止盈关注
+    "tp_trail": 75,            # 移动止盈
+    "soft_stop": 85,           # 软止损预警
+    "voided": 90,              # 机会失效（永不被冷却拦截）
+    "hard_stop": 95,           # 硬止损预警
+    "net_error": 99,           # 行情异常及网络故障
+}
 
 # Chapter 3.1: Shenwan Hongyuan A-share chart defaults
 CHART_COLORS = {
@@ -127,6 +160,8 @@ def config_snapshot() -> dict:
     """Return full versioned parameter snapshot + deterministic SHA-256 fingerprint."""
     body = {
         "version": MODEL_CONFIG_VERSION,
+        "rolling_config": ROLLING_CONFIG,
+        "alert_stage_ranks": ALERT_STAGE_RANKS,
         "chart_colors": CHART_COLORS,
         "indicator_config": INDICATOR_CONFIG,
         "score_weights": SCORE_WEIGHTS,

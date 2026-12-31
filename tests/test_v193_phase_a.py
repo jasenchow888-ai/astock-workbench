@@ -232,8 +232,8 @@ class V193PhaseAAcceptanceTest(unittest.TestCase):
         self.assertIn("max_same_sector_share_pct", res)
 
     def test_05_late_v1_single_anchor_band_and_version_bump(self):
-        """验证开盘后 V1 显式标迟到修正、单锚点支撑带自动展开、模型配置版本升级为 v1.9.3.1-fix-1。"""
-        self.assertEqual(model_config.MODEL_CONFIG_VERSION, "v1.9.3.1-fix-1")
+        """验证开盘后 V1 显式标迟到修正、单锚点支撑带自动展开、模型配置版本升级为 v1.9.4-quant-1。"""
+        self.assertEqual(model_config.MODEL_CONFIG_VERSION, "v1.9.4-quant-1")
         bars = _synth_bars(110, 10.0, 0.02)
         day = bars[-1]["date"]
         samples = sim_mod.build_historical_samples({"600701": bars}, bars[-2]["date"], max_per_stock=20)
