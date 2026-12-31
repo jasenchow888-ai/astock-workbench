@@ -1647,7 +1647,7 @@ def fetch_intraday_m1_ohlc(
             cl = _parse_optional_float(row[2])
             hi = _parse_optional_float(row[3])
             lo = _parse_optional_float(row[4])
-            vol_h = _parse_optional_float(row[5]) or 0.0
+            vol_h = _parse_optional_float(row[5])
             if None in (o, cl, hi, lo) or lo <= 0 or hi < lo:
                 continue
             bars.append(
@@ -1659,7 +1659,9 @@ def fetch_intraday_m1_ohlc(
                     "close": round(float(cl), 2),
                     "high": round(float(hi), 2),
                     "low": round(float(lo), 2),
-                    "volume": int(round(vol_h * 100.0)),
+                    "volume": int(round(vol_h * 100.0)) if vol_h is not None and vol_h >= 0 else None,
+                    "volume_unit": "shares",
+                    "amount_unit": "yuan",
                 }
             )
         res = {

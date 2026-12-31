@@ -6,6 +6,8 @@ import sys
 import tempfile
 import traceback
 
+from backend.version import APP_VERSION
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 MIRRORS = [
@@ -36,7 +38,7 @@ def install_packages(pkgs: list[str], required: bool = True) -> bool:
 def main():
     os.chdir(BASE_DIR)
     print("========================================================", flush=True)
-    print("  A股一体化选股与盯盘工作台 v1.9.0（浅色个人版）", flush=True)
+    print(f"  A股一体化选股与盯盘工作台 v{APP_VERSION}（量化研究中心）", flush=True)
     print("========================================================", flush=True)
 
     # 1. 必装核心组件：fastapi + uvicorn

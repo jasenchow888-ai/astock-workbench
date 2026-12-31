@@ -306,11 +306,12 @@ def generate(now):
             diffs = [dict(kind="计划对照待核")]
         forecast_v19 = {}
         try:
-            from . import trajectory_engine as te_mod, minute_archive as ma_mod, feature_store as fs_mod
+            from . import trajectory_engine as te_mod, minute_archive as ma_mod, feature_store as fs_mod, rolling_forecast
             forecast_v19 = {
                 "accuracy_breakdown": te_mod.evaluate_accuracy_breakdown(),
                 "minute_archive": ma_mod.archive_stats(),
                 "feature_store": fs_mod.store_stats(),
+                "rolling_daily": rolling_forecast.daily_scorecard(day),
             }
         except Exception:
             forecast_v19 = {"status": "unavailable"}

@@ -1,0 +1,58 @@
+{
+  "yearly": [
+    {
+      "year": 2020,
+      "source": "sina_daily_raw",
+      "bars": 4139,
+      "symbols": 69
+    },
+    {
+      "year": 2021,
+      "source": "sina_daily_raw",
+      "bars": 16714,
+      "symbols": 69
+    },
+    {
+      "year": 2022,
+      "source": "sina_daily_raw",
+      "bars": 16666,
+      "symbols": 69
+    },
+    {
+      "year": 2023,
+      "source": "sina_daily_raw",
+      "bars": 16460,
+      "symbols": 69
+    },
+    {
+      "year": 2024,
+      "source": "sina_daily_raw",
+      "bars": 15904,
+      "symbols": 68
+    },
+    {
+      "year": 2025,
+      "source": "sina_daily_raw",
+      "bars": 15781,
+      "symbols": 65
+    }
+  ],
+  "requests": [
+    {
+      "state": "accepted",
+      "detail": "",
+      "count": 69
+    },
+    {
+      "state": "rejected",
+      "detail": "SourceError",
+      "count": 42
+    }
+  ],
+  "pre_holdout_cross_source": {
+    "overlapping_bars": 20134,
+    "symbols": 69,
+    "ohlc_within_half_cent": 20134,
+    "volume_within_five_hundredths_of_a_lot": 4793
+  }
+}

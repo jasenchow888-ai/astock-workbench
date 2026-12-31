@@ -218,6 +218,24 @@ def _session_bucket_for_time(now_dt: dt.datetime) -> tuple[bool, str, str]:
     return False, "closed", "非交易时段"
 
 
+def _observation_window_for_time(now_dt: dt.datetime) -> tuple[bool, str, str]:
+    """Chapter 2.4 全天时段观察窗口（独立于正式入场窗，绝不冒充正式入场信号，午休与休市严格静默）"""
+    mins = now_dt.hour * 60 + now_dt.minute
+    if 9 * 60 + 15 <= mins < 9 * 60 + 30:
+        return True, "auction_obs", "集合竞价观察(09:15–09:30)"
+    if 9 * 60 + 30 <= mins < 9 * 60 + 55:
+        return True, "morning_guard_obs", "早盘机会观察(09:30–09:55)"
+    if 9 * 60 + 55 <= mins < 11 * 60 + 30:
+        return True, "morning", "上午正常交易时段(09:55–11:30)"
+    if 11 * 60 + 30 <= mins < 13 * 60:
+        return False, "lunch", "午间休市（严禁使用旧行情冒充实时机会）"
+    if 13 * 60 <= mins < 14 * 60 + 50:
+        return True, "afternoon", "下午正常交易时段(13:00–14:50)"
+    if 14 * 60 + 50 <= mins <= 15 * 60:
+        return True, "tail_obs", "尾盘观察与次日候选(14:50–15:00)"
+    return False, "closed", "休市时段"
+
+
 def _hhmm_to_min(hhmm: str) -> int | None:
     try:
         s = str(hhmm or "").strip()
@@ -998,6 +1016,43 @@ def _classify_dispatch_result(raw_res) -> tuple[str, list[str], str]:
             return "platform_accepted", list(raw_res), ""
         return "failed", [], "外部通知通道返回空列表"
     return "failed", [], "外部通知返回格式未知"
+
+
+def _send_window_observation(signal_id, code, name, title, message, price, quote, market, bucket, clock):
+    """Use the existing phone opt-in. The event has already been reserved as observation only."""
+    now = clock()
+    day = now.date().isoformat()
+    discovery = get_settings()
+    cfg = discovery.get("discovery", {})
+    allowed, current_bucket, _ = _observation_window_for_time(now)
+    quote_ok, _ = is_quote_fresh_for_live(quote, now_bj=now, max_stale_seconds=60)
+    if not (allowed and current_bucket == bucket and signal_id.startswith(day + ":")
+            and quote_ok and market.get("level") in {"green", "yellow", "red"}
+            and cfg.get("enabled", True) and cfg.get("push_live_enabled", False)
+            and _enabled_external_channels(discovery) and not is_code_voided_today(day, code)):
+        return "local_only"
+    # Preserve the reservation before transport. No retries after uncertain delivery.
+    from backend.db import get_conn
+    with get_conn() as connection:
+        claimed = connection.execute(
+            """UPDATE opportunity_events SET delivery_status='pending'
+               WHERE signal_id=? AND status='window_obs_local' AND delivery_status='local_only'""",
+            (signal_id,),
+        )
+        if claimed.rowcount != 1:
+            return "already_reserved"
+    try:
+        result = dispatch_external_notification(title, message, return_detail=True)
+        outcome, accepted, _ = _classify_dispatch_result(result)
+    except Exception:
+        outcome, accepted = "unknown", []
+    update_opportunity_delivery(
+        signal_id, status="window_obs_sent" if outcome == "platform_accepted" else "window_obs_local",
+        delivery_status=outcome, payload_patch={"accepted_channels": accepted}, release_cash=True,
+    )
+    event("dynamic", {"platform_accepted": "PLATFORM_ACCEPTED", "unknown": "DELIVERY_UNKNOWN", "failed": "DELIVERY_FAILED"}[outcome],
+          symbol=code, at=now)
+    return outcome
 
 
 _paused_plans = set()
@@ -2008,6 +2063,7 @@ def run_discovery_round(
             backlog_cnt = 0
 
         in_win, _, _ = _session_bucket_for_time(now_dt)
+        in_obs_win, obs_bucket, obs_win_lbl = _observation_window_for_time(now_dt)
         dispatched_results = []
         stage2_checked = 0
         samples = 0
@@ -2018,6 +2074,74 @@ def run_discovery_round(
         if SCANNER_STATE.get("needs_reverify"):
             degrade_reasons.append("恢复后须重新核验行情、分钟、公告与时间窗")
             event("dynamic", "REVERIFY", at=now_dt)
+        # Chapter 2.4: Outside formal window (auction 09:15-09:30, early morning 09:30-09:55, tail 14:50-15:00),
+        # emit non-formal dynamic observation alerts (never consuming formal quota/cash, never during lunch/closed!)
+        if (not in_win) and in_obs_win and (not rate_limited) and coverage_pct >= 85.0 and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
+            obs_targets = stage2_slice[:8] if stage2_slice else tail_v2[:8]
+            for cand in obs_targets:
+                c = cand["code"]
+                if is_code_voided_today(today_str, c):
+                    continue
+                is_red = mkt_live.get("level") == "red"
+                # This path only has a stage-one scan. Time of day is not stabilisation evidence.
+                ev_stage = "pullback_shrink" if cand.get("matched_v1") and obs_bucket != "auction_obs" else "approaching"
+                quote = quotes[c]
+                basis = (
+                    f"V1 回踩区间内，量比 {cand['v_ratio']:.2f}"
+                    if ev_stage == "pullback_shrink" and cand.get("v_ratio") is not None
+                    else "初筛形态匹配，未确认企稳"
+                )
+                obs_sig = f"{today_str}:{c}:{obs_bucket}:{ev_stage}:{uuid.uuid4().hex[:8]}"
+                obs_resv = reserve_opportunity_event(
+                    {
+                        "signal_id": obs_sig,
+                        "trade_date": today_str,
+                        "code": c,
+                        "name": cand.get("name", c),
+                        "strategy_id": cand.get("v1_strategy_id") or "v1_ultrashort",
+                        "source": "dynamic",
+                        "session_bucket": obs_bucket,
+                        "status": "window_obs_local",
+                        "delivery_status": "local_only",
+                        "buy_price": float(cand.get("price") or 0.0),
+                        "reserved_cash": 0.0,
+                        "cash_released": 1,
+                        "market_today_light": mkt_live.get("light", ""),
+                        "stk_quote_time": str(quote.get("time") or ""),
+                        "reason_text": f"{obs_win_lbl} · {basis}（非正式入场）",
+                        "event_stage": ev_stage,
+                        "payload": {
+                            "event_stage": ev_stage,
+                            "formal_allowed": False,
+                            "red_countertrend": is_red,
+                            "observation_window": obs_bucket,
+                            "observation_only": True,
+                        },
+                        "created_at": now_str,
+                    },
+                    consume_quota=False,
+                    check_cash_mutex=False,
+                    observation_mode=True,
+                )
+                if obs_resv.get("ok"):
+                    red_pfx = "【红灯逆势·" if is_red else "【"
+                    name = cand.get("name", c)
+                    price = float(cand.get("price") or 0)
+                    title = f"{red_pfx}{obs_win_lbl}】{name}({c})"
+                    message = (
+                        f"{name}({c}) {price:.2f}元 · 行情 {quote.get('time') or '未知'}。{basis}。"
+                        f"大盘{mkt_live.get('light') or mkt_live.get('level')}，未通过分钟/公告/资金终审，"
+                        "费后盈亏比和仓位待核。仅观察，不占正式额度与资金。"
+                    )
+                    add_alert(c, name, f"obs_{obs_bucket}", title, message, price)
+                    outcome = "local_only"
+                    if now_bj is None and not _SCANNER_STOP_EVENT.is_set() and time.monotonic() < _ROUND_CONTEXT.deadline:
+                        outcome = _send_window_observation(obs_sig, c, name, title, message, price, quote, mkt_live, obs_bucket, now_beijing)
+                    dispatched_results.append(
+                        {"code": c, "ok": True, "status": "window_obs_local", "delivery_status": outcome,
+                         "formal_allowed": False, "observation_window": obs_bucket}
+                    )
+
         if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:
                 c = cand["code"]
@@ -2268,6 +2392,7 @@ def get_scanner_status(trade_date: str | None = None, *, now_bj: dt.datetime | N
         "push_live_enabled": push_live,
         "running": bool(SCANNER_STATE.get("running", False)) and thread_alive,
         "thread_alive": thread_alive,
+        "trade_date": t_date,
         "auto_health": health,
         "auto_health_message": health_msg,
         "session_phase": phase,

@@ -1,0 +1,30 @@
+{
+  "protocol": "v110-daily-pilot-1",
+  "cohort": "cn-mainboard-fixed-prefixes-v1",
+  "manifest_sha256": "5dbb824b2db77641f620db4e9e99eaf3791f5d8fecc1075534e3084d992e9654",
+  "archive_sha256": "6cf7190e312ab3279c650cbdac4d5bc470972372becb49d61b46ad5eb1de4b5f",
+  "code_sha256": "ce3c90de573b7e9543aa9696e0963e6167b95372b3cb3700cda907b9e5ef420d",
+  "opened_utc": "2026-12-31T14:24:59.435477+00:00",
+  "development_sha256": "51ae38b0ffe4ba5291d74c2cc647716c1d56540d78d53d07923b1b11b61e43dd",
+  "dates": {
+    "train": [
+      "2021-01-04",
+      "2025-04-07"
+    ],
+    "calibration": [
+      "2025-04-11",
+      "2025-06-25"
+    ],
+    "test": [
+      "2025-07-01",
+      "2025-12-31"
+    ]
+  },
+  "selected": {
+    "open_1d": "median_trees",
+    "close_1d": "persistence",
+    "close_3d": "persistence",
+    "high_1d": "persistence",
+    "low_1d": "persistence"
+  }
+}

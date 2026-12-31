@@ -5,6 +5,21 @@
  * 2. 盘中分时图（价格蓝线 + 分时均价黄线 VWAP + 0%昨收虚线 + 分钟量柱）
  * 3. 与右侧计算器实时联动的水平价格线（买价 / 软止损 / 硬止损 / 目标止盈 / 支撑 / 压力）
  */
+function layoutPriceTags(lines, yOf, lower, upper, gap = 18) {
+  const capacity = Math.max(0, Math.floor((upper - lower) / gap) + 1);
+  // When the panel is very short, keep the important labels and still draw every line.
+  const labelled = new Set([...lines].sort((a, b) => Number(!!b.bold) - Number(!!a.bold)).slice(0, capacity));
+  const result = lines.map(line => ({...line, y:yOf(line.price), tagY:null, showTag:labelled.has(line)}))
+    .sort((a, b) => a.y - b.y);
+  const tags = result.filter(line => line.showTag);
+  for (let i = 0; i < tags.length; i++) {
+    const min = i ? tags[i - 1].tagY + gap : lower;
+    const max = upper - (tags.length - i - 1) * gap;
+    tags[i].tagY = Math.max(min, Math.min(max, tags[i].y));
+  }
+  return result;
+}
+
 class AStockChart {
   constructor(canvas, hudEl) {
     this.canvas = canvas;
@@ -111,12 +126,18 @@ class AStockChart {
     this.render();
   }
 
-  setKlineData(bars, ma, macd) {
+  setKlineData(bars, ma, macd, preserveViewport = false) {
     this.bars = bars || [];
     this.ma = ma || { ma5: [], ma10: [], ma20: [], ma30: [], ma60: [], vma5: [], vma10: [] };
     this.macd = macd || { dif: [], dea: [], hist: [] };
-    this.visibleCount = Math.min(Math.max(this.bars.length, 24), 76);
-    this.offsetRight = 0;
+    if (!preserveViewport || !this.visibleCount) {
+      this.visibleCount = Math.min(Math.max(this.bars.length, 24), 76);
+      this.offsetRight = 0;
+    } else {
+      this.visibleCount = Math.max(24, Math.min(Math.max(this.bars.length, 24), this.visibleCount));
+      const maxOffset = Math.max(0, this.bars.length - this.visibleCount);
+      this.offsetRight = Math.max(0, Math.min(maxOffset, this.offsetRight));
+    }
     this._resize();
   }
 
@@ -355,18 +376,15 @@ class AStockChart {
       ctx.stroke();
     }
 
-    // Dynamic Horizontal Price Lines (Calculator & Support/Resistance) with label anti-overlap
-    const drawableLines = this.priceLines
-      .filter((pl) => pl.price >= minP && pl.price <= maxP)
-      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: yOf(pl.price) }))
-      .sort((a, b) => a.y - b.y);
-
-    for (let i = 1; i < drawableLines.length; i++) {
-      if (drawableLines[i].tagY - drawableLines[i - 1].tagY < 19) {
-        drawableLines[i].tagY = drawableLines[i - 1].tagY + 19;
-      }
-    }
-
+    // Dynamic Horizontal Price Lines (Calculator & Support/Resistance) with bidirectional anti-overlap
+    // True price line position pl.y NEVER changes; only tagY shifts cleanly with a leader tick!
+    const minTagY = padT + 10;
+    const maxTagY = padT + priceH - 10;
+    const tagGap = 19;
+    const drawableLines = layoutPriceTags(
+      this.priceLines.filter(pl => pl.price >= minP && pl.price <= maxP),
+      yOf, minTagY, maxTagY, tagGap,
+    );
     for (const pl of drawableLines) {
       ctx.save();
       ctx.strokeStyle = pl.color;
@@ -378,11 +396,23 @@ class AStockChart {
       ctx.stroke();
       ctx.restore();
 
+      if (!pl.showTag) continue;
       const tagText = `${pl.label} ${pl.price.toFixed(2)}`;
       ctx.font = "600 10.5px sans-serif";
       const tw = ctx.measureText(tagText).width + 10;
       const tx = padL + plotW - tw - 4;
-      const ty = Math.min(padT + priceH - 10, Math.max(padT + 9, pl.tagY));
+      const ty = Math.min(maxTagY, Math.max(minTagY, pl.tagY));
+      // Leader connector from displaced label back to exact true price line y
+      if (Math.abs(ty - pl.y) > 2) {
+        ctx.save();
+        ctx.strokeStyle = pl.color;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(tx - 6, pl.y);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.fillStyle = pl.color;
       ctx.beginPath();
       ctx.roundRect(tx, ty - 9, tw, 17, 4);
@@ -429,6 +459,7 @@ class AStockChart {
     const ma5 = this.ma.ma5?.[gIdx] ?? "-";
     const ma10 = this.ma.ma10?.[gIdx] ?? "-";
     const ma20 = this.ma.ma20?.[gIdx] ?? "-";
+    const ma30 = this.ma.ma30?.[gIdx] ?? "-";
     const ma60 = this.ma.ma60?.[gIdx] ?? "-";
     const biasTxt = (mv) => {
       if (mv == null || mv === "-" || Number(mv) <= 0) return "";
@@ -442,10 +473,11 @@ class AStockChart {
         <span>高 <b class="num up">${b.high.toFixed(2)}</b></span>
         <span>低 <b class="num down">${b.low.toFixed(2)}</b></span>
         <span>收 <b class="num ${chgCls}">${b.close.toFixed(2)} (${Number(chg) >= 0 ? "+" : ""}${chg}%)</b></span>
-        <span style="color:#f59e0b">MA5:${ma5}</span>
-        <span style="color:#2563eb">MA10:${ma10}</span>
-        <span style="color:#8b5cf6">MA20:${ma20}${biasTxt(ma20)}</span>
-        <span style="color:#10b981">MA60:${ma60}${biasTxt(ma60)}</span>
+        <span style="color:#6b7280">MA5:${ma5}</span>
+        <span style="color:#9333ea">MA10:${ma10}</span>
+        <span style="color:#ca8a04">MA20:${ma20}${biasTxt(ma20)}</span>
+        <span style="color:#1d4ed8">MA30:${ma30}</span>
+        <span style="color:#0284c7">MA60:${ma60}${biasTxt(ma60)}</span>
       `;
     }
   }
@@ -612,15 +644,10 @@ class AStockChart {
     ctx.stroke();
 
     // Overlay calculator reference lines on intraday/5-day chart when in visible price band
-    const intraLines = this.priceLines
-      .filter((pl) => pl.price >= minP && pl.price <= maxP)
-      .map((pl) => ({ ...pl, y: yOf(pl.price), tagY: yOf(pl.price) }))
-      .sort((a, b) => a.y - b.y);
-    for (let i = 1; i < intraLines.length; i++) {
-      if (intraLines[i].tagY - intraLines[i - 1].tagY < 18) {
-        intraLines[i].tagY = intraLines[i - 1].tagY + 18;
-      }
-    }
+    const intraLines = layoutPriceTags(
+      this.priceLines.filter(pl => pl.price >= minP && pl.price <= maxP),
+      yOf, padT + 9, padT + priceH - 9,
+    );
     for (const pl of intraLines) {
       ctx.save();
       ctx.strokeStyle = pl.color;
@@ -632,11 +659,21 @@ class AStockChart {
       ctx.stroke();
       ctx.restore();
 
+      if (!pl.showTag) continue;
       const tagText = `${pl.label} ${pl.price.toFixed(2)}`;
       ctx.font = "600 10px sans-serif";
       const tw = ctx.measureText(tagText).width + 8;
       const tx = padL + plotW - tw - 4;
-      const ty = Math.min(padT + priceH - 9, Math.max(padT + 9, pl.tagY));
+      const ty = pl.tagY;
+      if (Math.abs(ty - pl.y) > 2) {
+        ctx.save();
+        ctx.strokeStyle = pl.color;
+        ctx.beginPath();
+        ctx.moveTo(tx - 6, pl.y);
+        ctx.lineTo(tx, ty);
+        ctx.stroke();
+        ctx.restore();
+      }
       ctx.fillStyle = pl.color;
       ctx.beginPath();
       ctx.roundRect(tx, ty - 8, tw, 16, 4);

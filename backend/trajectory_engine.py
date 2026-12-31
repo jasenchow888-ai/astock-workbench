@@ -403,6 +403,45 @@ def _save_immutable_version(
     return body
 
 
+def describe_frozen_deviation(version: dict, day: str, actual: dict | None, *, vwap=None) -> dict:
+    """Descriptive same-time comparison. No scoring and no retroactive look-ahead."""
+    from backend.rolling_forecast import analyze_deviation
+    unavailable = {"deviated": False, "severity": "none", "factors": [], "reassess_needed": False}
+    if not actual or not actual.get("complete", True):
+        return dict(unavailable, summary="缺少真实已完成分钟数据，偏差待核。")
+    if version.get("run_mode") == "backfill" or version.get("is_backfill"):
+        return dict(unavailable, summary="研究补算不可作为当时预测偏差；不计正式成绩。")
+    created = _parse_bj_dt(version.get("created_at"))
+    observed = _parse_bj_dt(day + "T" + actual["time"][:5] + ":00")
+    if created is None or observed is None or created >= observed:
+        return dict(unavailable, summary="实际分钟不晚于预测冻结时间，禁止事后将其视为预测命中。")
+    points = sorted(version.get("trajectory") or [], key=lambda p:p["time"])
+    t = actual["time"][:5]
+    prior = [p for p in points if p["time"] <= t]
+    later = [p for p in points if p["time"] >= t]
+    if not prior or not later:
+        return dict(unavailable, summary="当前实际时点不在该版本参考路径内，偏差待核。")
+    lo, hi = prior[-1], later[0]
+    def minutes(hhmm):
+        return int(hhmm[:2])*60 + int(hhmm[3:5])
+    # compress the lunch break to the actual trading-minute axis.
+    def axis(hhmm):
+        m = minutes(hhmm)
+        return m - 90 if m >= 13*60 else m
+    span = axis(hi["time"]) - axis(lo["time"])
+    weight = (axis(t) - axis(lo["time"])) / span if span > 0 else 0
+    def interp(key):
+        a,b = lo.get(key),hi.get(key)
+        return None if a is None or b is None else a+(b-a)*weight
+    struct = version.get("structure") or {}
+    result = analyze_deviation(actual_price=float(actual["close"]),pred_price=interp("pred"),
+        pred_low=interp("low"),pred_high=interp("high"),vwap=vwap,
+        support=(struct.get("support_band") or {}).get("low"),
+        resistance=(struct.get("resistance_band") or {}).get("high"))
+    result["summary"] = f"{version.get('version','全天')} · {t} 同时点参考（非新增核验成绩）："+result["summary"]
+    return result
+
+
 def get_versions(code: str, trade_date: str) -> dict[str, dict]:
     code = db.valid_code(code)
     with db.get_conn() as c:

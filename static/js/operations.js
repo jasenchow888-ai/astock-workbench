@@ -7,7 +7,11 @@ const workbenchLog = (() => {
     if (state.page!=="operations") return;
     const m=data.monitor_state||{}, d=data.discovery||{}, s=data.market||{};
     const status = !m.thread_alive?"未运行":m.holding_protection_degraded?"报价失联或不完整":m.holding_count?("最近有效 "+(m.last_valid_at||"未知")):"无巡检样本";
+    const q=data.scheduler?.queue_status;
+    const a=data.scheduler?.last_actions;
     const tiles=[
+      ["分钟与预测",a?`本轮归档 ${a.m1_archived} · 新预测 ${a.rolling_generated} · 核验 ${a.rolling_verified}`:"待命"],
+      ["预测采集队列",q?`活跃 ${q.active_count}/${q.capacity} · 排队 ${q.queued_count}`:"待核"],
       ["本地后端",data.server_time+" · v"+data.version],
       ["指数行情", (s.freshness_label||"未知")+" "+(s.quote_time||s.date||"")],
       ["持仓巡检",status+" · 下次 "+(m.next_at||"待命")],
@@ -31,6 +35,7 @@ const workbenchLog = (() => {
       const r=await api("/api/operations?"+params);
       if(id!==serial)return;
       node("logDate").value=r.day;
+      node("downloadResearch").href="/api/reports/daily/export?day="+r.day;
       node("downloadDiagnostics").href="/api/diagnostics?day="+r.day;
       const s=r.summary,c=s.coverage,f=c.funnel;
       const labels=r.labels;

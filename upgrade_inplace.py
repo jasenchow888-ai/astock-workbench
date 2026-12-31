@@ -1,8 +1,9 @@
-"""Safe in-place upgrade tool (v1.9.3.1, GPT P0-6 hardened).
+"""Safe in-place upgrade tool.
 
 - Uses the EXACT same data-home priority as backend/storage.py:
   ASTOCK_DATA_HOME > <target_dir>/data_home.txt (UTF-8-SIG / GBK) > OS default.
-- Rejects ambiguous dual workbench.db (root AND storage/workbench.db both present).
+- Honors the application's verified binding, including a ledger stored on a different disk.
+- Rejects ambiguous legacy databases when no binding exists.
 - Checks port 127.0.0.1:8765 before upgrading to ensure old server is stopped.
 - Verifies PRAGMA integrity_check on BOTH live DB and backup DB, plus ledger_identity UUID
   and deterministic SHA-256 content hashes of trades, fills, cashflows, forecast_versions,
@@ -23,6 +24,8 @@ import sys
 import zipfile
 from pathlib import Path
 
+from backend.version import APP_VERSION
+
 PROGRAM_ITEMS = (
     "app.py",
     "launch.py",
@@ -31,6 +34,10 @@ PROGRAM_ITEMS = (
     "一键原地升级.bat",
     "启动炒股工作台.bat",
     "使用说明.txt",
+    "README.md",
+    "当前版本_v1.10.0_量化研究中心版.txt",
+    "docs/reports/v110",
+    "docs/reports/v1102",
     "backend",
     "static",
     "research",
@@ -43,6 +50,16 @@ HASHED_TABLES = (
     ("cashflows", "id"),
     ("forecast_versions", "code, trade_date, version"),
     ("forecast_node_checks", "code, trade_date, version, node_time"),
+    ("rolling_predictions", "pred_id"),
+    ("rolling_prediction_audit", "pred_id"),
+    ("minute_bars", "code, trade_date, minute_time, bar_kind"),
+    ("minute_monitor_windows", "code, trade_date"),
+    ("forecast_records", "code, day, version"),
+    ("forecast_outcomes", "code, day, version"),
+    ("watchlist", "code"),
+    ("settings", "key"),
+    ("strategies", "id"),
+    ("ledger_audit", "id"),
 )
 
 
@@ -79,7 +96,16 @@ def _resolve_data_home(target_dir: Path) -> Path:
 
 
 def _locate_active_db(data_home: Path) -> Path:
-    """Locate workbench.db strictly; refuse to guess if both root and storage/ copies exist."""
+    """Follow a verified binding, or resolve unambiguous pre-binding layouts."""
+    from backend.storage import Store
+
+    binding = Store(home=data_home)
+    if any((data_home / name).exists() for name in ("binding.json", "bound", "pending.json", "recover")):
+        if binding.problem:
+            raise ValueError(f"账本绑定未就绪：{binding.problem}")
+        binding.verify()
+        return binding.root.resolve() / "workbench.db"
+
     root_db = data_home / "workbench.db"
     sub_db = data_home / "storage" / "workbench.db"
     has_root = root_db.is_file()
@@ -102,19 +128,22 @@ def _sqlite_safe_backup(src_db: Path, dst_db: Path):
         src.backup(dst)
 
 
-def _table_content_hash(conn: sqlite3.Connection, tbl: str, order_by: str) -> str:
-    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-    order_cols = [c.strip() for c in order_by.split(",") if c.strip() in cols]
-    order_sql = f" ORDER BY {', '.join(order_cols)}" if order_cols else ""
-    h = hashlib.sha256()
-    cur = conn.execute(f"SELECT * FROM {tbl}{order_sql}")
-    for row in cur:
-        h.update(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        h.update(b"\n")
-    return h.hexdigest()
+def _table_content_hash(conn: sqlite3.Connection, tbl: str, order_by: str, columns: list[str]) -> str:
+    available = {r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")')}
+    if not set(columns) <= available:
+        raise RuntimeError(f"表 {tbl} 缺少升级前字段")
+    column_sql = ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
+    order_cols = [name for name in order_by.split(", ") if name in available]
+    # The table and order clause are static release metadata.
+    order_sql = " ORDER BY " + ", ".join(order_cols) if order_cols else ""
+    digest = hashlib.sha256()
+    for row in conn.execute(f'SELECT {column_sql} FROM "{tbl}"{order_sql}'):
+        digest.update(json.dumps(list(row), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
-def _db_stats(db_path: Path) -> dict:
+def _db_stats(db_path: Path, original_columns: dict[str, list[str]] | None = None) -> dict:
     with sqlite3.connect(str(db_path), timeout=15) as c:
         integ = c.execute("PRAGMA integrity_check").fetchone()[0]
         ledger_id = None
@@ -122,14 +151,17 @@ def _db_stats(db_path: Path) -> dict:
             row = c.execute("SELECT id FROM ledger_identity LIMIT 1").fetchone()
             ledger_id = str(row[0]) if row else None
         counts = {}
-        for tbl in ("trades", "watchlist", "fills", "cashflows", "forecast_versions", "forecast_node_checks"):
-            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
-                counts[tbl] = int(c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
         hashes = {}
+        columns = {}
         for tbl, order_by in HASHED_TABLES:
-            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (tbl,)).fetchone():
-                hashes[tbl] = _table_content_hash(c, tbl, order_by)
-        return {"integrity": integ, "ledger_id": ledger_id, "counts": counts, "hashes": hashes}
+            names = [r[1] for r in c.execute(f'PRAGMA table_info("{tbl}")')]
+            if not names:
+                continue
+            columns[tbl] = names
+            counts[tbl] = c.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
+            projection = names if original_columns is None else original_columns.get(tbl, names)
+            hashes[tbl] = _table_content_hash(c, tbl, order_by, projection)
+        return {"integrity": integ, "ledger_id": ledger_id, "counts": counts, "hashes": hashes, "columns": columns}
 
 
 def _preserve_failed_state(db_path: Path, data_home: Path, preserve_dir: Path) -> Path:
@@ -170,11 +202,23 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
     if not (target_dir / "app.py").is_file():
         raise ValueError(f"目标目录 {target_dir} 中未找到旧版 app.py，拒绝盲目覆盖")
 
-    data_home = _resolve_data_home(target_dir)
-    db_path = _locate_active_db(data_home)
+    from backend.storage import Store
 
-    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup_root = data_home / "backups" / f"pre-v1931-{stamp}"
+    data_home = _resolve_data_home(target_dir)
+    if not data_home.is_dir():
+        raise ValueError("未找到原账本的配置目录，请核对旧安装目录和启动时使用的数据路径")
+    guard = Store(home=data_home, base=target_dir)
+    guard.acquire()
+    try:
+        db_path = _locate_active_db(data_home)
+        return _apply_upgrade(src_dir, target_dir, data_home, db_path)
+    finally:
+        guard.lock.close()
+
+
+def _apply_upgrade(src_dir: Path, target_dir: Path, data_home: Path, db_path: Path) -> dict:
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup_root = data_home / "backups" / f"pre-v{APP_VERSION}-{stamp}"
     db_backup = backup_root / "workbench.db"
     prog_backup = backup_root / "program-old.zip"
 
@@ -185,7 +229,8 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
     _sqlite_safe_backup(db_path, db_backup)
     # P0-6: Verify backup DB integrity & fingerprint BEFORE touching any program file!
     backup_check = _db_stats(db_backup)
-    if backup_check["integrity"] != "ok" or backup_check["hashes"] != before["hashes"]:
+    if (backup_check["integrity"] != "ok" or backup_check["ledger_id"] != before["ledger_id"]
+        or backup_check["counts"] != before["counts"] or backup_check["hashes"] != before["hashes"]):
         raise RuntimeError("备份数据库完整性或内容哈希校验失败，已中止升级")
 
     _zip_program_backup(target_dir, prog_backup)
@@ -197,6 +242,7 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
             shutil.copytree(lp, backup_root / "telemetry_snapshot", dirs_exist_ok=True)
             break
 
+    new_files = []
     try:
         for name in PROGRAM_ITEMS:
             src_item = src_dir / name
@@ -204,21 +250,26 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
             if not src_item.exists():
                 continue
             if src_item.is_file():
+                if not dst_item.exists():
+                    new_files.append(dst_item)
                 shutil.copy2(src_item, dst_item)
             elif src_item.is_dir():
+                new_files.extend(dst_item / p.relative_to(src_item) for p in src_item.rglob("*")
+                                 if p.is_file() and not (dst_item / p.relative_to(src_item)).exists())
                 shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
 
-        # Ensure additive v1.9.3.1 tables/columns/indexes without modifying ANY existing rows
+        # Ensure additive v1.9.4 tables/columns/indexes without modifying ANY existing rows
         if str(target_dir) not in sys.path:
             sys.path.insert(0, str(target_dir))
         with sqlite3.connect(str(db_path), timeout=15) as c:
-            from backend import feature_store, minute_archive, trajectory_engine, trade_plan
+            from backend import feature_store, minute_archive, trajectory_engine, trade_plan, rolling_forecast
             feature_store.ensure_schema(c)
             minute_archive.ensure_schema(c)
             trajectory_engine.ensure_schema(c)
             trade_plan.ensure_schema(c)
+            rolling_forecast.ensure_schema(c)
 
-        after = _db_stats(db_path)
+        after = _db_stats(db_path, before["columns"])
         if after["integrity"] != "ok":
             raise RuntimeError(f"升级后数据库完整性异常: {after['integrity']}")
         if before["ledger_id"] and after["ledger_id"] != before["ledger_id"]:
@@ -243,11 +294,13 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
     except Exception as exc:
         # P0-6: Program-first rollback; if DB was compromised or mutated, FIRST preserve
         # current DB + WAL/SHM + logs into failed_state_preserved before restoring db_backup!
+        for added in new_files:
+            added.unlink(missing_ok=True)
         with zipfile.ZipFile(prog_backup, "r") as zf:
             zf.extractall(target_dir)
         need_db_restore = False
         try:
-            post_err = _db_stats(db_path)
+            post_err = _db_stats(db_path, before["columns"])
             if (
                 post_err["integrity"] != "ok"
                 or (before["ledger_id"] and post_err["ledger_id"] != before["ledger_id"])
@@ -267,12 +320,23 @@ def upgrade_inplace(src_dir: Path, target_dir: Path, *, check_port: bool = False
 def main():
     src = Path(__file__).resolve().parent
     if len(sys.argv) >= 2:
-        target = Path(sys.argv[1])
+        raw = sys.argv[1]
     else:
-        raw = input("请输入现有旧版程序安装目录（例如 D:\\ai自动化\\炒股\\astock-workbench-1.8.2）：").strip().strip('"')
-        target = Path(raw)
-    print(f"开始原地安全升级：{target} <- {src}")
-    res = upgrade_inplace(src, target, check_port=True)
+        print(f"新版来源目录：{src}")
+        raw = input("请输入平时启动工作台的旧程序目录（该目录有启动炒股工作台.bat）：")
+    raw = raw.strip().strip('"')
+    if not raw:
+        print("升级已取消。")
+        return 2
+    target = Path(raw)
+    if not target.is_absolute():
+        print("升级已停止，请输入旧程序的完整路径。")
+        return 2
+    try:
+        res = upgrade_inplace(src, target, check_port=True)
+    except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+        print(f"升级已停止：{exc}")
+        return 1
     print("✅ 升级并校验成功（完整性 + 账本 ID + 历史内容 SHA-256 全部一致）！")
     print(f"   程序目录：{res['target_dir']}")
     print(f"   永久数据目录：{res['data_home']}")
@@ -280,8 +344,9 @@ def main():
     print(f"   账本唯一 ID：{res.get('ledger_id') or '未初始化'}")
     print(f"   自动备份位置（含上午日志与预测冻结快照）：{res['backup_dir']}")
     print(f"   账本与预测记录核对：{res['after']['counts']}")
-    input("按回车键退出，之后可直接用原快捷方式启动...")
+    print("请使用原快捷方式启动，打开左侧「量化研究中心」。")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

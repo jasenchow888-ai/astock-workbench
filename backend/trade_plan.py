@@ -1,5 +1,6 @@
 """Read-only assessment. Only scanner final audit can produce a live entry."""
 
+from datetime import datetime
 import hashlib
 from statistics import fmean
 from . import db, ledger, quotes, market_data as md, strategies as st
@@ -149,10 +150,9 @@ def _is_expired(expires_raw, now):
         if ts.tzinfo is not None:
             ts = ts.astimezone(md.BJ_TZ).replace(tzinfo=None)
         cur = now.astimezone(md.BJ_TZ).replace(tzinfo=None) if getattr(now, "tzinfo", None) else now
-        return cur > ts
-    except Exception:
-        norm = str(expires_raw).replace("T", " ")[:19]
-        return bool(norm) and now.strftime("%Y-%m-%d %H:%M:%S") > norm
+        return cur >= ts
+    except (ValueError, TypeError):
+        return True
 
 
 def watch_changed(code, frozen):

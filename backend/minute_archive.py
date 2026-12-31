@@ -5,10 +5,12 @@ Strictly distinguishes true minute OHLC bars ('minute_ohlc') from polled quote s
 to safely revise prior incomplete bars with revision notes, and computes per-(code, date) completeness.
 """
 
+import datetime as dt
 from math import isfinite
 from statistics import fmean
 
 from . import db, ledger
+from .market_data import BJ_TZ, parse_quote_timestamp_bj
 
 _SCHEMA_SQL = (
     """CREATE TABLE IF NOT EXISTS minute_bars (
@@ -45,11 +47,20 @@ _SCHEMA_SQL = (
 
 
 def _ensure_columns(conn):
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(minute_bars)").fetchall()}
-    if "revised" not in cols:
-        conn.execute("ALTER TABLE minute_bars ADD COLUMN revised INTEGER NOT NULL DEFAULT 0")
-    if "revision_note" not in cols:
-        conn.execute("ALTER TABLE minute_bars ADD COLUMN revision_note TEXT NOT NULL DEFAULT ''")
+    additions = {
+        "revised": "INTEGER NOT NULL DEFAULT 0",
+        "revision_note": "TEXT NOT NULL DEFAULT ''",
+        "volume_unit": "TEXT",
+        "amount_unit": "TEXT",
+    }
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(minute_bars)")}
+    if additions.keys() <= cols:
+        return
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(minute_bars)")}
+    for name in additions.keys() - cols:
+        conn.execute(f"ALTER TABLE minute_bars ADD COLUMN {name} {additions[name]}")
 
 
 def ensure_schema(conn=None):
@@ -65,11 +76,13 @@ def ensure_schema(conn=None):
 
 
 def _is_valid_trading_minute(hhmm: str) -> bool:
-    if len(hhmm) != 5 or hhmm[2] != ":":
+    if len(hhmm) != 5 or hhmm[2] != ":" or not (hhmm[:2] + hhmm[3:]).isdigit():
         return False
     try:
         h, m = int(hhmm[:2]), int(hhmm[3:5])
     except ValueError:
+        return False
+    if m > 59:
         return False
     mins = h * 60 + m
     return (9 * 60 + 30 <= mins <= 11 * 60 + 30) or (13 * 60 <= mins <= 15 * 60)
@@ -97,6 +110,7 @@ def derive_amount_from_cumulative(rows: list[dict], trade_date: str) -> list[dic
     out: list[dict] = []
     prev_cum: float | None = None
     prev_t = ""
+    prev_source = None
     for r in rows or []:
         item = dict(r)
         r_date = str(item.get("date") or item.get("trade_date") or trade_date)[:10]
@@ -107,7 +121,10 @@ def derive_amount_from_cumulative(rows: list[dict], trade_date: str) -> list[dic
                 if prev_cum is None:
                     if mt in ("09:30", "09:31"):
                         item["amount"] = round(cum, 2)
-                elif cum >= prev_cum:
+                elif (cum >= prev_cum and prev_source == item.get("source")
+                      and mt in _TRADING_MINUTES_240 and prev_t in _TRADING_MINUTES_240
+                      and _TRADING_MINUTES_240.index(mt) - _TRADING_MINUTES_240.index(prev_t) == 1
+                      and not (prev_t == "11:30" and mt == "13:01")):
                     item["amount"] = round(cum - prev_cum, 2)
                 prev_cum = cum
                 prev_t = mt
@@ -117,6 +134,7 @@ def derive_amount_from_cumulative(rows: list[dict], trade_date: str) -> list[dic
         elif cum is not None and r_date == trade_date and _is_valid_trading_minute(mt):
             prev_cum = cum
             prev_t = mt
+        prev_source = item.get("source")
         out.append(item)
     return out
 
@@ -190,6 +208,7 @@ def archive_bars(
     *,
     source: str = "tencent_m1",
     bar_kind: str = "minute_ohlc",
+    as_of: dt.datetime | None = None,
 ) -> dict:
     """Persist real minute bars or quote snapshots with OHLC & trading-time validation.
 
@@ -212,7 +231,13 @@ def archive_bars(
         ensure_schema(c)
         for r in norm_rows:
             mt = str(r.get("time") or r.get("minute_time") or "")[:5]
-            if not _is_valid_trading_minute(mt):
+            stamp = r.get("source_time") or r.get("ts")
+            source_dt = parse_quote_timestamp_bj(str(stamp)) if stamp and len(str(stamp)) >= 12 else None
+            if (not _is_valid_trading_minute(mt)
+                or any(r.get(key) not in (None, "", trade_date) for key in ("date", "trade_date"))
+                or (source_dt is not None and source_dt.date().isoformat() != trade_date)
+                or (as_of is not None and f"{trade_date} {mt}:00" > as_of.astimezone(BJ_TZ).strftime("%Y-%m-%d %H:%M:%S"))
+                or r.get("is_demo") or r.get("suspended")):
                 rejected += 1
                 continue
             if bar_kind == "minute_ohlc":
@@ -245,6 +270,11 @@ def archive_bars(
 
             vol_v = _opt_nonneg_num(r.get("volume"))
             amt_v = _opt_nonneg_num(r.get("amount"))
+            volume_unit = r.get("volume_unit") or ("shares" if source == "tencent_m1" else None)
+            amount_unit = r.get("amount_unit") or ("yuan" if source == "tencent_m1" and amt_v is not None else None)
+            if volume_unit not in {"shares", "lots", None} or amount_unit not in {"yuan", None}:
+                rejected += 1
+                continue
 
             existing = c.execute(
                 "SELECT complete FROM minute_bars WHERE code=? AND trade_date=? AND minute_time=? AND bar_kind=?",
@@ -254,12 +284,12 @@ def archive_bars(
                 c.execute(
                     """INSERT INTO minute_bars
                        (code, trade_date, minute_time, bar_kind, open, high, low, close, volume, amount,
-                        source, source_time, complete, revised, revision_note)
-                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,'')""",
+                        source, source_time, complete, revised, revision_note, volume_unit, amount_unit)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,'',?,?)""",
                     (
                         code, trade_date, mt, bar_kind, o_v, h_v, l_v, cl_v,
                         vol_v, amt_v,
-                        source, str(r.get("source_time") or r.get("time") or ""), complete_flag,
+                        source, str(r.get("source_time") or r.get("time") or ""), complete_flag, volume_unit, amount_unit,
                     ),
                 )
                 inserted += 1
@@ -268,12 +298,12 @@ def archive_bars(
                 c.execute(
                     """UPDATE minute_bars
                        SET open=?, high=?, low=?, close=?, volume=?, amount=?, source=?, source_time=?,
-                           complete=1, revised=1, revision_note=?, saved_at=CURRENT_TIMESTAMP
+                           complete=1, revised=1, revision_note=?, volume_unit=?, amount_unit=?, saved_at=CURRENT_TIMESTAMP
                        WHERE code=? AND trade_date=? AND minute_time=? AND bar_kind=?""",
                     (
                         o_v, h_v, l_v, cl_v, vol_v, amt_v,
                         source, str(r.get("source_time") or r.get("time") or ""),
-                        f"已用完整分钟K线({source})修订未完成记录",
+                        f"已用完整分钟K线({source})修订未完成记录", volume_unit, amount_unit,
                         code, trade_date, mt, bar_kind,
                     ),
                 )
@@ -293,7 +323,7 @@ def get_bars(code: str, trade_date: str, bar_kind: str = "minute_ohlc") -> list[
     with db.get_conn() as c:
         ensure_schema(c)
         rows = c.execute(
-            """SELECT minute_time, open, high, low, close, volume, amount, source, source_time, complete, revised, revision_note
+            """SELECT minute_time, open, high, low, close, volume, amount, source, source_time, complete, revised, revision_note, volume_unit, amount_unit
                FROM minute_bars
                WHERE code=? AND trade_date=? AND bar_kind=?
                ORDER BY minute_time ASC""",
@@ -304,6 +334,9 @@ def get_bars(code: str, trade_date: str, bar_kind: str = "minute_ohlc") -> list[
             time=r[0], open=r[1], high=r[2], low=r[3], close=r[4],
             volume=r[5], amount=r[6], source=r[7], source_time=r[8],
             complete=bool(r[9]), revised=bool(r[10]), revision_note=r[11],
+            volume_unit=r[12] or ("shares" if r[7] == "tencent_m1" else None),
+            amount_unit=r[13] or ("yuan" if r[7] == "tencent_m1" and r[6] is not None else None),
+            trade_date=trade_date, bar_kind=bar_kind,
         )
         for r in rows
     ]
@@ -346,13 +379,39 @@ def _compress_intervals(times: list[str]) -> list[str]:
     return ranges
 
 
-def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
-    """Strictly aggregate completed 1m OHLC bars into 3/5/15/30m bars (never interpolates missing minutes or amounts)."""
-    if period_min not in (3, 5, 15, 30):
-        raise ValueError("仅支持从真实 1 分钟聚合 3/5/15/30 分钟 K 线")
-    bars_1m = {b["time"]: b for b in get_bars(code, trade_date, "minute_ohlc") if b["complete"]}
+def aggregate_bars(
+    code: str, trade_date: str, period_min: int, *, eligible_minutes: set[str] | None = None,
+) -> list[dict]:
+    """Strictly aggregate completed 1m OHLC bars into 1/3/5/15/30/60m bars (never interpolates missing minutes or amounts)."""
+    if period_min not in (1, 3, 5, 15, 30, 60):
+        raise ValueError("仅支持从真实 1 分钟聚合 1/3/5/15/30/60 分钟 K 线")
+    bars_1m = {b["time"]: b for b in get_bars(code, trade_date, "minute_ohlc") if b["complete"] and (eligible_minutes is None or b["time"] in eligible_minutes)}
     if not bars_1m:
         return []
+    if period_min == 1:
+        return [
+            {
+                "time": t,
+                "start_time": t,
+                "end_time": t,
+                "open": bars_1m[t]["open"],
+                "high": bars_1m[t]["high"],
+                "low": bars_1m[t]["low"],
+                "close": bars_1m[t]["close"],
+                "volume": bars_1m[t]["volume"],
+                "amount": bars_1m[t]["amount"],
+                "source": bars_1m[t]["source"],
+                "volume_unit": bars_1m[t].get("volume_unit"),
+                "amount_unit": bars_1m[t].get("amount_unit"),
+                "volume_complete": bars_1m[t]["volume"] is not None,
+                "amount_complete": bars_1m[t]["amount"] is not None,
+                "bars_count": 1,
+                "expected_bars": 1,
+                "complete": True,
+            }
+            for t in _TRADING_MINUTES_240
+            if t in bars_1m
+        ]
     out: list[dict] = []
     # Morning session: 120 mins (09:31..11:30), Afternoon session: 120 mins (13:01..15:00)
     sessions = (_TRADING_MINUTES_240[:120], _TRADING_MINUTES_240[120:])
@@ -365,8 +424,11 @@ def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
             is_full = len(present) == len(win)
             amts = [b["amount"] for b in present if b.get("amount") is not None]
             vols = [b["volume"] for b in present if b.get("volume") is not None]
-            amt_complete = len(amts) == len(present)
-            vol_complete = len(vols) == len(present)
+            sources = {b["source"] for b in present}
+            volume_units = {b.get("volume_unit") for b in present}
+            amount_units = {b.get("amount_unit") for b in present}
+            amt_complete = len(amts) == len(present) and len(amount_units) == 1
+            vol_complete = len(vols) == len(present) and len(volume_units) == 1
             out.append(
                 {
                     "time": win[-1],
@@ -379,6 +441,9 @@ def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
                     "volume": sum(int(v) for v in vols) if vol_complete else None,
                     "amount": round(sum(float(a) for a in amts), 2) if amt_complete else None,
                     "volume_complete": vol_complete,
+                    "source": next(iter(sources)) if len(sources) == 1 else "mixed",
+                    "volume_unit": next(iter(volume_units)) if vol_complete else None,
+                    "amount_unit": next(iter(amount_units)) if amt_complete else None,
                     "amount_complete": amt_complete,
                     "bars_count": len(present),
                     "expected_bars": len(win),
@@ -386,6 +451,48 @@ def aggregate_bars(code: str, trade_date: str, period_min: int) -> list[dict]:
                 }
             )
     return out
+
+
+def prioritize_minute_targets(
+    holdings: list[str],
+    stars: list[str],
+    active_view: list[str],
+    dynamic_cands: list[str],
+    *,
+    capacity: int = 25,
+) -> dict:
+    """Chapter 3.2: Priority queue for real 1m archiving under free-source capacity limits.
+    Returns active targets + explicitly queued/overflow codes with reason (never silently pretends all are live!).
+    """
+    cap = max(1, int(capacity))
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tier, group in (
+        ("holding", holdings or []),
+        ("star", stars or []),
+        ("viewing", active_view or []),
+        ("dynamic", dynamic_cands or []),
+    ):
+        for raw in group:
+            c = str(raw or "").strip().zfill(6)
+            if len(c) == 6 and c.isdigit() and c not in seen:
+                seen.add(c)
+                ordered.append((c, tier))
+    active = ordered[:cap]
+    queued = ordered[cap:]
+    return {
+        "capacity": cap,
+        "active_codes": [c for c, _ in active],
+        "active_tiers": {c: t for c, t in active},
+        "queued_codes": [c for c, _ in queued],
+        "queued_count": len(queued),
+        "capacity_limited": len(queued) > 0,
+        "status_note": (
+            f"已达免费分钟源容量上限({cap}只)，另有 {len(queued)} 只在排队降级等待（持仓/星标优先）"
+            if queued
+            else f"分钟采集容量充裕（{len(active)}/{cap} 只）"
+        ),
+    }
 
 
 def day_completeness(
@@ -425,6 +532,7 @@ def day_completeness(
     bars = get_bars(code, trade_date, "minute_ohlc")
     complete_set = {b["time"] for b in bars if b["complete"]}
     complete_n = len(complete_set)
+    regular_complete_n = len(complete_set.intersection(_TRADING_MINUTES_240))
     incomplete_n = len(bars) - complete_n
     missing_all = [t for t in _TRADING_MINUTES_240 if t not in complete_set]
     expected_win = (
@@ -460,9 +568,11 @@ def day_completeness(
         "future_bars_excluded": future_excluded,
         "complete_bars": complete_n,
         "incomplete_bars": incomplete_n,
-        "missing_bars": max(0, 240 - complete_n),
-        "completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
-        "full_day_completeness_pct": round(100.0 * min(240, complete_n) / 240.0, 1),
+        "regular_complete_bars": regular_complete_n,
+        "extra_complete_bars": complete_n - regular_complete_n,
+        "missing_bars": 240 - regular_complete_n,
+        "completeness_pct": round(100.0 * regular_complete_n / 240.0, 1),
+        "full_day_completeness_pct": round(100.0 * regular_complete_n / 240.0, 1),
         "expected_window": f"{st_hhmm}~{effective_end}" if expected_win else "尚未开始",
         "expected_bars": len(expected_win),
         "expected_complete_bars": exp_complete,

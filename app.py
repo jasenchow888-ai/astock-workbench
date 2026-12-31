@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import webbrowser
+from pathlib import Path
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Query, Request
@@ -98,10 +99,20 @@ from backend.strategies import (
     run_strategy_scan,
 )
 from backend.telemetry import get_daily_telemetry_summary, record_lifecycle_event
+from backend.version import APP_VERSION
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title="A股一体化选股与盯盘工作台", version="1.9.3.1")
+RESEARCH_REPORT_DIR = Path(BASE_DIR) / "docs" / "reports" / "v110"
+RESEARCH_REPORTS = {
+    "development": "development.json",
+    "final": "final.json",
+    "receipt": "final-opened.json",
+    "report": "PHASE1.md",
+}
+READ_ONLY_RESEARCH_PREFIX = "/api/quant-research/"
+
+app = FastAPI(title="A股一体化选股与盯盘工作台", version=APP_VERSION)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -116,7 +127,7 @@ async def _no_store_api_cache(request: Request, call_next):
                 return JSONResponse({"detail":"禁止跨站请求"}, 403)
         token = operations.correlation_id.set(uuid.uuid4().hex)
         request.state.correlation = operations.correlation_id.get()
-        if path not in ("/api/healthz","/api/live-status") and not path.startswith("/api/storage") and (not TEST or store.lock):
+        if path not in ("/api/healthz","/api/live-status") and not path.startswith(("/api/storage", READ_ONLY_RESEARCH_PREFIX)) and (not TEST or store.lock):
             if store.active:
                 try:
                     await asyncio.to_thread(store.verify)
@@ -168,7 +179,7 @@ def _on_startup():
     operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
-        record_lifecycle_event("startup", detail="AStockWorkbench v1.9.3.1 started")
+        record_lifecycle_event("startup", detail=f"AStockWorkbench v{app.version} started")
     except Exception:
         pass
 
@@ -211,6 +222,16 @@ def _on_shutdown():
 @app.get("/")
 def serve_index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html" if store.active else "recovery.html"))
+
+
+@app.get(READ_ONLY_RESEARCH_PREFIX + "{artifact}")
+def api_quant_research(artifact: str):
+    filename = RESEARCH_REPORTS.get(artifact)
+    if filename is None or not (path := RESEARCH_REPORT_DIR / filename).is_file():
+        raise HTTPException(404, "研究结果文件未找到")
+    if artifact == "report":
+        return FileResponse(path, filename="v1.10.0-研究验收报告.md", media_type="text/markdown")
+    return FileResponse(path, media_type="application/json")
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -300,7 +321,7 @@ def api_overview():
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
     return {
-        "version": "1.9.3.1",
+        "version": app.version,
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
         "market": market_display(market,now_bj),
         "account": settings["account"],
@@ -388,12 +409,14 @@ async def api_live_status():
 
 def _read_status():
     """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
+    from backend import forecast_scheduler
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
-        "version": "1.9.3.1",
+        "version": app.version,
         "instance":_instance,
         "report":dict(review.state),
+        "scheduler": forecast_scheduler.get_scheduler_status(with_stats=False),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
         "market": market_display(market,now_bj),
         "monitor_state": get_monitor_state(),
@@ -590,15 +613,132 @@ def _load_similarity_corpus(as_of_day: str, target_code: str, sector: str = "") 
             stock_map[c] = bars
     return sim_mod.build_historical_samples(stock_map, as_of_day, max_per_stock=20)
 
+@app.get("/api/stocks/{code}/minute-bars")
+def api_stock_minute_bars(code: str, period: str = "5m", trade_date: str = ""):
+    """Chapter 3.1: Real 1/3/5/15/30/60m K-lines strictly aggregated from completed 1m OHLC bars (zero fabrication)."""
+    from backend import minute_archive, market_data as md_mod, forecast_scheduler, rolling_forecast
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    pm_map = {"1m": 1, "3m": 3, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
+    p_min = pm_map.get(str(period or "5m").lower())
+    if not p_min:
+        raise HTTPException(400, "period 必须为 1m/3m/5m/15m/30m/60m")
+    now = now_beijing()
+    day = trade_date or str(now.date())
+    forecast_scheduler.register_active_view_code(code)
+
+    # Views register interest; the bounded scheduler owns network acquisition.
+    ready = rolling_forecast.completed_minute_bars(
+        minute_archive.get_bars(code, day, "minute_ohlc"), day, now,
+    )
+    last_ready = ready[-1]["time"] if ready else ""
+    agg = minute_archive.aggregate_bars(code, day, p_min, eligible_minutes={b["time"] for b in ready})
+    bars_out = [
+        {
+            "date": f"{day[5:]} {b['time']}",
+            "time": b["time"],
+            "open": b["open"],
+            "high": b["high"],
+            "low": b["low"],
+            "close": b["close"],
+            "volume": b["volume"],
+            "amount": b["amount"],
+            "source": b["source"],
+            "volume_unit": b["volume_unit"],
+            "amount_unit": b["amount_unit"],
+            "complete": b["complete"],
+            "amount_complete": b["amount_complete"],
+            "bars_count": b["bars_count"],
+            "expected_bars": b["expected_bars"],
+        }
+        for b in agg if b["complete"] and b["end_time"] <= last_ready
+    ]
+    return {
+        "code": code,
+        "trade_date": day,
+        "period": period,
+        "period_min": p_min,
+        "bars": bars_out,
+        "m1_complete_count": len(ready),
+        "completeness": minute_archive.day_completeness(code, day, now_bj=now),
+        "unavailable_reason": "" if bars_out else f"{day} 暂无真实已完成 1 分钟行情数据，无法聚合 {period} K线（禁止插值伪造）",
+    }
+
+
+@app.get("/api/v19/leaderboard")
+def api_v19_leaderboard(window_days: int = 20, code: str = ""):
+    from backend import rolling_forecast, trajectory_engine as traj_mod
+    c_clean = db.valid_code(code) if code else None
+    wd = None if int(window_days or 0) <= 0 else int(window_days)
+    lb = rolling_forecast.cached_leaderboard(window_days=wd, code=c_clean)
+    lb["daily_breakdown"] = traj_mod.evaluate_accuracy_breakdown(code=c_clean)
+    return lb
+
+
+@app.post("/api/stocks/{code}/rolling-forecast/run")
+def api_run_rolling_forecast(code: str, payload: dict | None = Body(default=None)):
+    """On-demand causal 1/3/5/15/30m rolling forecast + verification for any searched stock."""
+    from backend import rolling_forecast, minute_archive, market_data as md_mod, forecast_scheduler
+    try:
+        code = db.valid_code(code)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    body = payload or {}
+    now = now_beijing()
+    day = str(body.get("trade_date") or now.date())
+    research = body.get("research") is True
+    if day != str(now.date()) and not research:
+        raise HTTPException(400, "历史补算须显式选择研究模式")
+    if research:
+        cutoff_time = body.get("as_of")
+        try:
+            now = dt.datetime.fromisoformat(f"{day} {cutoff_time}").replace(tzinfo=md_mod.BJ_TZ)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "研究补算需要有效的 as_of（HH:MM:SS）")
+        if now > now_beijing():
+            raise HTTPException(400, "禁止使用未来时间补算")
+    else:
+        forecast_scheduler.register_active_view_code(code)
+    if not research and day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
+        try:
+            raw = md_mod.fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="domestic", cache_ttl=15.0)
+            m1_list = raw.get("bars", []) if isinstance(raw, dict) and raw.get("is_live", True) else []
+            comp_bars = rolling_forecast.completed_minute_bars(m1_list, day, now_beijing())
+            if comp_bars:
+                minute_archive.archive_bars(code, day, comp_bars, source="tencent_m1", bar_kind="minute_ohlc")
+        except Exception:
+            pass
+    m1_bars = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
+    if not m1_bars:
+        return {"ok": False, "reason": "当日暂无真实已完成 1 分钟行情，暂无法生成盘中滚动预测", "summary": rolling_forecast.get_stock_rolling_summary(code, day)}
+    ver_res = {"verified": 0} if research else rolling_forecast.verify_pending_predictions(code, day, m1_bars, now_bj=now)
+    gen_res = rolling_forecast.generate_rolling_forecasts(
+        code, day, m1_bars, now_bj=now if research else now_beijing(), run_mode="research" if research else "live",
+        families=tuple(rolling_forecast.rolling_models.MODELS), clock_fn=now_beijing,
+    )
+    return {
+        "ok": True,
+        "verified": ver_res["verified"],
+        "generated": len(gen_res),
+        "run_mode": "research" if research else "live",
+        "reason": "" if gen_res else "无新增：已生成、数据过期或目标时间已到",
+        "summary": rolling_forecast.get_stock_rolling_summary(code, day),
+    }
+
+
 @app.get("/api/stocks/{code}/trajectory")
 def api_stock_trajectory(code: str, trade_date: str = ""):
-    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, feature_store, forecast_scheduler, market_data as md_mod
+    from backend import indicators as ind_mod, trajectory_engine as traj_mod, minute_archive, feature_store, forecast_scheduler, market_data as md_mod, rolling_forecast
     try:
         code = db.valid_code(code)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     now = now_beijing()
     day = trade_date or str(now.date())
+    from backend.strategies import get_market_session_info
+    forecast_scheduler.register_active_view_code(code)
     versions = traj_mod.get_versions(code, day)
     checks = traj_mod.get_node_checks(code, day)
     acc = traj_mod.evaluate_accuracy(code=code)
@@ -607,9 +747,24 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
     ind = ind_mod.compute_all(bars) if bars else {}
     last_close = float(bars[-1]["close"]) if bars else 0.0
     gap_stress = traj_mod.gap_stress_test(last_close, 100) if last_close > 0 else []
+    real_m1 = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
+    rolling = rolling_forecast.get_stock_rolling_summary(code, day)
+    # Compare each frozen version only with actual minutes that occurred AFTER issuance.
+    # A same-time interpolated reference is descriptive, not an extra scored node.
+    deviations = {}
+    latest_px = float(real_m1[-1]["close"]) if real_m1 else None
+    vwap_info = rolling_forecast.compute_vwap_verified(real_m1) if real_m1 else {"vwap": None}
+    for vk, version in versions.items():
+        deviations[vk] = traj_mod.describe_frozen_deviation(
+            version, day, real_m1[-1] if real_m1 else None, vwap=vwap_info.get("vwap")
+        )
+    deviation = deviations.get("V2") or deviations.get("V1") or deviations.get("V0") or rolling_forecast.analyze_deviation(
+        actual_price=latest_px, pred_price=None, pred_low=None, pred_high=None
+    )
     return {
         "code": code,
         "trade_date": day,
+        "market_session": get_market_session_info(now),
         "is_demo": bool(is_demo),
         "versions": versions,
         "node_checks": checks,
@@ -617,6 +772,11 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "accuracy_breakdown": breakdown,
         "indicators": ind,
         "gap_stress_100": gap_stress,
+        "real_m1_bars": [{"time": b["time"], "close": b["close"], "high": b["high"], "low": b["low"], "volume": b["volume"]} for b in real_m1],
+        "rolling": rolling,
+        "deviation": deviation,
+        "deviation_by_version": deviations,
+        "leaderboard": rolling_forecast.cached_leaderboard(window_days=20),
         "minute_archive": minute_archive.archive_stats(),
         "minute_day_completeness": minute_archive.day_completeness(code, day, now_bj=now),
         "feature_store": feature_store.store_stats(),
@@ -755,6 +915,42 @@ def api_export_trajectory(code: str, trade_date: str = ""):
 def close_review(day:str=""):
     return review.daily(day or str(now_beijing().date()))
 
+@app.get("/api/reports/daily/export")
+def export_research_review(day: str = ""):
+    from backend import rolling_forecast
+    from fastapi.responses import PlainTextResponse
+
+    try:
+        report_date = dt.date.fromisoformat(day or str(now_beijing().date())).isoformat()
+    except ValueError:
+        raise HTTPException(400, "交易日格式无效")
+    rows = rolling_forecast.daily_scorecard(report_date)
+    lines = [
+        f"# 研究评分复盘 {report_date}",
+        "",
+        "滚动区间为未校准研究参考。预测评分和交易盈亏分别核算。",
+        "",
+        "| 模型 | 分钟 | 样本 | 已核验 | 价格 MAE | 基准 MAE | 区间命中 | 缺路径 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in rows:
+        def score(key, decimals=4):
+            value = row[key]
+            return f"{value:.{decimals}f}" if value is not None else "待核"
+
+        label = rolling_forecast.rolling_models.LABELS.get(row["model_family"], "其他研究模型")
+        lines.append(
+            f"| {label} | {row['horizon_min']} | {row['total']} | {row['verified']} | "
+            f"{score('mae')} | {score('baseline_mae')} | {score('coverage', 3)} | {row['path_missing']} |"
+        )
+    if not rows:
+        lines.extend(["", "该日无可核验的实时研究样本。"])
+    return PlainTextResponse(
+        "\n".join(lines) + "\n",
+        headers={"Content-Disposition": f'attachment; filename="research-{report_date}.md"'},
+    )
+
+
 @app.post("/api/trade-plans/{code}/evaluate")
 def evaluate_preview(code:str):
     try:
@@ -780,11 +976,67 @@ def plan_history(code:str, as_of:str=""):
 def portfolio_snapshot():
     return portfolio_risk.snapshot()
 
+@app.get("/api/portfolio/trade-replay")
+def portfolio_trade_replay(account_type:str="real", limit:int=100):
+    from backend import trade_replay
+    try:
+        return trade_replay.review(account_type=account_type,limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+    except sqlite3.OperationalError:
+        raise HTTPException(503,"本地复盘数据暂不可用，请核对账本与分钟归档")
+
 @app.post("/api/portfolio/add-preview")
 def add_preview(payload:dict):
     try:
         return portfolio_risk.add_preview(payload["code"], payload["shares"], payload["price"], payload.get("hard_stop"))
     except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/portfolio/add-scenarios")
+def add_scenarios(payload:dict):
+    try:
+        qtys = payload.get("quantities") or [100, 200, 300]
+        return portfolio_risk.add_scenarios_preview(payload["code"], payload["price"], payload.get("hard_stop"), quantities=tuple(int(x) for x in qtys))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.get("/api/portfolio/holding-outlook/{code}")
+def holding_outlook(code: str, account_type: str = "real"):
+    from backend import holding_observations
+    try:
+        c6 = db.valid_code(code)
+        q_map = fetch_realtime_quotes([c6]) if not TEST else {}
+        return holding_observations.holding_conditional_outlook(c6, quote=q_map.get(c6), account_type=account_type)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.get("/api/v1-research/signal-state/{code}")
+def v1_research_signal_state(code: str):
+    from backend import market_data, minute_archive, v1_research_chain as v1r
+    try:
+        c6 = db.valid_code(code)
+        raw_bars = market_data.load_stock_bars(c6)
+        bars = raw_bars[0] if isinstance(raw_bars, tuple) else raw_bars
+        now_dt = dt.datetime.now(market_data.BJ_TZ)
+        day = now_dt.date().isoformat()
+        m1_bars = minute_archive.get_bars(c6, day)
+        q = (fetch_realtime_quotes([c6]) if not TEST else {}).get(c6)
+        mkt = get_shared_market_state() or {}
+        feat = v1r.compute_v1_5d_low_features(bars, today_quote=q, m1_bars=m1_bars)
+        w = next((x for x in db.list_watchlist() if x["code"] == c6), {})
+        sig = v1r.evaluate_signal_state_machine(
+            feat,
+            m1_bars,
+            hard_stop=w.get("hard_stop_price"),
+            target_price=w.get("target_price"),
+            open_price=(q or {}).get("open"),
+            prev_close=(q or {}).get("prev_close"),
+            market_level=str(mkt.get("level") or "unknown"),
+            now_bj=now_dt,
+        )
+        return {"code": c6, "features": feat, "signal_state": sig}
+    except ValueError as exc:
         raise HTTPException(400, str(exc))
 
 @app.post("/api/portfolio/exit-preview")
@@ -1194,12 +1446,14 @@ def api_monitor_status():
 
 @app.post("/api/monitor/start")
 def api_monitor_start():
-    return start_monitor()
+    start_monitor()
+    return get_monitor_state()
 
 
 @app.post("/api/monitor/stop")
 def api_monitor_stop():
-    return stop_monitor()
+    stop_monitor()
+    return get_monitor_state()
 
 
 @app.post("/api/monitor/check-now")

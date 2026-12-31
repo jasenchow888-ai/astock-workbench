@@ -14,7 +14,8 @@ from pathlib import Path
 correlation_id = ContextVar("correlation_id", default=None)
 
 from . import db
-from .storage import TEST, VERSION, store
+from .storage import TEST, store
+from .version import APP_VERSION
 from .market_data import now_beijing
 
 LABELS = {
@@ -187,7 +188,7 @@ def event(
         else "info",
         symbol if re.fullmatch("[0-9]{6}", str(symbol)) else "",
         elapsed,
-        VERSION,
+        APP_VERSION,
         correlation or correlation_id.get() or uuid.uuid4().hex,
     )
     try:
