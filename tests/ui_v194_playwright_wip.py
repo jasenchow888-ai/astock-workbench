@@ -135,10 +135,11 @@ def main():
         now_bj=dt.datetime(y, mo, dd, 9, 10, 0, tzinfo=BJ_TZ),
         market_level="yellow",
     )
+    # A V1 arriving after 09:30 must retain the observation without error metrics.
     trajectory_engine.generate_v1(
         "603088", day, m1_bars[0]["open"], rows, samples,
-        created_at=f"{day} 09:26:00",
-        now_bj=dt.datetime(y, mo, dd, 9, 26, 0, tzinfo=BJ_TZ),
+        created_at=f"{day} 09:31:00",
+        now_bj=dt.datetime(y, mo, dd, 9, 31, 0, tzinfo=BJ_TZ),
         quote_verified=True,
     )
     for t_str, bar_idx in [("09:30", 0), ("09:45", 14), ("10:15", 44)]:
@@ -148,6 +149,13 @@ def main():
                 actual_price=m1_bars[bar_idx]["close"],
                 source_time=f"{day} {t_str}:00",
             )
+
+    excluded = next(
+        c for c in trajectory_engine.get_node_checks("603088", day, "V1")
+        if c["node_time"] == "09:30"
+    )
+    assert excluded["status"] == "excluded"
+    assert excluded["actual_price"] > 0 and excluded["error"] is None and excluded["rel_error_pct"] is None
 
     # Generate rolling predictions at 09:50 & 10:25 and verify 09:50 causally
     ob = {"bids": [{"vol": 2100}, {"vol": 1600}], "asks": [{"vol": 1200}, {"vol": 1100}]}
@@ -255,6 +263,13 @@ def main():
             body_txt = page.locator("#trajectoryBody").inner_text()
             raise AssertionError(f"Forecast canvas failed: {canvas_info}\npage_errors={errors}\nconsole_errors={console_errors}\ntrajectoryBody={body_txt[:400]}")
 
+        page.get_by_role("button", name="V1 ✓", exact=True).click()
+        canvas = page.locator("#forecastCanvas")
+        canvas.hover(position={"x": 57, "y": 45})
+        assert "不参与评分" in page.locator("#forecastHud").inner_text()
+        assert "实际" in page.locator("#forecastHud").inner_text()
+        assert "误差" not in page.locator("#forecastHud").inner_text()
+
         ss1 = ART_DIR / "v194_ui_chart_forecast_canvas.png"
         page.screenshot(path=str(ss1), full_page=True)
 
@@ -282,6 +297,9 @@ def main():
         assert page.locator("#dockPaneVerify").is_visible(), "Tab 3 Verify/Leaderboard pane not visible"
         verify_text = page.locator("#dockPaneVerify").inner_text()
         assert "区间命中" in verify_text or "区间偏离" in verify_text, verify_text[:600]
+        excluded_row = page.locator("#dockPaneVerify tr").filter(has_text="V1 · 09:30")
+        assert "不参与评分" in excluded_row.inner_text()
+        assert "0.00%" not in excluded_row.inner_text()
         assert "模型排行榜" in verify_text, f"Leaderboard missing: {verify_text[:300]}"
 
         ss2 = ART_DIR / "v194_ui_leaderboard_verify.png"
@@ -328,7 +346,9 @@ def main():
         assert len(tags) == 6 and any(tag[1] for tag in tags)
         assert all(b[0] - a[0] >= 18 for a,b in zip(tags,tags[1:]))
         assert any(abs(tag[0]-tag[2]) > 2 for tag in tags)
+        page.evaluate("document.getElementById('s_obs_daily_max_alerts').value = ''")
         page.locator("#nav-settings").click()
+        page.wait_for_function("document.getElementById('s_obs_daily_max_alerts').value === '0'")
         preset = page.locator("#s_obs_daily_max_preset")
         preset.select_option("10")
         assert page.locator("#s_obs_daily_max_alerts").input_value() == "10"

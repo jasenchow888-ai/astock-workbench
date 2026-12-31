@@ -8,6 +8,9 @@
  * - 1/3/5/15/30 分钟滚动短周期预测虚线 (#db2777)
  * - 半透明参考波动带 + 支撑/压力水平线 + 当前时间分界线 + 节点命中/偏离标记 + 悬停精确误差 HUD
  */
+const formatForecastNumber = (value, places = 2) =>
+  Number.isFinite(value) ? value.toFixed(places) : "—";
+
 class ForecastCanvasChart {
   constructor(canvas, hudEl) {
     this.canvas = canvas;
@@ -349,13 +352,13 @@ class ForecastCanvasChart {
 
     // 3) Verified node hit/miss markers
     const markers = !isShort
-      ? checks.filter((c) => c.version === this.activeVer && c.actual_price > 0)
+      ? checks.filter((c) => c.version === this.activeVer && c.status === "verified" && !c.excluded_known && c.actual_price > 0)
       : rollingHist.filter((r) => Number(r.horizon_min) === parseInt(this.horizon, 10) && r.status === "verified" && r.actual_price > 0);
     for (const mk of markers) {
       const tStr = mk.node_time || mk.target_time;
       const x = xOfFrac(this._timeToFrac(tStr));
       const y = yOf(mk.actual_price);
-      const isHit = mk.hit != null ? !!mk.hit : !!mk.in_band;
+      const isHit = !isShort ? !!mk.in_interval : !!mk.in_band;
       ctx.save();
       ctx.fillStyle = isHit ? "#16a34a" : "#dc2626";
       ctx.beginPath();
@@ -405,19 +408,20 @@ class ForecastCanvasChart {
         const pt = primaryV.trajectory.reduce((best, cur) =>
           Math.abs(this._timeToFrac(cur.time) - frac) < Math.abs(this._timeToFrac(best.time) - frac) ? cur : best
         );
-        const realMatch = realM1.length
-          ? realM1.reduce((best, cur) =>
-              Math.abs(this._timeToFrac(cur.time) - this._timeToFrac(pt.time)) <
-              Math.abs(this._timeToFrac(best.time) - this._timeToFrac(pt.time))
-                ? cur
-                : best
-            )
-          : null;
-        const nearReal = realMatch && Math.abs(this._timeToFrac(realMatch.time) - this._timeToFrac(pt.time)) <= 0.015 ? realMatch : null;
-        const errTxt = nearReal
-          ? `｜实际 <b>${nearReal.close.toFixed(2)}</b>｜误差 <b>${(nearReal.close - pt.pred >= 0 ? "+" : "")}${(nearReal.close - pt.pred).toFixed(2)}</b> (${(((nearReal.close - pt.pred) / nearReal.close) * 100).toFixed(2)}%)`
-          : "｜实际 待发生/待核验";
-        hoverInfo = `<b>${pt.time}</b> (${this.activeVer} · ${primaryV.config_version || "v1.9.4"})｜预测中位 <b>${pt.pred.toFixed(2)}</b>（参考区间 ${pt.low.toFixed(2)}~${pt.high.toFixed(2)}）${errTxt}`;
+        const check = checks.find(c => c.version === primaryV.version && c.node_time === pt.time);
+        const point = realM1.find(b => b.time === pt.time);
+        const actual = check?.actual_price ?? point?.close;
+        let errTxt = "｜实际 待发生/待核验";
+        if (Number.isFinite(actual) && actual > 0) {
+          errTxt = `｜实际 <b>${formatForecastNumber(actual)}</b>`;
+          if (check?.status === "verified" && !check.excluded_known && Number.isFinite(check.error)) {
+            const relative = Number.isFinite(check.rel_error_pct) ? ` (${formatForecastNumber(check.rel_error_pct)}%)` : "";
+            errTxt += `｜误差 <b>${formatForecastNumber(check.error)}</b>${relative}`;
+          } else {
+            errTxt += check?.excluded_known || check?.status === "excluded" ? "｜不参与评分" : "｜误差待核";
+          }
+        }
+        hoverInfo = `<b>${pt.time}</b> (${this.activeVer} · ${primaryV.config_version || "v1.9.4"})｜预测中位 <b>${formatForecastNumber(pt.pred)}</b>（参考区间 ${formatForecastNumber(pt.low)}~${formatForecastNumber(pt.high)}）${errTxt}`;
       } else if (isShort) {
         const hInt = parseInt(this.horizon, 10);
         const rList = rollingHist.filter((r) => Number(r.horizon_min) === hInt && !r.is_cross_session);
@@ -425,8 +429,8 @@ class ForecastCanvasChart {
           const r = rList.reduce((best, cur) =>
             Math.abs(this._timeToFrac(cur.target_time) - frac) < Math.abs(this._timeToFrac(best.target_time) - frac) ? cur : best
           );
-          const actTxt = r.actual_price > 0
-            ? `｜实际 <b>${Number(r.actual_price).toFixed(2)}</b>｜误差 ${Number(r.abs_error).toFixed(2)} (${(Number(r.rel_error) * 100).toFixed(2)}%) · ${r.in_band ? "✅落入区间" : "⚠️超出区间"}`
+          const actTxt = r.status === "verified" && Number.isFinite(r.abs_error) && r.actual_price > 0
+            ? `｜实际 <b>${formatForecastNumber(r.actual_price)}</b>｜误差 ${formatForecastNumber(r.abs_error)}${Number.isFinite(r.rel_error) ? ` (${formatForecastNumber(r.rel_error * 100)}%)` : ""} · ${r.in_band ? "✅落入区间" : "⚠️超出区间"}`
             : "｜状态 待核验";
           hoverInfo = `发出 <b>${r.data_cutoff_time}</b> → 目标 <b>${r.target_time}</b> (${hInt}分 · ${r.credibility_status})｜预测 <b>${Number(r.pred_price).toFixed(2)}</b>（${Number(r.pred_low).toFixed(2)}~${Number(r.pred_high).toFixed(2)}）${actTxt}`;
         }
