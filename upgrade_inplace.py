@@ -37,6 +37,7 @@ PROGRAM_ITEMS = (
     "README.md",
     "当前版本_v1.10.0_量化研究中心版.txt",
     "docs/reports/v110",
+    "docs/reports/v1102",
     "backend",
     "static",
     "research",

@@ -178,12 +178,24 @@ def evaluate(rows,family,model,band,coverage):
     mae=day_mean(forecasts,lambda p,y,r,l,h:abs(p-y))
     base=day_mean(forecasts,lambda p,y,r,l,h:abs(r-y))
     alpha=1-coverage
+    abs_errs=sorted(abs(p-y) for _,p,y,_,_,_ in forecasts)
+    def _q(arr, q):
+        if not arr:
+            return None
+        idx=min(len(arr)-1, max(0, math.ceil(len(arr)*q)-1))
+        return round(arr[idx], 6)
     def direction(price,ref):
         return 1 if round(price-ref,2)>.0 else -1 if round(price-ref,2)<.0 else 0
-    return dict(model=family,samples=len(forecasts),days=len({r[0] for r in forecasts}),
+    return dict(model=family,lifecycle_status="baseline" if family=="persistence" else "candidate",
+                samples=len(forecasts),days=len({r[0] for r in forecasts}),
                 mae=mae,baseline_mae=base,skill=None if base<=1e-12 else 1-mae/base,
                 rmse=math.sqrt(day_mean(forecasts,lambda p,y,r,l,h:(p-y)**2)),
+                rel_mae_pct=day_mean(forecasts,lambda p,y,r,l,h:100.0*abs(p-y)/max(0.01,r)),
+                p50_abs_err=_q(abs_errs, 0.50),
+                p90_abs_err=_q(abs_errs, 0.90),
+                p95_abs_err=_q(abs_errs, 0.95),
                 hit_yuan={str(t):day_mean(forecasts,lambda p,y,r,l,h:float(abs(p-y)<=t+1e-9)) for t in THRESHOLDS},
+                hit_rel_05pct=day_mean(forecasts,lambda p,y,r,l,h:float(abs(p-y)/max(0.01,r)<=0.005+1e-12)),
                 direction_accuracy=day_mean(forecasts,lambda p,y,r,l,h:float(direction(p,r)==direction(y,r))),
                 coverage=day_mean(forecasts,lambda p,y,r,l,h:float(l<=y<=h)),
                 width=day_mean(forecasts,lambda p,y,r,l,h:h-l),
@@ -191,8 +203,27 @@ def evaluate(rows,family,model,band,coverage):
                 target_coverage=coverage,residual_quantile=band)
 
 
-def study(sessions,rejected=(),*,train_end=None,cal_end=None):
+def evaluate_barrier_path(bars, upper_level, lower_level):
+    """P1-A #5: Causal first-hit barrier order on completed 1m bars.
+    If upper and lower are both touched in the same 1m bar, NEVER guess order -> `both_same_bar_unknown`.
+    """
+    if not bars or upper_level is None or lower_level is None or upper_level <= lower_level:
+        return {"outcome": "invalid_or_missing", "touch_time": None}
+    for b in bars:
+        hit_u = float(b["high"]) >= float(upper_level) - 1e-9
+        hit_l = float(b["low"]) <= float(lower_level) + 1e-9
+        if hit_u and hit_l:
+            return {"outcome": "both_same_bar_unknown", "touch_time": b.get("time")}
+        if hit_u:
+            return {"outcome": "hit_upper_first", "touch_time": b.get("time")}
+        if hit_l:
+            return {"outcome": "hit_lower_first", "touch_time": b.get("time")}
+    return {"outcome": "neither", "touch_time": None}
+
+
+def study(sessions,rejected=(),*,train_end=None,cal_end=None,include_60m=False):
     dates=sorted({d for d,c in sessions})
+    horizons=HORIZONS+(60,) if include_60m else HORIZONS
     result={"protocol":PROTOCOL,"research_only":True,"status":"data_insufficient",
             "source":SOURCE,"dates":len(dates),"symbols":len({c for d,c in sessions}),
             "accepted_stock_days":len(sessions),"rejected_stock_days":len(rejected),
@@ -216,7 +247,7 @@ def study(sessions,rejected=(),*,train_end=None,cal_end=None):
     if len(train)<MIN_TRAIN or len(cal)<MIN_CAL or len(test)<MIN_TEST:
         return result
     result["status"]="retrospective_holdout"
-    for h in HORIZONS:
+    for h in horizons:
         rows=list(sample_rows(sessions,h))
         # Fixed shared cases, all three rules must be defined before label use.
         rows=[r for r in rows if all(v is not None for v in r[6].values())]
@@ -239,6 +270,125 @@ def study(sessions,rejected=(),*,train_end=None,cal_end=None):
     return result
 
 
+def stream_partitioned_study(conn, start, end, codes, *, batch_size=25, train_end=None, cal_end=None, include_60m=False):
+    """P1-A #2: Streaming/partitioned reproducible study for large multi-stock / multi-year archives.
+
+    Reads fixed code-batches cleanly without hitting the 1200 stock-day single-batch memory cap,
+    enforces identical date splits across all batches, and combines date-grouped forecasts on the exact
+    shared test dates (never averaging mismatched sample sets).
+    """
+    codes_clean = sorted(set(str(c).zfill(6) for c in codes if str(c).strip()))
+    if not codes_clean:
+        raise ValueError("必须提供至少 1 只股票代码")
+    batch_size = max(1, min(25, int(batch_size)))
+    horizons = HORIZONS + (60,) if include_60m else HORIZONS
+
+    # Pass 1: discover valid dates across all batches (streaming one code-batch at a time)
+    all_dates: set[str] = set()
+    total_accepted = 0
+    total_rejected = 0
+    accepted_codes: set[str] = set()
+    digest = hashlib.sha256()
+
+    def _iter_batches():
+        for i in range(0, len(codes_clean), batch_size):
+            yield codes_clean[i : i + batch_size]
+
+    def _read_batch_unlimited(batch_codes):
+        sql = """SELECT code,trade_date,minute_time,open,high,low,close,complete,source,bar_kind
+                 FROM minute_bars WHERE bar_kind='minute_ohlc' AND trade_date BETWEEN ? AND ?
+                 AND code IN (""" + ",".join("?" for _ in batch_codes) + ") ORDER BY trade_date,code,minute_time"
+        cur = conn.execute(sql, [start, end, *batch_codes])
+        val, rej = {}, []
+        for key, records in groupby(cur, key=lambda r: (r["trade_date"], r["code"])):
+            reg = [dict(r) for r in records if r["minute_time"] in MINUTE_SET]
+            acc = validate_day(reg, key[0])
+            if acc is None:
+                rej.append(key)
+            else:
+                val[key] = acc
+        return val, rej
+
+    for b_codes in _iter_batches():
+        val, rej = _read_batch_unlimited(b_codes)
+        total_accepted += len(val)
+        total_rejected += len(rej)
+        for (d, c), rows in sorted(val.items()):
+            all_dates.add(d)
+            accepted_codes.add(c)
+            digest.update(json.dumps([d, c, [(r["time"], r["open"], r["high"], r["low"], r["close"]) for r in rows]], separators=(",", ":")).encode())
+
+    dates = sorted(all_dates)
+    out = {
+        "protocol": PROTOCOL,
+        "streaming_partitioned": True,
+        "batch_size": batch_size,
+        "batches": math.ceil(len(codes_clean) / batch_size),
+        "research_only": True,
+        "status": "data_insufficient",
+        "source": SOURCE,
+        "dates": len(dates),
+        "symbols": len(accepted_codes),
+        "accepted_stock_days": total_accepted,
+        "rejected_stock_days": total_rejected,
+        "date_range": [dates[0], dates[-1]] if dates else [],
+        "horizons": {},
+        "requirements": {"train_days": MIN_TRAIN, "calibration_days": MIN_CAL, "test_days": MIN_TEST},
+        "archive_sha256": digest.hexdigest(),
+        "note": "流式分批复核（同日期分割、同样本基准对齐），仅作研究对照，非自动实盘准入。",
+    }
+    if (train_end is None) != (cal_end is None):
+        raise ValueError("训练与校准截止日期必须同时指定")
+    if len(dates) < MIN_TRAIN + MIN_CAL + MIN_TEST:
+        return out
+    if train_end is None:
+        ntrain = max(MIN_TRAIN, int(0.6 * len(dates)))
+        ncal = max(MIN_CAL, int(0.2 * len(dates)))
+        ntrain = min(ntrain, len(dates) - ncal - MIN_TEST)
+        train_end, cal_end = dates[ntrain - 1], dates[ntrain + ncal - 1]
+    train_d = [d for d in dates if d <= train_end]
+    cal_d = [d for d in dates if train_end < d <= cal_end]
+    test_d = [d for d in dates if d > cal_end]
+    out["split"] = {k: [v[0], v[-1], len(v)] if v else [] for k, v in (("train", train_d), ("calibration", cal_d), ("test", test_d))}
+    if len(train_d) < MIN_TRAIN or len(cal_d) < MIN_CAL or len(test_d) < MIN_TEST:
+        return out
+
+    # Pass 2: stream feature rows per horizon (only compact tuples retained, raw 240-bar sessions freed per batch!)
+    out["status"] = "retrospective_holdout"
+    for h in horizons:
+        train_rows, cal_rows, test_rows = [], [], []
+        for b_codes in _iter_batches():
+            val, _ = _read_batch_unlimited(b_codes)
+            for r in sample_rows(val, h):
+                if not all(v is not None for v in r[6].values()):
+                    continue
+                if r[0] <= train_end:
+                    train_rows.append(r)
+                elif r[0] <= cal_end:
+                    cal_rows.append(r)
+                else:
+                    test_rows.append(r)
+        if any(len({r[0] for r in rs}) < m for rs, m in ((train_rows, MIN_TRAIN), (cal_rows, MIN_CAL), (test_rows, MIN_TEST))):
+            out["horizons"][str(h)] = {"status": "data_insufficient", "results": []}
+            continue
+        model = fit_ridge(train_rows)
+        metrics = []
+        for f in FAMILIES:
+            for cov in (0.8, 0.9):
+                band = calibrate(cal_rows, f, model, cov)
+                sc = evaluate(test_rows, f, model, band, cov)
+                if sc is not None:
+                    metrics.append(sc)
+        out["horizons"][str(h)] = {
+            "status": "research",
+            "results": metrics,
+            "train_samples": len(train_rows),
+            "calibration_samples": len(cal_rows),
+            "test_samples": len(test_rows),
+        }
+    return out
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database",required=True,type=Path,help="本机量化分钟库或经授权的只读账本备份")
@@ -247,11 +397,14 @@ def main():
     parser.add_argument("--end",required=True)
     parser.add_argument("--train-end")
     parser.add_argument("--cal-end")
-    parser.add_argument("--codes",required=True,help="预先固定股票代码，逗号分隔，最多25只")
+    parser.add_argument("--codes",required=True,help="预先固定股票代码，逗号分隔（单批最多25只，加 --streaming 支持分批大样本）")
+    parser.add_argument("--streaming",action="store_true",help="启用流式分批评估以突破 1200 股票日内存上限")
+    parser.add_argument("--batch-size",type=int,default=25,help="流式分批每批股票数(1-25)")
+    parser.add_argument("--include-60m",action="store_true",help="包含可选 60 分钟研究周期")
     args=parser.parse_args()
-    codes=sorted(set(args.codes.split(",")))
-    if not 1<=len(codes)<=25 or any(len(c)!=6 or not c.isdigit() for c in codes):
-        parser.error("必须指定 1–25 只六位股票代码")
+    codes=sorted(set(c.strip() for c in args.codes.split(",") if c.strip()))
+    if not codes or (not args.streaming and len(codes)>25) or any(len(c)!=6 or not c.isdigit() for c in codes):
+        parser.error("必须指定有效六位股票代码（非流式单批最多 25 只，更多股票请加 --streaming）")
     for d in (args.start,args.end,args.train_end,args.cal_end):
         if d is not None:
             dt.date.fromisoformat(d)
@@ -262,13 +415,17 @@ def main():
     with sqlite3.connect(args.database.resolve().as_uri()+"?mode=ro",uri=True) as conn:
         conn.row_factory=sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        sessions,rejected=read_sessions(conn,args.start,args.end,codes)
-    result=study(sessions,rejected,train_end=args.train_end,cal_end=args.cal_end)
-    # Fingerprint actual accepted data and source code, not just row counts.
-    digest=hashlib.sha256()
-    for (day,code),rows in sorted(sessions.items()):
-        digest.update(json.dumps([day,code,[(r["time"],r["open"],r["high"],r["low"],r["close"]) for r in rows]],separators=(",",":")).encode())
-    result["archive_sha256"]=digest.hexdigest()
+        if args.streaming:
+            result=stream_partitioned_study(conn,args.start,args.end,codes,batch_size=args.batch_size,
+                                            train_end=args.train_end,cal_end=args.cal_end,include_60m=args.include_60m)
+            rejected=[]
+        else:
+            sessions,rejected=read_sessions(conn,args.start,args.end,codes)
+            result=study(sessions,rejected,train_end=args.train_end,cal_end=args.cal_end,include_60m=args.include_60m)
+            digest=hashlib.sha256()
+            for (day,code),rows in sorted(sessions.items()):
+                digest.update(json.dumps([day,code,[(r["time"],r["open"],r["high"],r["low"],r["close"]) for r in rows]],separators=(",",":")).encode())
+            result["archive_sha256"]=digest.hexdigest()
     result["code_sha256"]=hashlib.sha256(b"".join(Path(__file__).with_name(p).read_bytes() for p in ("minute_study.py","rolling_models.py","model_config.py"))).hexdigest()
     result["requested_codes"]=codes
     result["requested_dates"]=[args.start,args.end]

@@ -234,6 +234,55 @@ def add_preview(code, shares, price, hard_stop=None, day=None):
     )
 
 
+def add_scenarios_preview(code, price, hard_stop=None, quantities=(100, 200, 300), day=None):
+    """P0-C: Read-only multi-scenario comparison (0 baseline vs +100/+200/+300 or custom shares).
+
+    Never mutates ledger, never loosens any existing lot's hard stop, never treats lower avg cost as approval.
+    """
+    code = db.valid_code(code)
+    day = day or ledger.now_beijing().date().isoformat()
+    scenarios = []
+    baseline = None
+    for q in quantities:
+        try:
+            res = add_preview(code, int(q), price, hard_stop=hard_stop, day=day)
+            if baseline is None:
+                baseline = res["before"]
+            scenarios.append({
+                "add_shares": int(q),
+                "ok": True,
+                "constraints_passed": res["constraints_passed"],
+                "after_total": res["after"]["total"],
+                "after_diluted": res["after"]["diluted"],
+                "after_breakeven": res["after"]["breakeven"],
+                "after_locked": res["after"]["locked"],
+                "after_risk": res["after"]["risk"],
+                "incremental_risk": res["incremental_risk"],
+                "spent": res["spent"],
+                "buy_fee": res["buy_fee"],
+                "cash_after": res["after"]["cash_after"],
+                "reasons": res["reasons"],
+            })
+        except Exception as exc:
+            scenarios.append({
+                "add_shares": int(q),
+                "ok": False,
+                "constraints_passed": False,
+                "reasons": [str(exc)],
+            })
+    return {
+        "code": code,
+        "day": day,
+        "price": price,
+        "hard_stop": hard_stop,
+        "baseline_no_add": baseline,
+        "scenarios": scenarios,
+        "executable": False,
+        "observation_only": True,
+        "note": "多情景只读对照（0股基线 vs +100/+200/+300股）；各原批次硬保护绝不放宽，新增股当日T+1锁定，不构成加仓建议。",
+    }
+
+
 def exit_preview(code, qty=None, day=None):
     code = db.valid_code(code)
     day = day or ledger.now_beijing().date().isoformat()

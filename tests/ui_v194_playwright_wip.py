@@ -282,7 +282,7 @@ def main():
             assert len(reply.value.json()["bars"]) == count, period
             page.wait_for_function(f"state.chartPeriod === '{period}' && state.chart.bars.length === {count}")
         with page.expect_response(lambda response: "/rolling-forecast/run" in response.url) as generated:
-            page.get_by_role("button", name="更新 1/3/5/15/30分滚动预测").click()
+            page.get_by_role("button", name="更新滚动预测").click()
         assert generated.value.json()["generated"] == 15
         page.wait_for_function("document.querySelector('#trajectoryBody').innerText.includes('15 条短周期预测')")
 

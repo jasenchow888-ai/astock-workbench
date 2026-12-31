@@ -634,13 +634,33 @@ def list_strategies() -> list:
                     "updated_at": rd["updated_at"],
                 }
             )
+        if not any(x["id"] == "v1_5d_low_research" for x in out):
+            out.append(_virtual_v1_5d_strategy())
         return out
+
+
+def _virtual_v1_5d_strategy() -> dict:
+    from .v1_research_chain import DEFAULT_V1_5D_PARAMS, V1_5D_RESEARCH_ID
+    return {
+        "id": V1_5D_RESEARCH_ID,
+        "name": "V1 五日低点回踩研究（对照变体）",
+        "tag": "研究对照 · 非正式策略",
+        "author": "v1.10.2 研究变体",
+        "summary": "基于前5个完整交易日低点 L5、MA5/10/20 三日斜率、ATRP/RSI 与四层透明漏斗的研究对照变体；保留官方 V1 不变，不自动放宽正式风控。",
+        "is_builtin": True,
+        "research_only": True,
+        "engine_type": V1_5D_RESEARCH_ID,
+        "params": dict(DEFAULT_V1_5D_PARAMS),
+        "updated_at": "",
+    }
 
 
 def get_strategy(strategy_id: str) -> dict | None:
     with get_conn() as conn:
         r = conn.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
         if not r:
+            if strategy_id == "v1_5d_low_research":
+                return _virtual_v1_5d_strategy()
             return None
         rd = dict(r)
         return {

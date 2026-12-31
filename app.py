@@ -993,6 +993,52 @@ def add_preview(payload:dict):
     except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(400, str(exc))
 
+@app.post("/api/portfolio/add-scenarios")
+def add_scenarios(payload:dict):
+    try:
+        qtys = payload.get("quantities") or [100, 200, 300]
+        return portfolio_risk.add_scenarios_preview(payload["code"], payload["price"], payload.get("hard_stop"), quantities=tuple(int(x) for x in qtys))
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(400, str(exc))
+
+@app.get("/api/portfolio/holding-outlook/{code}")
+def holding_outlook(code: str, account_type: str = "real"):
+    from backend import holding_observations
+    try:
+        c6 = db.valid_code(code)
+        q_map = fetch_realtime_quotes([c6]) if not TEST else {}
+        return holding_observations.holding_conditional_outlook(c6, quote=q_map.get(c6), account_type=account_type)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.get("/api/v1-research/signal-state/{code}")
+def v1_research_signal_state(code: str):
+    from backend import market_data, minute_archive, v1_research_chain as v1r
+    try:
+        c6 = db.valid_code(code)
+        raw_bars = market_data.load_stock_bars(c6)
+        bars = raw_bars[0] if isinstance(raw_bars, tuple) else raw_bars
+        now_dt = dt.datetime.now(market_data.BJ_TZ)
+        day = now_dt.date().isoformat()
+        m1_bars = minute_archive.get_bars(c6, day)
+        q = (fetch_realtime_quotes([c6]) if not TEST else {}).get(c6)
+        mkt = get_shared_market_state() or {}
+        feat = v1r.compute_v1_5d_low_features(bars, today_quote=q, m1_bars=m1_bars)
+        w = next((x for x in db.list_watchlist() if x["code"] == c6), {})
+        sig = v1r.evaluate_signal_state_machine(
+            feat,
+            m1_bars,
+            hard_stop=w.get("hard_stop_price"),
+            target_price=w.get("target_price"),
+            open_price=(q or {}).get("open"),
+            prev_close=(q or {}).get("prev_close"),
+            market_level=str(mkt.get("level") or "unknown"),
+            now_bj=now_dt,
+        )
+        return {"code": c6, "features": feat, "signal_state": sig}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
 @app.post("/api/portfolio/exit-preview")
 def exit_preview(payload:dict):
     try:

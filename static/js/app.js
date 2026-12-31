@@ -1028,7 +1028,7 @@ function renderQuoteHeaderAndOrderbook(ob) {
       liveBadge.textContent = `● 盘中5s实时刷新 (${ob.fetched_at || q.time || ""})`;
     } else if (ob.is_live) {
       liveBadge.className = "badge badge-blue";
-      liveBadge.textContent = `已收盘 · 实时盘口 (${q.date || ""} ${q.time || ""})`;
+      liveBadge.textContent = `已收盘 · 历史收盘盘口 (${q.date || ""} ${q.time || ""})`;
     } else {
       liveBadge.className = "badge badge-gray";
       liveBadge.textContent = "离线/演示数据";
@@ -1536,7 +1536,17 @@ async function loadTradeReplay() {
       ? esc(d.day) + "<br>高 " + px(d.high) + " (" + esc(d.high_time) + ") / 低 " + px(d.low) + "<br>" +
         (d.touch ? "触价 " + esc(d.first_touch_time) : "未触及") + "<br>高点净益估算 " + px(d.high_net_estimate) + " / 低点 " + px(d.low_net_estimate)
       : "数据待核";
-    body.innerHTML = data.rows.map(r => `<tr><td>${esc(r.code)}<br>${r.shares} 股</td><td>${esc(r.buy_date)} @ ${px(r.buy_price)}<br>${esc(r.sell_date)} @ ${px(r.sell_price)}</td><td>${px(r.realized_net)} 元</td><td>${px(r.breakeven_estimate)}</td>${r.status === "ledger_review_required" ? '<td colspan="3">成交或公司行动待核</td>' : [0,1,2].map(i => "<td>" + dayCell(r.days[i]) + "</td>").join("")}<td>当日：${esc(r.same_day_after_sell_status === "verified" ? (r.same_day_after_sell_touch || "未观察到") : "待核")}<br>后续：${esc(r.after_sell_touch || (r.status === "complete" ? "未观察到" : "待核"))}</td></tr>`).join("");
+    const bLbl = { hit_breakeven_first: "先触保本", hit_stop_first: "先触硬止损", both_same_bar_unknown: "同根未知", neither: "均未触及", data_insufficient: "待核" };
+    const simCell = r => {
+      const s = r.rule_simulations || {};
+      const lines = [];
+      if (r.mfe_pct != null && r.mae_pct != null) lines.push(`MFE ${r.mfe_pct >= 0 ? "+" : ""}${r.mfe_pct.toFixed(2)}% / MAE ${r.mae_pct.toFixed(2)}%`);
+      if (r.first_barrier_outcome && r.first_barrier_outcome !== "data_insufficient") lines.push(`先碰：${bLbl[r.first_barrier_outcome] || r.first_barrier_outcome}`);
+      if (s.hold_t1_close) lines.push(`T+1收：${px(s.hold_t1_close.net_pnl)}元(${s.hold_t1_close.vs_actual >= 0 ? "+" : ""}${px(s.hold_t1_close.vs_actual)})`);
+      if (s.stop_or_breakeven_limit_t3) lines.push(`保本/止损规则：${px(s.stop_or_breakeven_limit_t3.net_pnl)}元`);
+      return lines.join("<br>");
+    };
+    body.innerHTML = data.rows.map(r => `<tr><td>${esc(r.code)}<br>${r.shares} 股</td><td>${esc(r.buy_date)} @ ${px(r.buy_price)}<br>${esc(r.sell_date)} @ ${px(r.sell_price)}</td><td>${px(r.realized_net)} 元</td><td>${px(r.breakeven_estimate)}</td>${r.status === "ledger_review_required" ? '<td colspan="3">成交或公司行动待核</td>' : [0,1,2].map(i => "<td>" + dayCell(r.days[i]) + "</td>").join("")}<td>当日：${esc(r.same_day_after_sell_status === "verified" ? (r.same_day_after_sell_touch || "未观察到") : "待核")}<br>后续：${esc(r.after_sell_touch || (r.status === "complete" ? "未观察到" : "待核"))}${simCell(r) ? "<br><span class='muted' style='font-size:11px'>" + simCell(r) + "</span>" : ""}</td></tr>`).join("");
   } catch (error) {
     if (request === replayRequest) summary.textContent = "读取失败：" + (error.message || "请核对本地数据");
   }
@@ -1827,6 +1837,19 @@ function syncNotifyQuickPanel() {
   document.querySelectorAll(".aq-scene-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.scene === activeScene);
   });
+
+  const hoEl = $("aqHoldingObsStatus");
+  if (hoEl) {
+    const sch = state.settings?.schedule || {};
+    const exitOn = sch.holding_exit_observation === true;
+    const addOn = sch.holding_add_observation === true;
+    const tags = [];
+    if (exitOn) tags.push("回本/回落已开");
+    if (addOn) tags.push("企稳复核已开");
+    hoEl.innerHTML = tags.length
+      ? `持仓观察：<b style="color:#065f46">${tags.join(" · ")}</b>（仅观察）`
+      : `持仓回本/企稳观察：<b>默认关闭</b> <a href="javascript:void(0)" onclick="switchPage('settings')" style="color:var(--primary)">去设置开启</a>`;
+  }
 }
 
 function requestDesktopNotifPermissionIfNeeded() {
@@ -2625,6 +2648,74 @@ function bindEvents() {
     } catch(e) {if(code===state.currentCode)out.textContent="无法计算："+e.message;}
     finally {button.disabled=false;}
   };
+  if ($("btnAddScenarios")) {
+    $("btnAddScenarios").onclick = async () => {
+      const code = state.currentCode, out = $("addPreviewResult"), button = $("btnAddScenarios");
+      if (!code) return;
+      button.disabled = true;
+      out.textContent = "正在对比 0 / +100 / +200 / +300 股情景…";
+      try {
+        const r = await api("/api/portfolio/add-scenarios", {
+          method: "POST",
+          body: { code, price: Number($("addPrice").value), hard_stop: Number($("addHard").value), quantities: [100, 200, 300] },
+        });
+        if (code !== state.currentCode) return;
+        const f = x => (x == null ? "待核" : Number(x).toFixed(2));
+        const base = r.baseline_no_add;
+        const rows = [];
+        if (base) {
+          rows.push(`<tr><td>0股(基线)</td><td>${base.total}</td><td>${f(base.breakeven)}</td><td>${f(base.risk)}</td><td>原仓不变</td></tr>`);
+        }
+        for (const s of r.scenarios || []) {
+          rows.push(s.ok
+            ? `<tr><td>+${s.add_shares}股</td><td>${s.after_total}</td><td>${f(s.after_breakeven)}</td><td>${f(s.after_risk)}</td><td>${s.constraints_passed ? "约束通过(仅试算)" : esc((s.reasons || [])[0] || "受限")}</td></tr>`
+            : `<tr><td>+${s.add_shares}股</td><td colspan="4">${esc((s.reasons || [])[0] || "无法试算")}</td></tr>`);
+        }
+        out.innerHTML = `<div class="table-wrap"><table><thead><tr><th>情景</th><th>总股</th><th>保本</th><th>总硬亏</th><th>风控对照</th></tr></thead><tbody>${rows.join("")}</tbody></table></div><p class="muted" style="font-size:11px;margin-top:6px">${esc(r.note || "")}</p>`;
+      } catch (e) {
+        if (code === state.currentCode) out.textContent = "无法对比：" + e.message;
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+  if ($("btnHoldingOutlook")) {
+    $("btnHoldingOutlook").onclick = async () => {
+      const code = state.currentCode, out = $("holdingOutlookResult"), button = $("btnHoldingOutlook");
+      if (!code) return;
+      button.disabled = true;
+      out.textContent = "正在汇总持仓 5/15/30分与1–3日条件风险观察…";
+      try {
+        const d = await api("/api/portfolio/holding-outlook/" + code);
+        if (code !== state.currentCode) return;
+        if (!d.has_position) {
+          out.textContent = d.note || "当前账本无该股持仓。";
+          return;
+        }
+        const f = x => (x == null ? "待核" : Number(x).toFixed(2));
+        const a = d.aggregate || {};
+        const st = d.structure || {};
+        const hLines = ["5", "15", "30"].map(h => {
+          const item = (d.short_horizon_5_15_30m || {})[h] || {};
+          return item.pred_price != null
+            ? `${h}分：中位 ${f(item.pred_price)}（${f(item.pred_low)}~${f(item.pred_high)}，未校准研究）`
+            : `${h}分：${esc(item.reason || "待真实1m数据")}`;
+        }).join("<br>");
+        out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">
+          <b>持仓条件风险观察 · ${esc(d.code)}</b>（仅观察，不放宽硬保护）<br>
+          总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）· 保本 ${f(a.breakeven)} · 最严硬止损 ${f(a.strictest_hard_stop)}<br>
+          参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)}<br>
+          结构：前5日低 ${f(st.prior_l5)} · 日K黄线MA20 ${f(st.daily_ma20)} · 分时VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>
+          <b>短周期研究区间</b>：<br>${hLines}<br>
+          <span class="muted" style="font-size:11px">${esc((d.audit_notes || []).join("；"))} ${esc(d.disclaimer || "")}</span>
+        </div>`;
+      } catch (e) {
+        if (code === state.currentCode) out.textContent = "加载失败：" + e.message;
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
   $("updatePosition").onclick = async () => {
     const t = state.selectedTrade;
     if (!t || t.code !== state.currentCode) return;

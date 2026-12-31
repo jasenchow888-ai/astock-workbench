@@ -51,12 +51,15 @@ const chartCoach=(()=>{
    const prevWhy=el("planWhyBlocked")?.open;
    const prevLearn=el("coachLearn")?.open;
    const prevNext=el("coachNextForecast")?.open;
+   const prevTech=el("planTech")?.open;
    if(typeof prevWhy==="boolean")window._coachOpenWhy=prevWhy;
    if(typeof prevLearn==="boolean")window._coachOpenLearn=prevLearn;
    if(typeof prevNext==="boolean")window._coachOpenNext=prevNext;
+   if(typeof prevTech==="boolean")window._coachOpenTech=prevTech;
    const openWhy=!!window._coachOpenWhy;
    const openLearn=!!window._coachOpenLearn;
    const openNext=!!window._coachOpenNext;
+   const openTech=!!window._coachOpenTech;
 
    const f=v.features,z=v.structure,p=v.plan,m=p?.plan,a=v.last_audit;
    const blocks=v.reasons.map(k=>reasons[k]||k).join(" · ");
@@ -78,7 +81,7 @@ const chartCoach=(()=>{
    <details id="planWhyBlocked" ${openWhy?"open":""} ontoggle="window._coachOpenWhy=this.open"><summary>为什么不能入场</summary>${esc(blocks)}<p>盘中观察以当日低点暂算。正式候选另按已完成分钟低点、指数、公告、账户及额度终审。新仓 T+1，跳空、跌停可能超预算。</p>${a?`上次终审记录 · ${esc(a.status)} · ${esc(a.created_at)}，${a.shares} 股，最迟 ${esc(a.payload.expires)} 失效。仅供复盘。`:""}</details>
    ${p?.eligible?'<button class="btn btn-sm" onclick="chartCoach.fill()">加载到计算器</button>':""}
    <button class="btn btn-sm" onclick="chartCoach.highlight()">显示 / 隐藏结构线</button>
-   <details class="plan-card-tech" id="planTech" ${el("planTech")?.open?"open":""}><summary>行情与快照诊断</summary>行情年龄 ${fmt(v.age,1)} 秒 · ${esc(v.source_time||"未知")}<br>计划 ${esc(v.plan_id)}<br>快照 ${esc(v.snapshot_id)}</details>
+   <details class="plan-card-tech" id="planTech" ${openTech?"open":""} ontoggle="window._coachOpenTech=this.open"><summary>行情与快照诊断</summary>行情年龄 ${fmt(v.age,1)} 秒 · ${esc(v.source_time||"未知")}<br>计划 ${esc(v.plan_id)}<br>快照 ${esc(v.snapshot_id)}</details>
    ${v.cash_trust?`<div>资金可信度：${esc(v.cash_trust.label)}</div>`:""}
    ${v.portfolio?.warnings?.length?`<div>组合提示：${esc(v.portfolio.warnings.join("；"))}</div>`:""}
    ${v.exit_plan?`<div>FIFO 可卖 ${v.exit_plan.sellable} · 锁定 ${v.exit_plan.locked}${v.exit_plan.split_more_expensive?" · 分批费用高于整笔":""}</div>`:""}

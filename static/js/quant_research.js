@@ -305,7 +305,7 @@ const quantResearch = (() => {
          !d.horizons || typeof d.horizons!=="object") throw new Error("不是分钟研究工具的有效结果");
       const names={persistence:"现价不变（基准）",ewma_log_return:"EWMA",momentum_reversion:"动量回归",kalman_local_trend:"卡尔曼局部趋势",ridge:"岭回归"};
       const rows=[];
-      for(const h of ["1","3","5","15","30"]){
+      for(const h of ["1","3","5","15","30","60"]){
         const metrics=d.horizons[h]?.results;
         if(!Array.isArray(metrics)) continue;
         for(const m of metrics.slice(0,10)){
@@ -313,7 +313,8 @@ const quantResearch = (() => {
           rows.push([h+"分 · "+names[m.model],percent(m.target_coverage),count(m.samples),count(m.days),decimal(m.mae),decimal(m.rmse),percent(m.skill),percent(m.hit_yuan?.["0.01"]),percent(m.hit_yuan?.["0.03"]),percent(m.direction_accuracy),percent(m.coverage),decimal(m.width),decimal(m.interval_score)]);
         }
       }
-      status.textContent=`本地导入 · 未独立验证；${count(d.symbols)} 只股，${count(d.dates)} 个交易日，完整股票日 ${count(d.accepted_stock_days)}，不完整 ${count(d.rejected_stock_days)}。日期 ${range(d.date_range)}。`+(rows.length ? " 历史留出对照，非独立终测。" : " 数据不足，尚无可评估结果（至少30训练、10校准、10测试交易日）。");
+      const modeTag=d.streaming_partitioned?`流式分批(${count(d.batches)}批) · `:"";
+      status.textContent=`本地导入 · ${modeTag}未独立验证；${count(d.symbols)} 只股，${count(d.dates)} 个交易日，完整股票日 ${count(d.accepted_stock_days)}，不完整 ${count(d.rejected_stock_days)}。日期 ${range(d.date_range)}。`+(rows.length ? " 历史留出对照，非独立终测。" : " 数据不足，尚无可评估结果（至少30训练、10校准、10测试交易日）。");
       if(rows.length) table("minuteStudyTable",["周期 / 模型","校准目标","样本","交易日","MAE 元","RMSE 元","Skill","≤0.01元","≤0.03元","方向","区间覆盖","均宽 元","区间评分"],rows);
     } catch(e) { if(run===minuteImportRequest)status.textContent="导入失败："+e.message; }
   });

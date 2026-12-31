@@ -43,21 +43,30 @@ def _asgi_request(asgi_app, method: str, path: str, json_body: dict | None = Non
     status_code = 0
     chunks: list[bytes] = []
 
-    async def receive():
-        nonlocal sent_body
-        if not sent_body:
-            sent_body = True
-            return {"type": "http.request", "body": raw_body, "more_body": False}
-        return {"type": "http.disconnect"}
+    async def _run():
+        nonlocal sent_body, status_code
+        done = asyncio.Event()
 
-    async def send(message):
-        nonlocal status_code
-        if message["type"] == "http.response.start":
-            status_code = int(message["status"])
-        elif message["type"] == "http.response.body":
-            chunks.append(message.get("body", b""))
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            await done.wait()
+            return {"type": "http.disconnect"}
 
-    asyncio.run(asgi_app(scope, receive, send))
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+            elif message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    done.set()
+
+        await asgi_app(scope, receive, send)
+
+    asyncio.run(_run())
     body_bytes = b"".join(chunks)
     try:
         parsed = json.loads(body_bytes.decode("utf-8"))
@@ -260,12 +269,12 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         # OpenAPI and live status agree on the application version
         oa_st, oa_body = _asgi_request(main_app.app, "GET", "/openapi.json")
         self.assertEqual(oa_st, 200)
-        self.assertEqual(oa_body["info"]["version"], "1.10.1")
+        self.assertEqual(oa_body["info"]["version"], "1.10.2")
 
         # /api/live-status MUST return 200 with ZERO outbound HTTP calls!
         ls_st, body = _asgi_request(main_app.app, "GET", "/api/live-status")
         self.assertEqual(ls_st, 200)
-        self.assertEqual(body["version"], "1.10.1")
+        self.assertEqual(body["version"], "1.10.2")
         self.assertIn("market", body)
         self.assertIn("discovery", body)
         self.assertFalse(body["discovery"]["push_live_enabled"])

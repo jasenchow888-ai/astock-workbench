@@ -15,7 +15,27 @@ def _touch(rows, level):
     return match["time"] if match else None
 
 
-def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_review=False):
+def _causal_first_wave_peak(bars):
+    """P1-B: Strictly causal opening first-wave local peak in 09:31-10:30 (NOT hindsight full-day high).
+    Confirmed only at bar i+1 when bar i has local high >= bar i-1 and bar i+1 closes below bar i high.
+    """
+    am = [b for b in bars if "09:31" <= b["time"] <= "10:30"]
+    for i in range(1, len(am) - 1):
+        if am[i]["high"] >= am[i - 1]["high"] and am[i]["high"] > am[i + 1]["high"] and am[i + 1]["close"] < am[i]["close"]:
+            return {"price": am[i]["high"], "peak_time": am[i]["time"], "confirmed_at": am[i + 1]["time"]}
+    return None
+
+
+def _window_touch_summary(bars, level):
+    """Compare breakeven touch across opening 60m, 10:00 stabilization window, and afternoon/tail."""
+    return {
+        "morning_first_60m": _touch([b for b in bars if "09:31" <= b["time"] <= "10:30"], level),
+        "ten_oclock_window": _touch([b for b in bars if "09:50" <= b["time"] <= "10:30"], level),
+        "afternoon_tail": _touch([b for b in bars if "13:01" <= b["time"] <= "15:00"], level),
+    }
+
+
+def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_review=False, hard_stop=None, slippage_yuan=0.01):
     """Observe the three legal post-buy dates, never claim a fill at a historical high."""
     r=dict(row)
     qty,basis=r["qty"],r["cost"]
@@ -23,17 +43,25 @@ def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_r
         raise ValueError("成交数量或成本无效")
     break_even=ledger.breakeven(qty,basis,cfg)
     actual=ledger.money(r["realized"])
+    buy_px=ledger.money(r["buy_price"])
+    stop_px=float(hard_stop) if hard_stop and float(hard_stop)>0 else round(buy_px*(1.0-float(cfg.get("hard_stop_pct",7.5))/100.0),2)
     result=dict(code=r["code"],buy_date=r["buy_day"],sell_date=r["sell_day"],
-                shares=qty,buy_price=ledger.money(r["buy_price"]),sell_price=ledger.money(r["sell_price"]),
-                realized_net=actual,breakeven_estimate=break_even,buy_id=r["buy_id"],sell_id=r["sell_id"],
+                shares=qty,buy_price=buy_px,sell_price=ledger.money(r["sell_price"]),
+                realized_net=actual,breakeven_estimate=break_even,hard_stop_ref=stop_px,
+                buy_id=r["buy_id"],sell_id=r["sell_id"],
                 fee_basis=r.get("fee_basis"),status="data_insufficient",days=[],first_touch=None,
-                after_sell_touch=None,same_day_after_sell_touch=None,same_day_after_sell_status="unknown",all_three_touch=None)
+                after_sell_touch=None,same_day_after_sell_touch=None,same_day_after_sell_status="unknown",all_three_touch=None,
+                mfe_net_estimate=None,mae_net_estimate=None,mfe_pct=None,mae_pct=None,
+                first_barrier_outcome="data_insufficient",rule_simulations={},
+                rebound_vs_rule_note="区分「卖出后曾触及保本」与「按事先因果规则持有可获得更高扣费净收益」；已触发风险止损后的反弹不证明原卖出错误。")
     if corporate or incomplete_review:
         result["status"]="ledger_review_required"
         result["reason"]="涉及公司行动、未核成交或非有效 T+1 成交，暂停价格路径比较"
         return result
     verified=0
     known_first=None
+    all_highs, all_lows = [], []
+    seq_bars = []
     for i,day in enumerate(days,1):
         bars=minute_study.validate_day(day_bars.get(day,[]),day) if day else None
         if bars is None:
@@ -42,11 +70,20 @@ def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_r
         verified+=1
         high=max(b["high"] for b in bars)
         low=min(b["low"] for b in bars)
+        all_highs.append(high)
+        all_lows.append(low)
+        seq_bars.extend((day, b) for b in bars)
         t=_touch(bars,break_even)
-        result["days"].append(dict(day=day,offset=i,status="complete",high=high,low=low,
+        open_p=bars[0]["open"]
+        gap_pct=round((open_p/buy_px-1.0)*100.0,3) if buy_px>0 else None
+        gap_kind="high_open" if (gap_pct is not None and gap_pct>0.5) else ("low_open" if (gap_pct is not None and gap_pct<-0.5) else "flat_open")
+        result["days"].append(dict(day=day,offset=i,status="complete",open=open_p,close=bars[-1]["close"],
+             high=high,low=low,gap_vs_buy_pct=gap_pct,gap_kind=gap_kind,
              high_time=next(b["time"] for b in bars if b["high"]==high),first_touch_time=t,
              touch=bool(t),high_net_estimate=ledger.money(_net_at(high,qty,basis,cfg)),
-             low_net_estimate=ledger.money(_net_at(low,qty,basis,cfg))))
+             low_net_estimate=ledger.money(_net_at(low,qty,basis,cfg)),
+             first_wave_local_peak=_causal_first_wave_peak(bars),
+             window_touches=_window_touch_summary(bars, break_even)))
         if t and known_first is None and all(x["status"]=="complete" for x in result["days"]):
             known_first=f"{day} {t}"
         if day==r["sell_day"]:
@@ -67,9 +104,61 @@ def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_r
             result["after_sell_touch"]=f"{day} {t}"
     result["first_touch"]=known_first
     result["covered_days"]=verified
+    if all_highs and all_lows:
+        max_h, min_l = max(all_highs), min(all_lows)
+        result["mfe_net_estimate"]=ledger.money(_net_at(max_h,qty,basis,cfg))
+        result["mae_net_estimate"]=ledger.money(_net_at(min_l,qty,basis,cfg))
+        result["mfe_pct"]=round((max_h/buy_px-1.0)*100.0,3) if buy_px>0 else None
+        result["mae_pct"]=round((min_l/buy_px-1.0)*100.0,3) if buy_px>0 else None
     if len(days)==3 and verified==3:
         result["status"]="complete"
         result["all_three_touch"]=any(x["touch"] for x in result["days"])
+        # First-hit barrier order strictly across T+1..T+3 sequential completed 1m bars
+        bar_outcome="neither"
+        bar_time=None
+        for d_str, b in seq_bars:
+            hu = b["high"] >= break_even - 1e-9
+            hl = b["low"] <= stop_px + 1e-9
+            if hu and hl:
+                bar_outcome, bar_time = "both_same_bar_unknown", f"{d_str} {b['time']}"
+                break
+            if hu:
+                bar_outcome, bar_time = "hit_breakeven_first", f"{d_str} {b['time']}"
+                break
+            if hl:
+                bar_outcome, bar_time = "hit_stop_first", f"{d_str} {b['time']}"
+                break
+        result["first_barrier_outcome"]=bar_outcome
+        result["first_barrier_time"]=bar_time
+
+        # Pre-defined causal exit-rule simulations (fees + conservative slippage, never filling at future peak!)
+        slip=max(0.0, float(slippage_yuan or 0.0))
+        d1_close=max(0.01, round(result["days"][0]["close"]-slip, 2))
+        d3_close=max(0.01, round(result["days"][2]["close"]-slip, 2))
+        t1_net=ledger.money(_net_at(d1_close, qty, basis, cfg))
+        # Rule 2: breakeven limit (conservative: requires bar high >= breakeven + 0.01 so resting limit clears, else T+3 close)
+        be_fill_px=None
+        be_fill_at=None
+        for d_str, b in seq_bars:
+            if b["low"] <= stop_px + 1e-9:
+                be_fill_px = max(0.01, round(stop_px - slip, 2))
+                be_fill_at = f"{d_str} {b['time']} (硬止损先触发)"
+                break
+            if b["high"] >= break_even + 0.01 - 1e-9:
+                be_fill_px = break_even
+                be_fill_at = f"{d_str} {b['time']} (限价保本穿价成交估算)"
+                break
+        if be_fill_px is None:
+            be_fill_px = d3_close
+            be_fill_at = f"{result['days'][2]['day']} 15:00 (T+3收盘退出)"
+        be_rule_net=ledger.money(_net_at(be_fill_px, qty, basis, cfg))
+        result["rule_simulations"]={
+            "actual_realized_net": actual,
+            "hold_t1_close": {"exit_price": d1_close, "net_pnl": t1_net, "vs_actual": round(t1_net - actual, 2), "better_than_actual": t1_net > actual + 0.005},
+            "stop_or_breakeven_limit_t3": {"exit_price": be_fill_px, "exit_at": be_fill_at, "net_pnl": be_rule_net, "vs_actual": round(be_rule_net - actual, 2), "better_than_actual": be_rule_net > actual + 0.005},
+            "slippage_yuan_assumed": slip,
+            "caveat": "情景对照基于固定因果规则+保守滑点+往返税费，未包含真实盘口深度与跌停流动性冲击，仅作事后复盘参考。",
+        }
     elif any(x.get("touch") is True for x in result["days"]):
         result["observed_touch_partial"]=True
     return result

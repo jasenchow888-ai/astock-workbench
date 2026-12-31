@@ -1102,12 +1102,180 @@ def get_stock_detail(code: str, with_announcements: bool = False, period: str = 
     }
 
 
+def _run_v1_5d_research_scan(st: dict, params: dict) -> dict:
+    """P0-B: 4-layer transparent research scan for V1 5-day-low pullback variant."""
+    from . import v1_research_chain as v1r
+
+    market = get_market_thermometer()
+    acct = get_settings()["account"]
+    u_map = load_universe_map()
+    f_map = load_fundamentals_map()
+    data_dir, has_real = resolve_data_dir()
+    demo_flag = is_demo_mode()
+    raw_codes = sorted(
+        os.path.splitext(os.path.basename(p))[0]
+        for p in glob.glob(os.path.join(data_dir, "*.csv"))
+    ) if has_real else sorted(u_map.keys())
+    raw_codes = [c for c in raw_codes if c.isdigit() and len(c) == 6]
+
+    used_mv, _ = get_real_portfolio_exposure()
+    open_real = list_trades("open", account_type="real")
+    scan_cash = real_cash_limit(acct)
+    finalized = get_meta("kline_finalized_dates", {}) or {}
+    same_mv_by_code: dict[str, float] = {}
+    for t in open_real:
+        same_mv_by_code[t["code"]] = same_mv_by_code.get(t["code"], 0.0) + round(float(t["buy_price"]) * int(t["shares"]), 2)
+
+    hard_reasons: dict[str, int] = {}
+    filter_reasons: dict[str, int] = {}
+    rejects: list[dict] = []
+    missing_data_count = 0
+    after_hard = 0
+    after_filter = 0
+    formal_ready = 0
+    candidates: list[dict] = []
+
+    for c in raw_codes:
+        meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
+        fund = f_map.get(c, {})
+        raw_bars = load_stock_bars(c)
+        bars = raw_bars[0] if isinstance(raw_bars, tuple) else raw_bars
+        if not bars or len(bars) < 23:
+            missing_data_count += 1
+            hard_reasons["历史日线不足"] = hard_reasons.get("历史日线不足", 0) + 1
+            continue
+        amt20_vals = [float(b.get("amount") or 0.0) for b in bars[-20:]]
+        amt20_yi = round((sum(amt20_vals) / len(amt20_vals)) / 1e8, 3) if amt20_vals and sum(amt20_vals) > 0 else None
+        feat = v1r.compute_v1_5d_low_features(bars)
+        if not feat.get("ok"):
+            missing_data_count += 1
+        close = feat.get("ref_price") or float(bars[-1]["close"])
+        soft_s = round(close * (1 - acct["soft_stop_pct"] / 100.0), 2)
+        hard_s = round(close * (1 - acct["hard_stop_pct"] / 100.0), 2)
+        target_p = round(close * (1 + acct["target_pct"] / 100.0), 2)
+        plan = calculate_position_plan(
+            close, soft_s, hard_s, target_p, acct,
+            used_mv=used_mv, same_code_mv=same_mv_by_code.get(c, 0.0),
+            available_cash=scan_cash, market=market, is_demo_data=demo_flag,
+        )
+        funnel = v1r.evaluate_v1_5d_low_funnel(
+            c, meta.get("name", c), feat,
+            params=params, plan=plan, ann_clean=None,
+            market_level=market.get("level", "unknown"),
+            is_st=("ST" in str(meta.get("name", "")).upper()),
+            amt20_yi=amt20_yi,
+        )
+        if funnel["stage_passed"] == "excluded_hard":
+            for ex in funnel["hard_exclusions"]:
+                hard_reasons[ex["label"]] = hard_reasons.get(ex["label"], 0) + 1
+            if len(rejects) < 60:
+                rejects.append({"code": c, "name": meta.get("name", c), "reason": funnel["hard_exclusions"][0]["reason"]})
+            continue
+        after_hard += 1
+        if funnel["stage_passed"] == "filtered_out":
+            for flt in funnel["configurable_filters"]:
+                if flt["enabled"] and not flt["passed"]:
+                    filter_reasons[flt["label"]] = filter_reasons.get(flt["label"], 0) + 1
+            if len(rejects) < 60:
+                first_fail = next((f["reason"] for f in funnel["configurable_filters"] if f["enabled"] and not f["passed"]), "条件未满足")
+                rejects.append({"code": c, "name": meta.get("name", c), "reason": first_fail})
+            continue
+        after_filter += 1
+        if funnel["risk_final_audit"]["formal_executable"]:
+            formal_ready += 1
+        bar_date = feat["completed_last_date"]
+        conf = confirmed_bar(bar_date, market, finalized.get(c), demo_flag)
+        candidates.append({
+            "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
+            "code": c,
+            "name": meta.get("name", c),
+            "sector": fund.get("sector") or meta.get("sector", "沪深主板"),
+            "close": close,
+            "bar_date": bar_date,
+            "confirmed_close": conf,
+            "chg_pct": round((float(bars[-1]["close"]) / float(bars[-2]["close"]) - 1.0) * 100.0, 2) if len(bars) >= 2 and float(bars[-2]["close"]) > 0 else 0.0,
+            "turnover": None,
+            "amt20_yi": amt20_yi,
+            "v_ratio": feat.get("daily_vol_ratio"),
+            "rps": None,
+            "support": feat["prior_l5"],
+            "resistance": feat["high60"] or round(close * 1.1, 2),
+            "dist_to_high_pct": feat["space_to_high60_pct"],
+            "soft_stop": soft_s,
+            "hard_stop": hard_s,
+            "target_price": target_p,
+            "net_rr": plan["net_rr"],
+            "exact_rr": plan["exact_rr"],
+            "rr_ok": plan["rr_ok"],
+            "risk_ok": plan["risk_ok"],
+            "pos_ok": plan["pos_ok"],
+            "executable": plan["executable"],
+            "rec_shares": plan["rec_shares"],
+            "soft_net_loss": plan["soft_net_loss"],
+            "hard_net_loss": plan["hard_net_loss"],
+            "pattern_tag": f"距L5 +{feat['d5_pct']:.2f}% · 研分{funnel['research_score']:.0f}",
+            "score": funnel["research_score"],
+            "pullback_research": {
+                "date": bar_date,
+                "prior_low5": feat["prior_l5"],
+                "distance_pct": feat["d5_pct"],
+                "ma_slope_3d_pct": feat["ma_slope_3d_pct"],
+                "close_below_prior_low": feat["broken_l5"],
+            } if conf else None,
+            "v1_research_features": feat,
+            "v1_research_funnel": funnel,
+        })
+
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    top_candidates = candidates[:30]
+    if top_candidates:
+        ann_map = batch_fetch_announcements([x["code"] for x in top_candidates], days=30)
+        for item in top_candidates:
+            item["risk"] = ann_map.get(item["code"])
+    stamp = now_beijing()
+    return {
+        "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
+        "strategy_id": st["id"],
+        "engine_type": "v1_5d_low_research",
+        "strategy_name": st["name"],
+        "research_only": True,
+        "scan_date": stamp.date().isoformat(),
+        "index_date": market["date"],
+        "market_light": market["light"],
+        "market_level": market["level"],
+        "market_freshness": market.get("freshness", ""),
+        "is_demo": demo_flag,
+        "scanned_count": len(raw_codes),
+        "matched_count": len(candidates),
+        "results": top_candidates,
+        "rejects": rejects,
+        "reject_counts": {**hard_reasons, **filter_reasons},
+        "funnel_stages": {
+            "total_universe": len(raw_codes),
+            "missing_data_count": missing_data_count,
+            "after_hard_exclusions": after_hard,
+            "after_configurable_filters": after_filter,
+            "formal_ready_count": formal_ready,
+            "hard_exclusion_reasons": hard_reasons,
+            "filter_drop_reasons": filter_reasons,
+            "note": "研究对照漏斗：硬排除 / 可配筛选 / 研究排序分 / 独立风控终审分离；研究分不代表胜率或正式放行。",
+        },
+        "market_evidence": dict(
+            light=market.get("light"), level=market.get("level"),
+            date=market.get("date"), freshness=market.get("freshness"),
+            as_of=stamp.isoformat(timespec="seconds"),
+        ),
+    }
+
+
 def run_strategy_scan(strategy_id: str, override_params: dict | None = None) -> dict:
     st = get_strategy(strategy_id)
     if not st:
         raise ValueError(f"未找到策略模板: {strategy_id}")
     params = {**st["params"], **(override_params or {})}
     engine_type = st.get("engine_type") or (strategy_id if strategy_id in BUILTIN_STRATEGY_IDS else "generic")
+    if engine_type == "v1_5d_low_research":
+        return _run_v1_5d_research_scan(st, params)
     market = get_market_thermometer()
     acct = get_settings()["account"]
     u_map = load_universe_map()

@@ -1478,4 +1478,12 @@ tbody tr:hover {
   .chart-main-col .orderbook-panel {width:100%;max-width:none;flex-basis:auto}
 }
 @media (max-width:1220px) {.chart-workspace {grid-template-columns:200px minmax(0,1fr)} .calc-panel{grid-column:1/-1}}
-@media (max-width:860px) {.chart-workspace{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:860px) {
+  .chart-workspace{grid-template-columns:minmax(0,1fr)}
+  .chart-workspace > *,.chart-left-col,.calc-panel,.chart-stage,.chart-stage .chart-box,.orderbook-panel{min-width:0;max-width:100%}
+  .seg-group{flex-wrap:wrap;max-width:100%}
+  .topbar,.topbar-left,.topbar-right,.search-box{flex-wrap:wrap;max-width:100%;min-width:0}
+  .search-box input{width:100%;min-width:0}
+  .health-strip{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
+  #addPreviewResult .table-wrap{max-width:100%;overflow-x:auto}
+}

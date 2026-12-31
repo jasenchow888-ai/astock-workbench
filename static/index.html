@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.10.1</title>
+  <title>A股一体化选股与盯盘工作台 v1.10.2</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.10.1" />
-  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.1" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.10.2" />
+  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -17,7 +17,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">v1.10.1 · 盯盘与风险完善版</div>
+        <div class="brand-sub">v1.10.2 · 信号链与量化实证版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -443,9 +443,15 @@
                   </select>
                 </div>
 
-                <div class="aq-rule-hint">
-                  硬止损(-7.5%)全天即报；软止损/破MA5仅尾盘 14:40–14:57 确认防洗盘；高开&gt;3%自动作废；大盘红转绿自动通知。
+                <div id="aqHoldingObsStatus" class="muted" style="font-size:11px;margin-top:6px;line-height:1.45">
+                  持仓回本/企稳观察：默认关闭（可前往设置开启）
                 </div>
+                <details id="aqDisciplineDetails" class="aq-rule-hint" style="margin-top:6px">
+                  <summary style="cursor:pointer;font-weight:600">纪律与状态升级说明</summary>
+                  <div style="margin-top:4px;line-height:1.45">
+                    硬止损(-7.5%)全天最高优先即报；软止损/破MA5仅尾盘 14:40–14:57 确认防洗盘；高开&gt;3%自动作废；同股状态升级（接近→企稳→突破）或条件作废不受低级冷却阻挡；大盘红灯保留逆势观察且不占正式额度与资金。
+                  </div>
+                </details>
               </div>
             </div>
 
@@ -680,8 +686,13 @@
                 <div class="field"><label>模拟新增股数</label><input id="addQty" type="number" step="100" min="100" value="100" /></div>
                 <div class="field"><label>模拟新增价格（元）</label><input id="addPrice" type="number" step="0.01" min="0.01" /></div>
                 <div class="field"><label>新增批次硬保护价（元）</label><input id="addHard" type="number" step="0.01" min="0.01" /></div>
-                <button id="btnAddPreview" class="btn btn-sm btn-primary" type="button">计算前后风险</button>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button id="btnAddPreview" class="btn btn-sm btn-primary" type="button">计算前后风险</button>
+                  <button id="btnAddScenarios" class="btn btn-sm" type="button">对比+100/200/300</button>
+                  <button id="btnHoldingOutlook" class="btn btn-sm" type="button">持仓条件风险观察</button>
+                </div>
                 <div id="addPreviewResult" aria-live="polite" class="muted" style="margin-top:10px">选择股票后试算。</div>
+                <div id="holdingOutlookResult" aria-live="polite" class="muted" style="margin-top:10px"></div>
               </section>
             </div>
           </div>
@@ -1343,13 +1354,13 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.10.1"></script>
-  <script src="/static/js/forecast_chart.js?v=1.10.1"></script>
-  <script src="/static/js/operations.js?v=1.10.1"></script>
-  <script src="/static/js/coach.js?v=1.10.1"></script>
-  <script src="/static/js/trajectory.js?v=1.10.1"></script>
-  <script src="/static/js/ledger.js?v=1.10.1"></script>
-  <script src="/static/js/quant_research.js?v=1.10.1-r2"></script>
-  <script src="/static/js/app.js?v=1.10.1-r2"></script>
-<script src="/static/js/storage.js?v=1.10.1"></script></body>
+  <script src="/static/js/chart.js?v=1.10.2"></script>
+  <script src="/static/js/forecast_chart.js?v=1.10.2"></script>
+  <script src="/static/js/operations.js?v=1.10.2"></script>
+  <script src="/static/js/coach.js?v=1.10.2"></script>
+  <script src="/static/js/trajectory.js?v=1.10.2"></script>
+  <script src="/static/js/ledger.js?v=1.10.2"></script>
+  <script src="/static/js/quant_research.js?v=1.10.2"></script>
+  <script src="/static/js/app.js?v=1.10.2"></script>
+<script src="/static/js/storage.js?v=1.10.2"></script></body>
 </html>

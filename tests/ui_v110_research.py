@@ -66,8 +66,11 @@ def run(screenshot=None):
 
         try:
             with sync_playwright() as playwright:
+                import shutil
                 browser = playwright.chromium.launch(
-                    executable_path=os.environ.get("CHROMIUM_BIN", "/usr/bin/chromium"),
+                    executable_path=os.environ.get("CHROMIUM_BIN")
+                    or shutil.which("chromium")
+                    or shutil.which("google-chrome"),
                     args=["--no-sandbox"],
                 )
                 page = browser.new_page(
@@ -93,7 +96,7 @@ def run(screenshot=None):
                     ),
                 )
                 page.goto(origin)
-                expect(page.locator(".brand-sub")).to_contain_text("v1.10.1")
+                expect(page.locator(".brand-sub")).to_contain_text("v1.10.2")
                 assert not research_requests, (
                     "report should only load after opening the research tab"
                 )
