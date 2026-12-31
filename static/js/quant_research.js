@@ -162,6 +162,10 @@ const quantResearch = (() => {
       comparison.textContent = MODELS[selected] + "平均误差 " + decimal(chosen.mae_yuan) + " 元，基准为 " +
         decimal(baseline.mae_yuan) + " 元。误差在 " + threshold + " 元内的比例为 " +
         percent(chosen.hit_yuan?.[threshold]) + "，基准为 " + percent(baseline.hit_yuan?.[threshold]) + "。";
+      if (Number.isFinite(chosen.hit_yuan?.[threshold]) && Number.isFinite(baseline.hit_yuan?.[threshold]) && chosen.hit_yuan[threshold] < baseline.hit_yuan[threshold]) {
+        comparison.textContent += " 在所选误差门槛下模型命中率低于基准；平均误差改善不代表每笔更准。";
+      }
+      comparison.textContent += " 预测精度、区间覆盖与实际扣费交易收益分别评价。";
     } else {
       comparison.textContent = "";
     }
@@ -284,5 +288,34 @@ const quantResearch = (() => {
   byId("researchHorizon").addEventListener("change", renderEvents);
   byId("researchReset").addEventListener("click", loadBuiltIn);
 
+  let minuteImportRequest=0;
+  byId("minuteStudyImport").addEventListener("change", async (event) => {
+    const file=event.target.files?.[0];
+    event.target.value="";
+    if (!file) return;
+    const run=++minuteImportRequest;
+    const status=byId("minuteStudyStatus");
+    byId("minuteStudyTable").replaceChildren();
+    try {
+      if(file.size>MAX_FILE_BYTES) throw new Error("文件超过12 MB");
+      const d=JSON.parse(await file.text());
+      if(run!==minuteImportRequest) return;
+      if(d?.protocol!=="minute-date-holdout-v1" || d.research_only!==true ||
+         !["data_insufficient","retrospective_holdout"].includes(d.status) ||
+         !d.horizons || typeof d.horizons!=="object") throw new Error("不是分钟研究工具的有效结果");
+      const names={persistence:"现价不变（基准）",ewma_log_return:"EWMA",momentum_reversion:"动量回归",kalman_local_trend:"卡尔曼局部趋势",ridge:"岭回归"};
+      const rows=[];
+      for(const h of ["1","3","5","15","30"]){
+        const metrics=d.horizons[h]?.results;
+        if(!Array.isArray(metrics)) continue;
+        for(const m of metrics.slice(0,10)){
+          if(!m || !Object.hasOwn(names,m.model) || ![.8,.9].includes(m.target_coverage)) continue;
+          rows.push([h+"分 · "+names[m.model],percent(m.target_coverage),count(m.samples),count(m.days),decimal(m.mae),decimal(m.rmse),percent(m.skill),percent(m.hit_yuan?.["0.01"]),percent(m.hit_yuan?.["0.03"]),percent(m.direction_accuracy),percent(m.coverage),decimal(m.width),decimal(m.interval_score)]);
+        }
+      }
+      status.textContent=`本地导入 · 未独立验证；${count(d.symbols)} 只股，${count(d.dates)} 个交易日，完整股票日 ${count(d.accepted_stock_days)}，不完整 ${count(d.rejected_stock_days)}。日期 ${range(d.date_range)}。`+(rows.length ? " 历史留出对照，非独立终测。" : " 数据不足，尚无可评估结果（至少30训练、10校准、10测试交易日）。");
+      if(rows.length) table("minuteStudyTable",["周期 / 模型","校准目标","样本","交易日","MAE 元","RMSE 元","Skill","≤0.01元","≤0.03元","方向","区间覆盖","均宽 元","区间评分"],rows);
+    } catch(e) { if(run===minuteImportRequest)status.textContent="导入失败："+e.message; }
+  });
   return { open: () => { if (!result && !loading) loadBuiltIn(); } };
 })();

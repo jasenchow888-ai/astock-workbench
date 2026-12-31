@@ -93,7 +93,7 @@ def run(screenshot=None):
                     ),
                 )
                 page.goto(origin)
-                expect(page.locator(".brand-sub")).to_contain_text("v1.10.0")
+                expect(page.locator(".brand-sub")).to_contain_text("v1.10.1")
                 assert not research_requests, (
                     "report should only load after opening the research tab"
                 )

@@ -2392,6 +2392,7 @@ def get_scanner_status(trade_date: str | None = None, *, now_bj: dt.datetime | N
         "push_live_enabled": push_live,
         "running": bool(SCANNER_STATE.get("running", False)) and thread_alive,
         "thread_alive": thread_alive,
+        "trade_date": t_date,
         "auto_health": health,
         "auto_health_message": health_msg,
         "session_phase": phase,

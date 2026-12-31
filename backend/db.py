@@ -62,6 +62,8 @@ DEFAULT_SETTINGS = {
         "morning_guard_enabled": True,
         "auto_start_monitor": True,
         "near_alert_pct": 0.5,
+        "holding_exit_observation": False,
+        "holding_add_observation": False,
     },
     "ai": {
         "provider": "openai_compat",

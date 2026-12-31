@@ -1446,3 +1446,36 @@ tbody tr:hover {
   color: #991b1b;
 }
 
+
+/* Independent chart column: right-side calculator never pushes forecast below it. */
+.chart-workspace {grid-template-columns: minmax(180px, 218px) minmax(0, 1fr) minmax(275px, 315px);gap:12px}
+.chart-main-col {display:flex;flex-direction:column;min-width:0;gap:12px}
+.chart-main-col > .card {min-width:0}
+.chart-main-col .chart-bottom-dock {margin-top:0;min-width:0}
+.chart-main-col .dock-tabs {padding:8px;gap:5px}
+.chart-main-col .dock-tab {flex:1;padding:7px 8px;white-space:normal}
+.chart-main-col .dock-pane {padding:12px}
+.chart-main-col .rolling-cards-grid {grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+.chart-main-col .table-wrap {max-width:100%;overflow:auto}
+.chart-main-col .table-wrap table {min-width:540px}
+.decision-tabs {display:flex;gap:4px;flex-wrap:wrap;margin-bottom:10px}
+.decision-tabs button {flex:1}
+.plan-reminder-state,.watch-monitor-state {border:1px solid #dce5ef;border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+.watch-monitor-state {margin:8px 10px 0}
+.plan-card-quote {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;margin:9px 0}
+.plan-card-quote > div {background:white;border:1px solid var(--border);border-radius:7px;padding:6px;text-align:center;min-width:0}
+.plan-card-quote b {font-size:15px;display:block;font-variant-numeric:tabular-nums}
+.plan-card-summary {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0}
+.plan-card-tech {overflow-wrap:anywhere;font-size:11px;margin-top:8px}
+#holdingPreview .field {margin:10px 0}
+#addPreviewResult table {width:100%;font-size:12px}
+#addPreviewResult td,#addPreviewResult th {padding:6px;text-align:right}
+#addPreviewResult td:first-child,#addPreviewResult th:first-child {text-align:left}
+[hidden] {display:none!important}
+@media (max-width:1380px) and (min-width:1221px) {
+  .chart-workspace {grid-template-columns:180px minmax(0,1fr) 275px;gap:10px}
+  .chart-main-col .chart-stage {flex-direction:column}
+  .chart-main-col .orderbook-panel {width:100%;max-width:none;flex-basis:auto}
+}
+@media (max-width:1220px) {.chart-workspace {grid-template-columns:200px minmax(0,1fr)} .calc-panel{grid-column:1/-1}}
+@media (max-width:860px) {.chart-workspace{grid-template-columns:minmax(0,1fr)}}

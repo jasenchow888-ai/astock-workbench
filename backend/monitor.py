@@ -56,6 +56,7 @@ _STOP_EVENT = threading.Event()
 _MONITOR_THREAD: threading.Thread | None = None
 _EVAL_LOCK = threading.Lock()
 _RECENT_ALERT_KEYS: dict[str, dict] = {}
+_HOLDING_OBS_PREV: dict = {}
 _LAST_PATROL_TS: float | None = None
 _MAX_PUSH_RETRIES = 3
 _RETRY_BACKOFF_SEC = 60.0
@@ -700,6 +701,12 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
         # A. 实盘持仓股：硬止损全天生效，软止损与破MA5仅尾盘 14:40-14:57 确认；风险严格优先于止盈；不受早盘保护与额度限制
         pending_risk={}
+        obs_candidates=[]
+        obs_enabled = settings.get("schedule", {})
+        obs_open = session["is_open"] and (570<=mins_now<690 or 780<=mins_now<900)
+        for key in list(_HOLDING_OBS_PREV):
+            if key[0]!=today_str or key[1] not in {t["id"] for t in open_trades}:
+                _HOLDING_OBS_PREV.pop(key,None)
         def risk_alert(code,name,key,reason,threshold,kind,title,body,price):
             group=pending_risk.setdefault((t.get("account_id"),code,reason),[])
             group.append((code,name,key,reason,threshold,kind,title,body,price))
@@ -710,6 +717,7 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             q = quotes.get(c)
             q_ok, q_reason = is_quote_fresh_for_live(q, now_bj=now_dt, require_afternoon_fresh=True)
             if not q_ok:
+                _HOLDING_OBS_PREV.pop((today_str,t["id"]),None)
                 quote_warnings[c] = q_reason
                 holding_degraded = True
                 if c not in counted:
@@ -797,6 +805,9 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
                     risk_alert(c, name, entity, "hold_expiry", str(planned), "info", "计划持有期到期",
                                f"{name} 已持有 {held_days} 天，达到计划 {planned} 天。请人工复核是否继续持有。{t1_note}", price)
 
+            if obs_open and (obs_enabled.get("holding_exit_observation") or obs_enabled.get("holding_add_observation")):
+                obs_candidates.append((t,q,locked,risk_triggered,high_today))
+        # All existing risk events are enqueued before any observation work.
         for group in sorted(pending_risk.values(),key=lambda g:g[0][3]!="hard_stop"):
             if len(group)==1:
                 _emit(*group[0])
@@ -828,11 +839,71 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             mkt = {"level": "unconfirmed", "entry_blocked": True, "freshness": "stale", "is_demo": False}
             quote_warnings["000001"] = f"大盘指数状态异常"
 
+        if obs_candidates:
+            from . import holding_observations as ho, portfolio_risk, minute_archive, ledger
+            from .strategies import pullback_research_features
+            try:
+                def observe(code,name,entity,reason,title,body,price):
+                    key=f"{today_str}:{entity}:{reason}:daily"
+                    rec=_RECENT_ALERT_KEYS.get(key) or {}
+                    if rec.get("completed") or rec.get("local_logged"):
+                        return
+                    _emit(code,name,entity,reason,"daily","info",title,body,price)
+                for t,q,locked,risk,peak in obs_candidates:
+                    c,n=t["code"],t["name"]
+                    key=(today_str,t["id"])
+                    previous=_HOLDING_OBS_PREV.get(key)
+                    bid=ho.valid_px(q.get("bid1"))
+                    if bid:
+                        _HOLDING_OBS_PREV[key]=(bid,now_dt.timestamp())
+                    else:
+                        _HOLDING_OBS_PREV.pop(key,None)
+                    if obs_enabled.get("holding_exit_observation") and not risk and previous and 0<now_dt.timestamp()-previous[1]<=120:
+                        for reason,title,body in ho.exit_observations(t,bid,previous[0],peak,settings["account"],locked=locked):
+                            observe(c,n,f"holding_obs_{t['id']}",reason,title,
+                                f"{n} 批次 #{t['id']}：{body} 不是卖出指令，券商可卖数量、费用与成交须复核。",bid)
+                if obs_enabled.get("holding_add_observation") and mkt.get("level") in ("red","yellow","green"):
+                    for c in {x[0]["code"] for x in obs_candidates}:
+                        batch=[x for x in obs_candidates if x[0]["code"]==c]
+                        # Every open lot must have fresh quotes, defined protection and no adverse risk.
+                        if len(batch)!=sum(t["code"]==c for t in open_trades):
+                            continue
+                        t,q,_,_,_=batch[0]
+                        ask,bid=ho.valid_px(q.get("ask1")),ho.valid_px(q.get("bid1"))
+                        if not ask or not bid or any(r or not ho.valid_px(b["hard_stop"]) or not ho.valid_px(b["soft_stop"])
+                            or bid<=max(float(b["hard_stop"]),float(b["soft_stop"])) for b,_,_,r,_ in batch):
+                            continue
+                        key=f"{today_str}:holding_obs_{c}:holding_add_stabilized:daily"
+                        if (_RECENT_ALERT_KEYS.get(key) or {}).get("local_logged"):
+                            continue
+                        recent=[b for b in local_holding_bars(c) if b.get("date","")<today_str]
+                        if not recent or ledger.next_day(recent[-1]["date"])!=today_str:
+                            continue
+                        feat=pullback_research_features(recent)
+                        if not feat or feat["ma_slope_3d_pct"]["20"]<=0:
+                            continue
+                        stable=ho.stabilization(minute_archive.get_bars(c,today_str),now_dt,bid,ask)
+                        if not stable:
+                            continue
+                        hard=max(float(b["hard_stop"]) for b,_,_,_,_ in batch)
+                        preview=portfolio_risk.add_preview(c,100,ask,hard,today_str)
+                        if not preview.get("constraints_passed"):
+                            continue
+                        observe(c,t["name"],f"holding_obs_{c}","holding_add_stabilized","持仓企稳复核（非加仓指令）",
+                            f"{t['name']} 最新6根真实分钟线企稳，短窗VWAP {stable['vwap']:.4f}，MA20三日斜率向上；"
+                            f"100股仅作风险试算，整仓保护净亏估计 {preview['after']['risk']:.2f} 元。"
+                            f"大盘{mkt.get('level')}，未通过正式新仓终审，未占用现金或额度，不因下跌摊薄成本。",bid)
+            except Exception:
+                event("holding","FAILED",at=now_dt,manual=force)
+
         market_entry_blocked = bool(mkt.get("entry_blocked", True)) or mkt.get("level") in ("red", "unconfirmed")
         if not codes:
             if state_dirty:
                 _save_delivery_state(today_str)
             MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+            MONITOR_STATE["last_check_stamp"] = now_dt.isoformat()
+            if not force:
+                MONITOR_STATE["last_auto_patrol_stamp"] = now_dt.isoformat()
             MONITOR_STATE["last_duration_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
             MONITOR_STATE["checked_count"] = 0
             MONITOR_STATE["quote_warnings"] = quote_warnings
@@ -1094,6 +1165,9 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
 
         MONITOR_STATE["snapshots"] = quotes
         MONITOR_STATE["last_check_at"] = now_dt.strftime("%H:%M:%S")
+        MONITOR_STATE["last_check_stamp"] = now_dt.isoformat()
+        if not force:
+            MONITOR_STATE["last_auto_patrol_stamp"] = now_dt.isoformat()
         MONITOR_STATE["last_duration_ms"] = dur_ms
         MONITOR_STATE["checked_count"] = len(codes)
         MONITOR_STATE["quote_warnings"] = quote_warnings
@@ -1141,6 +1215,7 @@ def _start_monitor():
     MONITOR_STATE["generation"]=MONITOR_STATE.get("generation",0)+1
     _STOP_EVENT.clear()
     MONITOR_STATE["running"] = True
+    MONITOR_STATE.pop("last_auto_patrol_stamp", None)
 
     def _loop():
         while not _STOP_EVENT.is_set():
@@ -1178,5 +1253,25 @@ def stop_monitor() -> dict:
 
 
 def get_monitor_state() -> dict:
-    return dict(MONITOR_STATE, thread_alive=bool(_MONITOR_THREAD and _MONITOR_THREAD.is_alive()),
-                phone_confirmed=False)
+    now = now_beijing()
+    session = get_market_session_info(now)
+    alive = bool(_MONITOR_THREAD and _MONITOR_THREAD.is_alive())
+    age = None
+    try:
+        age = (now - dt.datetime.fromisoformat(MONITOR_STATE["last_auto_patrol_stamp"])).total_seconds()
+        if age < 0:
+            age = None
+    except (ValueError, KeyError, TypeError):
+        pass
+    if not MONITOR_STATE.get("running") or not alive:
+        health = "paused"
+    elif not session["is_open"]:
+        health = "idle_closed"
+    elif MONITOR_STATE.get("holding_protection_degraded") or MONITOR_STATE.get("quote_warnings"):
+        health = "degraded"
+    elif age is None or age > 120:
+        health = "waiting"
+    else:
+        health = "healthy"
+    return dict(MONITOR_STATE, thread_alive=alive, patrol_health=health,
+                last_auto_patrol_age_sec=age, session=session, phone_confirmed=False)

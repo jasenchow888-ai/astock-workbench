@@ -737,6 +737,7 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         raise HTTPException(400, str(exc))
     now = now_beijing()
     day = trade_date or str(now.date())
+    from backend.strategies import get_market_session_info
     forecast_scheduler.register_active_view_code(code)
     versions = traj_mod.get_versions(code, day)
     checks = traj_mod.get_node_checks(code, day)
@@ -748,28 +749,22 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
     gap_stress = traj_mod.gap_stress_test(last_close, 100) if last_close > 0 else []
     real_m1 = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
     rolling = rolling_forecast.get_stock_rolling_summary(code, day)
-    # Objective deviation attribution on latest completed 1m price vs active trajectory
-    active_v = versions.get("V2") or versions.get("V1") or versions.get("V0")
+    # Compare each frozen version only with actual minutes that occurred AFTER issuance.
+    # A same-time interpolated reference is descriptive, not an extra scored node.
+    deviations = {}
     latest_px = float(real_m1[-1]["close"]) if real_m1 else None
-    pred_p = pred_l = pred_h = sup_l = res_l = None
-    if active_v:
-        struct = active_v.get("structure") or {}
-        sup_l = (struct.get("support_band") or {}).get("low")
-        res_l = (struct.get("resistance_band") or {}).get("high")
-        traj_pts = active_v.get("trajectory") or []
-        if traj_pts:
-            # Match closest trajectory point to latest completed minute (or latest point)
-            cur_t = real_m1[-1]["time"] if real_m1 else now.strftime("%H:%M")
-            pt = min(traj_pts, key=lambda x: abs((int(x["time"][:2]) * 60 + int(x["time"][3:5])) - (int(cur_t[:2]) * 60 + int(cur_t[3:5]))))
-            pred_p, pred_l, pred_h = pt.get("pred"), pt.get("low"), pt.get("high")
     vwap_info = rolling_forecast.compute_vwap_verified(real_m1) if real_m1 else {"vwap": None}
-    deviation = rolling_forecast.analyze_deviation(
-        actual_price=latest_px, pred_price=pred_p, pred_low=pred_l, pred_high=pred_h,
-        vwap=vwap_info.get("vwap"), support=sup_l, resistance=res_l,
+    for vk, version in versions.items():
+        deviations[vk] = traj_mod.describe_frozen_deviation(
+            version, day, real_m1[-1] if real_m1 else None, vwap=vwap_info.get("vwap")
+        )
+    deviation = deviations.get("V2") or deviations.get("V1") or deviations.get("V0") or rolling_forecast.analyze_deviation(
+        actual_price=latest_px, pred_price=None, pred_low=None, pred_high=None
     )
     return {
         "code": code,
         "trade_date": day,
+        "market_session": get_market_session_info(now),
         "is_demo": bool(is_demo),
         "versions": versions,
         "node_checks": checks,
@@ -780,6 +775,7 @@ def api_stock_trajectory(code: str, trade_date: str = ""):
         "real_m1_bars": [{"time": b["time"], "close": b["close"], "high": b["high"], "low": b["low"], "volume": b["volume"]} for b in real_m1],
         "rolling": rolling,
         "deviation": deviation,
+        "deviation_by_version": deviations,
         "leaderboard": rolling_forecast.cached_leaderboard(window_days=20),
         "minute_archive": minute_archive.archive_stats(),
         "minute_day_completeness": minute_archive.day_completeness(code, day, now_bj=now),
@@ -979,6 +975,16 @@ def plan_history(code:str, as_of:str=""):
 @app.get("/api/portfolio/risk")
 def portfolio_snapshot():
     return portfolio_risk.snapshot()
+
+@app.get("/api/portfolio/trade-replay")
+def portfolio_trade_replay(account_type:str="real", limit:int=100):
+    from backend import trade_replay
+    try:
+        return trade_replay.review(account_type=account_type,limit=limit)
+    except ValueError as exc:
+        raise HTTPException(400,str(exc))
+    except sqlite3.OperationalError:
+        raise HTTPException(503,"本地复盘数据暂不可用，请核对账本与分钟归档")
 
 @app.post("/api/portfolio/add-preview")
 def add_preview(payload:dict):
@@ -1394,12 +1400,14 @@ def api_monitor_status():
 
 @app.post("/api/monitor/start")
 def api_monitor_start():
-    return start_monitor()
+    start_monitor()
+    return get_monitor_state()
 
 
 @app.post("/api/monitor/stop")
 def api_monitor_stop():
-    return stop_monitor()
+    stop_monitor()
+    return get_monitor_state()
 
 
 @app.post("/api/monitor/check-now")

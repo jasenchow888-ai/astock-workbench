@@ -17,6 +17,8 @@ const trajectoryView = (() => {
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[m]));
   const el = (id) => document.getElementById(id);
 
+  const featureStats = fs => ({...fs, ...(fs?.build_state || {}), symbols:fs?.symbols ?? fs?.stocks ?? null});
+  const featureText = fs => fs.symbols == null ? "股票数待核" : fs.symbols+" 股 / "+(fs.total_rows ?? 0)+" 条";
   function _setNotice(msg, kind = "info") {
     _notice = msg || "";
     _noticeKind = kind;
@@ -35,7 +37,7 @@ const trajectoryView = (() => {
     _pollTimer = setInterval(async () => {
       try {
         const cfg = await api("/api/v19/config");
-        const fs = cfg.feature_store || {};
+        const fs = featureStats(cfg.feature_store || {});
         if (_data) _data.feature_store = fs;
         if (fs.running) {
           const prog = fs.total_stocks ? `${fs.stocks_processed || 0}/${fs.total_stocks} 股` : (fs.phase || "处理中...");
@@ -44,8 +46,10 @@ const trajectoryView = (() => {
           _stopPoll();
           if (fs.last_error) {
             _setNotice(`⚠️ 特征库构建异常：${fs.last_error}`, "warn");
+          } else if (!(fs.symbols > 0 && fs.total_rows > 0)) {
+            _setNotice(`特征库尚无可确认有效数据：${featureText(fs)}`, "warn");
           } else {
-            _setNotice(`✅ 全市场特征库已就绪：共 ${fs.stocks || 0} 只股票 / ${fs.total_rows || 0} 条样本`, "ok");
+            _setNotice(`✅ 全市场特征库已有数据：${featureText(fs)}`, "ok");
             if (_code) await load(_code);
           }
         }
@@ -68,7 +72,7 @@ const trajectoryView = (() => {
       if (vers.length && !r.versions[_activeVer]) {
         _activeVer = vers[vers.length - 1];
       }
-      if (r.feature_store && r.feature_store.running) {
+      if (featureStats(r.feature_store || {}).running) {
         _ensureBuildPoll();
       }
       render();
@@ -241,6 +245,7 @@ const trajectoryView = (() => {
       WAITING_CONFIRM: "等待连续确认",
       CONFIRMED: "条件正式满足",
       VOIDED: "机会作废",
+      STANDBY: "观察待定",
     };
     return map[stage] || stage || "观察中";
   }
@@ -347,7 +352,7 @@ const trajectoryView = (() => {
         </table>
       </div>
 
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-bottom:14px">
+      <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-bottom:14px">
         <div>
           <div style="font-weight:700;font-size:13px;margin-bottom:6px">今日全天十节点核验明细</div>
           <div class="table-wrap">
@@ -370,7 +375,7 @@ const trajectoryView = (() => {
 
       <div style="padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12px;margin-bottom:12px">
         <b>分钟数据库覆盖与采集队列</b>：全库已归档 ${ma.symbols ?? ma.stocks ?? 0} 股 / ${ma.trading_days ?? ma.trade_days ?? 0} 交易日 / ${ma.complete_bars || 0} 根完整 1m K线；
-        当前股应采集窗口 <b>${esc(mdc.expected_window || "--")}</b> 完整率 <b>${mdc.expected_window_completeness_pct != null ? mdc.expected_window_completeness_pct + "%" : "未开始"}</b>（全天240根口径 ${mdc.full_day_completeness_pct ?? 0}%，排除未来分钟 ${mdc.future_bars_excluded || 0} 根）。
+        当前股应采集窗口 <b>${esc(mdc.expected_window || "--")}</b> 完整率 <b>${mdc.expected_window_completeness_pct != null ? mdc.expected_window_completeness_pct + "%" : "未开始"}</b>（${mdc.expected_complete_bars ?? "--"}/${mdc.expected_bars ?? "--"} 根；全天常规 ${mdc.regular_complete_bars ?? "--"}/240 根，${mdc.full_day_completeness_pct ?? 0}%；额外时点 ${mdc.extra_complete_bars ?? 0} 根；未来排除 ${mdc.future_bars_excluded || 0} 根）。
         ${qst.status_note ? `<br>采集队列：${esc(qst.status_note)}` : (qst.capacity ? `<br>采集队列：活跃 ${qst.active_count ?? (qst.active || []).length}/${qst.capacity} 只，排队 ${qst.queued_count ?? (qst.queued || []).length} 只` : "")}
         ${mdc.missing_reason ? `<br>说明：${esc(mdc.missing_reason)}` : ""}
       </div>
@@ -422,7 +427,8 @@ const trajectoryView = (() => {
       .join(" ");
 
     const dis = _busy ? "disabled" : "";
-    const fsRunning = !!(_data.feature_store && _data.feature_store.running);
+    const fsRunning = !!featureStats(_data.feature_store || {}).running;
+    const advancedOpen=el("trajectoryAdvanced")?.open || false;
     const actions = `
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
         ${verTabs}
@@ -435,16 +441,18 @@ const trajectoryView = (() => {
           <input type="checkbox" ${_showCompareAll ? "checked" : ""} onchange="trajectoryView.toggleCompareAll(this.checked)" />
           <span>叠加对比 V0/V1/V2</span>
         </label>
-        <span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">
+        <button class="btn btn-sm btn-primary" ${dis} onclick="trajectoryView.runRolling()">更新滚动预测</button>
+      </div>
+      <details id="trajectoryAdvanced" ${advancedOpen?"open":""} style="margin-bottom:8px"><summary>模型管理与手动补算</summary>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
           <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V0',false)">生成 V0 盘前</button>
           <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V1',false)">生成 V1 竞价</button>
           <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V2',false)">生成 V2 午盘</button>
-          <button class="btn btn-sm btn-primary" ${dis} onclick="trajectoryView.runRolling()">更新 1/3/5/15/30分滚动预测</button>
           <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V0',true)">研究补算</button>
           <button class="btn btn-sm" ${fsRunning ? "disabled" : ""} onclick="trajectoryView.buildFeatureStore()">${fsRunning ? "特征库构建中..." : "构建全市场特征库"}</button>
           <button class="btn btn-sm" onclick="trajectoryView.exportMd()">导出给 GPT/Gemini</button>
-        </span>
-      </div>`;
+        </div>
+      </details>`;
 
     let noticeHtml = "";
     if (_notice) {
@@ -457,7 +465,7 @@ const trajectoryView = (() => {
       noticeHtml = `<div style="margin-bottom:8px;padding:7px 10px;border-radius:7px;font-size:12px;${nStyle}">${esc(_notice)}</div>`;
     }
 
-    const dev = _data.deviation || {};
+    const dev = _activeHorizon==="day" ? (_data.deviation_by_version?.[_activeVer] || _data.deviation || {}) : {};
     const devCls = dev.severity === "high" ? "high" : dev.deviated ? "warn" : "";
     const devHtml = dev.summary
       ? `<div class="deviation-banner ${devCls}"><b>客观偏差分析</b>：${esc(dev.summary)}</div>`
@@ -473,7 +481,7 @@ const trajectoryView = (() => {
         if (!r) {
           return `<div class="rolling-card ${actCls}" style="cursor:pointer" onclick="trajectoryView.selectHorizon('${h}')">
             <div><b>未来 ${h} 分钟</b> <span class="badge ${isExp ? "badge-yellow" : "badge-blue"}">${isExp ? "实验" : "滚动"}</span></div>
-            <div class="muted" style="margin-top:4px">待真实已完成 1m K 线触发</div>
+            <div class="muted" style="margin-top:4px">${_data.market_session?.is_open===false?"非交易时段 · 今日无此周期预测记录":"等待真实已完成分钟数据"}</div>
           </div>`;
         }
         const pct = r.ref_price > 0 ? (((r.pred_price - r.ref_price) / r.ref_price) * 100).toFixed(2) : "0.00";
@@ -481,15 +489,15 @@ const trajectoryView = (() => {
           <div><b>未来 ${h} 分钟</b> <span class="badge ${isExp ? "badge-yellow" : "badge-blue"}">${isExp ? "实验研究" : "盘中滚动"}</span></div>
           <div class="num" style="margin-top:2px">中位 <b>${Number(r.pred_price).toFixed(2)}</b> (${pct}%)</div>
           <div class="num muted">未校准参考带 ${Number(r.pred_low).toFixed(2)} ~ ${Number(r.pred_high).toFixed(2)}</div>
-          <div class="muted" style="font-size:11px">截止 ${esc(r.data_cutoff_time)} → 目标 ${esc(r.target_time)}</div>
+          <div class="muted" style="font-size:11px">${r.run_mode==="research"?"历史研究补算 · ":""}截止 ${esc(r.data_cutoff_time)} → 目标 ${esc(r.target_time)} · ${r.status==="verified"?"已核验":r.is_cross_session?"跨休市不混评":_data.market_session?.is_open===false?"休市 · 历史记录":"待核验"}</div>
         </div>`;
       })
       .join("");
 
-    const fs = _data.feature_store || {};
+    const fs = featureStats(_data.feature_store || {});
     const fsProgress = fs.running
       ? `构建中 ${fs.stocks_processed || 0}/${fs.total_stocks || "?"} 股`
-      : `${fs.stocks || 0} 股 / ${fs.total_rows || 0} 条`;
+      : featureText(fs);
 
     let dailyDetailHtml = "";
     if (v) {
@@ -498,7 +506,7 @@ const trajectoryView = (() => {
       const credMap = { high: "高可信", medium: "中可信", low: "低可信", insufficient: "样本不足" };
       const credLabel =
         typeof sim.credibility === "string"
-          ? credMap[sim.credibility] || sim.credibility
+          ? credMap[sim.credibility] || (sim.credibility==="research_ok"?"研究参考（非交易概率）":"可信度待核")
           : (sim.credibility && sim.credibility.label) || "研究参考";
       const scObj = v.scenarios || {};
       const branchesList = Array.isArray(scObj)
