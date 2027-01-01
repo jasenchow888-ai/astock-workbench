@@ -51,23 +51,74 @@ def normalize_price_basis(val: str | None, default: str = PRICE_BASIS_UNKNOWN) -
 
 def infer_bars_price_basis(bars: list[dict], default: str = PRICE_BASIS_UNKNOWN) -> str:
     """Inspect explicit price_basis tags across a bar sequence.
-    Returns 'mixed_basis' if multiple incompatible bases coexist within one list."""
+    - Returns 'mixed_basis' if multiple incompatible known bases coexist within one list.
+    - Returns PRICE_BASIS_UNKNOWN if ANY bar explicitly carries 'unknown' (e.g. legacy untagged CSV!).
+    - Falls back to `default` ONLY when bars carry no price_basis/adjust key at all."""
     if not bars:
         return default
     seen: set[str] = set()
+    has_explicit_unknown = False
     for b in bars:
         if not isinstance(b, dict):
             continue
-        raw_tag = b.get("price_basis") or b.get("adjust")
-        if raw_tag:
-            norm = normalize_price_basis(str(raw_tag), default=PRICE_BASIS_UNKNOWN)
-            if norm != PRICE_BASIS_UNKNOWN:
+        has_key = ("price_basis" in b) or ("adjust" in b)
+        raw_tag = b.get("price_basis") if "price_basis" in b else b.get("adjust")
+        if has_key:
+            norm = normalize_price_basis(str(raw_tag or ""), default=PRICE_BASIS_UNKNOWN)
+            if norm == PRICE_BASIS_UNKNOWN:
+                has_explicit_unknown = True
+            else:
                 seen.add(norm)
-    if not seen:
-        return default
     if len(seen) > 1:
         return "mixed_basis"
+    if has_explicit_unknown:
+        return "mixed_basis" if seen else PRICE_BASIS_UNKNOWN
+    if not seen:
+        return default
     return next(iter(seen))
+
+
+def _raw_daily_cache_dir() -> str:
+    """Independent directory for confirmed raw_unadjusted daily bars; NEVER overwrites user legacy CSVs."""
+    try:
+        from . import db as _db
+        base = _db.STORAGE_DIR
+    except Exception:
+        base = STORAGE_DIR
+    return os.path.join(base, "raw_daily_cache")
+
+
+def _raw_daily_cache_path(code: str) -> str:
+    return os.path.join(_raw_daily_cache_dir(), f"{str(code).zfill(6)}.csv")
+
+
+def identify_legacy_csv_source(
+    path: str,
+    *,
+    code: str = "",
+    fieldnames: list[str] | None = None,
+) -> tuple[str, bool]:
+    """v1.10.4.4 Item 1: Identify historical legacy Tencent QFQ CSVs that lack an explicit price_basis column.
+    Returns `(source_label, legacy_qfq_suspected)`.
+    - Legacy v1.6.2..v1.10.4.2 `_save_bars_csv` wrote exact 9-column header
+      `date,open,high,low,close,volume,amount,turnover,amount_estimated` from Tencent `qfq` sync,
+      and recorded synced codes in meta `kline_finalized_dates`.
+    """
+    c6 = str(code or "").strip()
+    if not c6 and path:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if stem.isdigit() and len(stem) == 6:
+            c6 = stem
+    try:
+        fin = get_meta("kline_finalized_dates", {})
+        if isinstance(fin, dict) and c6 and c6 in fin:
+            return "legacy_tencent_qfq_csv", True
+    except Exception:
+        pass
+    cols = [str(x or "").strip().lower() for x in (fieldnames or [])]
+    if cols == ["date", "open", "high", "low", "close", "volume", "amount", "turnover", "amount_estimated"]:
+        return "legacy_tencent_qfq_csv", True
+    return "legacy_csv_unknown", False
 
 
 LOCAL_DATA_DIR = os.path.join(STORAGE_DIR, "data")
@@ -524,6 +575,8 @@ def _read_csv_bars(path: str) -> list[dict]:
         return bars
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         reader = csv.DictReader(f)
+        fnames = list(reader.fieldnames or [])
+        legacy_src, legacy_qfq_suspected = identify_legacy_csv_source(path, fieldnames=fnames)
         for r in reader:
             try:
                 d_str = str(r.get("date") or r.get("日期") or "").strip()[:10]
@@ -537,33 +590,78 @@ def _read_csv_bars(path: str) -> list[dict]:
                 a = round(raw_a, 2) if (raw_a is not None and raw_a > 0 and not est_flag) else None
                 raw_t = _parse_optional_float(r.get("turnover") if "turnover" in r else r.get("换手率"))
                 t = round(raw_t, 2) if (raw_t is not None and raw_t > 0) else None
-                raw_basis = str(r.get("price_basis") or r.get("adjust") or "").strip().lower()
-                if raw_basis in ("qfq", "qfq_forward_adjusted", "forward_adjusted"):
+
+                # v1.10.4.4 Item 1: Missing price_basis MUST be marked 'unknown', NEVER defaulted to 'raw_unadjusted'!
+                raw_basis = str(r.get("price_basis") or r.get("adjust") or "").strip()
+                p_basis = normalize_price_basis(raw_basis, default=PRICE_BASIS_UNKNOWN)
+
+                row_src = str(r.get("source") or "").strip()
+                if not row_src:
+                    row_src = legacy_src if p_basis == PRICE_BASIS_UNKNOWN else "local_csv"
+                # If explicit source wasn't accompanied by price_basis, keep p_basis=unknown unless source is explicitly raw/qfq
+                if p_basis == PRICE_BASIS_UNKNOWN and row_src in ("tencent_day_qfq",):
                     p_basis = PRICE_BASIS_QFQ
-                elif raw_basis in ("hfq", "hfq_backward_adjusted", "backward_adjusted"):
-                    p_basis = PRICE_BASIS_HFQ
+
+                raw_cc = str(r.get("confirmed_close") or "").strip().lower()
+                if raw_cc in ("1", "true", "yes"):
+                    conf_close: bool | None = True
+                elif raw_cc in ("0", "false", "no"):
+                    conf_close = False
                 else:
-                    p_basis = PRICE_BASIS_RAW
+                    conf_close = None
+
                 if d_str and c > 0 and v >= 0:
-                    bars.append(
-                        {
-                            "date": d_str,
-                            "open": round(o, 2),
-                            "high": round(h, 2),
-                            "low": round(l, 2),
-                            "close": round(c, 2),
-                            "volume": int(v),
-                            "amount": a,
-                            "amount_estimated": a is None,
-                            "turnover": t,
-                            "price_basis": p_basis,
-                            "source": "local_csv",
-                        }
-                    )
+                    bar_obj = {
+                        "date": d_str,
+                        "open": round(o, 2),
+                        "high": round(h, 2),
+                        "low": round(l, 2),
+                        "close": round(c, 2),
+                        "volume": int(v),
+                        "amount": a,
+                        "amount_estimated": a is None,
+                        "turnover": t,
+                        "price_basis": p_basis,
+                        "source": row_src,
+                        "confirmed_close": conf_close,
+                    }
+                    if p_basis == PRICE_BASIS_UNKNOWN and legacy_qfq_suspected:
+                        bar_obj["legacy_qfq_suspected"] = True
+                    bars.append(bar_obj)
             except Exception:
                 continue
     bars.sort(key=lambda x: x["date"])
     return bars
+
+
+def _read_raw_daily_cache(code: str, limit: int = 200) -> list[dict]:
+    """Read confirmed raw_unadjusted daily bars from the independent raw_daily_cache directory."""
+    p = _raw_daily_cache_path(code)
+    if not os.path.isfile(p):
+        return []
+    bars = _read_csv_bars(p)
+    if not bars:
+        return []
+    if infer_bars_price_basis(bars, default=PRICE_BASIS_UNKNOWN) != PRICE_BASIS_RAW:
+        return []
+    return bars[-limit:]
+
+
+def _save_raw_daily_cache(code: str, bars: list[dict]) -> str | None:
+    """Persist confirmed raw_unadjusted daily bars into independent raw_daily_cache (NEVER overwrites legacy CSVs!)."""
+    if not bars:
+        return None
+    raw_only = [
+        dict(b, price_basis=PRICE_BASIS_RAW, source=str(b.get("source") or "tencent_day_raw"))
+        for b in bars
+        if normalize_price_basis(str(b.get("price_basis") or ""), default=PRICE_BASIS_UNKNOWN) == PRICE_BASIS_RAW
+        and float(b.get("close") or 0) > 0
+    ]
+    if not raw_only:
+        return None
+    p = _raw_daily_cache_path(code)
+    _save_bars_csv(p, raw_only)
+    return p
 
 
 _MEM_CACHE: dict[str, tuple[float, object]] = {}
@@ -1406,14 +1504,16 @@ def load_stock_bars_for_forecast(
     required_basis: str = PRICE_BASIS_RAW,
     for_verification: bool = False,
 ) -> dict:
-    """P0-2 / v1.10.4.3 Item 2: Dedicated daily-bar loader for forecast generation & verification.
+    """P0-2 / v1.10.4.3 / v1.10.4.4 Item 1: Unified raw-price daily-bar loader for ALL forecast & verification entries.
 
-    - Strictly rejects demo bars (never feeds synthetic data into prediction or scoring).
-    - Strictly enforces raw_unadjusted price basis (rejects qfq/hfq/mixed/recalc bars; never treats <2.5% diff as same basis).
-    - Checks latest confirmed trading date against `required_date`; post-close refresh bypasses pre-close cache.
-    - When local CSV is stale, performs rate-limited remote refresh via Tencent RAW daily (`adjust="none"`,
-      yielding to active holding patrol) and validates strict price-basis compatibility before accepting.
-    - Explicitly distinguishes: `fresh`, `refreshed_live`, `stale_data`, `source_error`, `demo_rejected`, `basis_mismatch`.
+    - Strictly rejects demo bars.
+    - Legacy CSVs lacking `price_basis` are tagged `unknown` (NEVER defaulted to `raw_unadjusted`).
+    - When local bars have `unknown`, `qfq`, `hfq`, or `mixed_basis` (including legacy Tencent QFQ CSVs):
+      1) Checks independent `raw_daily_cache/{code}.csv` first (NEVER overwrites user's legacy CSV!).
+      2) Re-fetches confirmed raw unadjusted bars via `fetch_tencent_raw_daily_bars()` and persists ONLY into
+         the independent `raw_daily_cache/{code}.csv` with persisted `price_basis`, `source`, `confirmed_close`.
+      3) If unavailable, returns `ok=False` with `status='unknown_basis'` or `'basis_mismatch'` (never fakes raw!).
+    - Post-close (`>= 15:05`) refresh strictly bypasses pre-close unconfirmed cache.
     """
     from . import db as _db, model_inference as _mi
     c = str(code).zfill(6)
@@ -1422,59 +1522,6 @@ def load_stock_bars_for_forecast(
     today_str = ref_now.date().isoformat()
     allow_today_close = (ref_now.hour, ref_now.minute) >= (15, 5)
     confirmed_phase = "post_close" if allow_today_close else "pre_close"
-
-    bars, is_demo = load_stock_bars(c, limit=limit)
-    if is_demo or not bars:
-        return {
-            "ok": False, "fresh": False, "status": "demo_rejected", "is_demo": True,
-            "data_source_error": False, "source": "demo", "last_date": "",
-            "expected_date": exp_date, "bars": [], "price_basis": PRICE_BASIS_UNKNOWN,
-            "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
-            "reason": "仅存在演示数据或无真实日线，禁止参与预测与评分",
-        }
-
-    # Check if local/fallback bars already carry an incompatible price_basis (e.g. load_stock_bars fell back to QFQ)
-    local_basis = infer_bars_price_basis(bars, default=PRICE_BASIS_RAW)
-    if required_basis == PRICE_BASIS_RAW and local_basis in (PRICE_BASIS_QFQ, PRICE_BASIS_HFQ, "mixed_basis"):
-        if not allow_remote_refresh:
-            return {
-                "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
-                "data_source_error": True, "source": "conflict", "last_date": "",
-                "expected_date": exp_date, "bars": [], "price_basis": local_basis,
-                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
-                "reason": f"行情口径为 {local_basis}，与预测/核验要求的原始未复权({PRICE_BASIS_RAW})冲突",
-            }
-        # Re-fetch explicitly using raw unadjusted endpoint
-        _db.yield_if_patrol_active(max_wait=0.02)
-        try:
-            raw_live = fetch_tencent_raw_daily_bars(c, count=limit, bypass_cache=allow_today_close, now_bj=ref_now)
-        except Exception as exc:
-            return {
-                "ok": False, "fresh": False, "status": "source_error", "is_demo": False,
-                "data_source_error": True, "source": "tencent_raw_error", "last_date": "",
-                "expected_date": exp_date, "bars": [], "price_basis": local_basis,
-                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
-                "reason": f"原始未复权日线拉取异常({type(exc).__name__})",
-            }
-        if not raw_live:
-            return {
-                "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
-                "data_source_error": True, "source": "conflict", "last_date": "",
-                "expected_date": exp_date, "bars": [], "price_basis": local_basis,
-                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
-                "reason": f"仅获取到复权口径({local_basis})且原始未复权接口返回空，拒绝混用",
-            }
-        raw_basis = infer_bars_price_basis(raw_live, default=PRICE_BASIS_RAW)
-        if raw_basis != PRICE_BASIS_RAW:
-            return {
-                "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
-                "data_source_error": True, "source": "conflict", "last_date": "",
-                "expected_date": exp_date, "bars": [], "price_basis": raw_basis,
-                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
-                "reason": f"远端接口返回非原始口径({raw_basis})，拒绝用于预测或核验",
-            }
-        bars = raw_live[-limit:]
-        local_basis = PRICE_BASIS_RAW
 
     def _confirmed_last(blist: list[dict]) -> str:
         ds = [
@@ -1486,17 +1533,124 @@ def load_stock_bars_for_forecast(
         ]
         return max(ds) if ds else ""
 
+    bars, is_demo = load_stock_bars(c, limit=limit)
+    if is_demo or not bars:
+        # Even if legacy/default dir has only demo, check if independent raw_daily_cache already exists for this stock
+        cached_raw = _read_raw_daily_cache(c, limit=limit)
+        if cached_raw:
+            bars = cached_raw
+            is_demo = False
+        else:
+            return {
+                "ok": False, "fresh": False, "status": "demo_rejected", "is_demo": True,
+                "data_source_error": False, "source": "demo", "last_date": "",
+                "expected_date": exp_date, "bars": [], "price_basis": PRICE_BASIS_UNKNOWN,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": "仅存在演示数据或无真实日线，禁止参与预测与评分",
+            }
+
+    # Check price_basis on local bars: explicit 'unknown' (e.g. legacy CSV without price_basis!) or 'qfq'/'hfq'/'mixed'
+    # MUST NOT be accepted as raw_unadjusted! Re-fetch confirmed raw bars into independent raw_daily_cache!
+    local_basis = infer_bars_price_basis(bars, default=PRICE_BASIS_RAW)
+    local_src = str((bars[-1].get("source") if bars else "") or "local_csv")
+    legacy_qfq_flag = bool(any(b.get("legacy_qfq_suspected") for b in bars[-5:]))
+
+    if required_basis == PRICE_BASIS_RAW and local_basis in (PRICE_BASIS_UNKNOWN, PRICE_BASIS_QFQ, PRICE_BASIS_HFQ, "mixed_basis"):
+        # Step 1: Check independent raw_daily_cache first (never touches user's legacy CSV!)
+        cached_raw = _read_raw_daily_cache(c, limit=limit)
+        if cached_raw:
+            c_last = _confirmed_last(cached_raw)
+            if c_last >= exp_date:
+                return {
+                    "ok": True, "fresh": True, "status": "fresh", "is_demo": False,
+                    "data_source_error": False, "source": "raw_daily_cache",
+                    "last_date": c_last, "expected_date": exp_date, "bars": cached_raw,
+                    "price_basis": PRICE_BASIS_RAW, "corporate_action_detected": False,
+                    "confirmed_close_phase": confirmed_phase, "legacy_source": local_src,
+                    "legacy_qfq_suspected": legacy_qfq_flag, "reason": "",
+                }
+            # Cached raw exists but stale -> use it as raw baseline for refresh below
+            bars = cached_raw
+            local_basis = PRICE_BASIS_RAW
+            local_src = "raw_daily_cache"
+        else:
+            err_status = "unknown_basis" if local_basis == PRICE_BASIS_UNKNOWN else "basis_mismatch"
+            if not allow_remote_refresh:
+                return {
+                    "ok": False, "fresh": False, "status": err_status, "is_demo": False,
+                    "data_source_error": True, "source": local_src, "last_date": "",
+                    "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                    "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                    "legacy_qfq_suspected": legacy_qfq_flag,
+                    "reason": (
+                        f"本地日线口径不明确({local_basis}，来源 {local_src})，禁止默认当作原始未复权({PRICE_BASIS_RAW})用于预测或核验"
+                    ),
+                }
+            # Step 2: Re-fetch confirmed raw unadjusted bars and store ONLY in independent raw_daily_cache!
+            _db.yield_if_patrol_active(max_wait=0.02)
+            try:
+                raw_live = fetch_tencent_raw_daily_bars(c, count=limit, bypass_cache=allow_today_close, now_bj=ref_now)
+            except Exception as exc:
+                return {
+                    "ok": False, "fresh": False, "status": "source_error", "is_demo": False,
+                    "data_source_error": True, "source": local_src, "last_date": "",
+                    "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                    "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                    "legacy_qfq_suspected": legacy_qfq_flag,
+                    "reason": f"旧日线口径不明确({local_basis})且远端原始日线重采异常({type(exc).__name__})",
+                }
+            if not raw_live:
+                return {
+                    "ok": False, "fresh": False, "status": err_status, "is_demo": False,
+                    "data_source_error": True, "source": local_src, "last_date": "",
+                    "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                    "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                    "legacy_qfq_suspected": legacy_qfq_flag,
+                    "reason": f"旧日线口径为 {local_basis}({local_src}) 且原始未复权接口返回空，拒绝混用",
+                }
+            raw_basis = infer_bars_price_basis(raw_live, default=PRICE_BASIS_UNKNOWN)
+            if raw_basis != PRICE_BASIS_RAW:
+                return {
+                    "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
+                    "data_source_error": True, "source": "conflict", "last_date": "",
+                    "expected_date": exp_date, "bars": [], "price_basis": raw_basis,
+                    "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                    "legacy_qfq_suspected": legacy_qfq_flag,
+                    "reason": f"远端接口返回非原始口径({raw_basis})，拒绝用于预测或核验",
+                }
+            _save_raw_daily_cache(c, raw_live)
+            raw_last = _confirmed_last(raw_live)
+            if raw_last >= exp_date:
+                return {
+                    "ok": True, "fresh": True, "status": "refreshed_live", "is_demo": False,
+                    "data_source_error": False, "source": str(raw_live[-1].get("source") or "tencent_day_raw"),
+                    "last_date": raw_last, "expected_date": exp_date, "bars": raw_live[-limit:],
+                    "price_basis": PRICE_BASIS_RAW, "corporate_action_detected": False,
+                    "confirmed_close_phase": confirmed_phase, "legacy_source": local_src,
+                    "legacy_qfq_suspected": legacy_qfq_flag, "cache_path": _raw_daily_cache_path(c),
+                    "reason": "",
+                }
+            return {
+                "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
+                "data_source_error": False, "source": "tencent_day_raw_stale",
+                "last_date": raw_last, "expected_date": exp_date, "bars": raw_live[-limit:],
+                "price_basis": PRICE_BASIS_RAW, "corporate_action_detected": False,
+                "confirmed_close_phase": confirmed_phase, "legacy_source": local_src,
+                "legacy_qfq_suspected": legacy_qfq_flag, "cache_path": _raw_daily_cache_path(c),
+                "reason": f"已重采原始未复权日线至独立缓存，最新为 {raw_last}，尚未达到 {exp_date}",
+            }
+
     last_d = _confirmed_last(bars)
     if last_d >= exp_date:
         return {
             "ok": True, "fresh": True, "status": "fresh", "is_demo": False,
-            "data_source_error": False, "source": str(bars[-1].get("source") or "local_csv"),
+            "data_source_error": False, "source": local_src,
             "last_date": last_d, "expected_date": exp_date, "bars": bars,
             "price_basis": local_basis, "corporate_action_detected": False,
             "confirmed_close_phase": confirmed_phase, "reason": "",
         }
 
-    # Local data is stale -> try rate-limited remote refresh via RAW unadjusted feed without blocking holding patrol!
+    # Local confirmed raw data is stale -> try rate-limited remote refresh via RAW unadjusted feed!
     if allow_remote_refresh:
         now_m = time.monotonic()
         last_try = _FORECAST_DAILY_REFRESH_TS.get(c, 0.0)
@@ -1528,6 +1682,9 @@ def load_stock_bars_for_forecast(
                         "basis_check": compat,
                         "reason": compat.get("reason") or "本地CSV与远端日线价格口径不一致，拒绝混用",
                     }
+                live_explicit_basis = infer_bars_price_basis(live, default=PRICE_BASIS_UNKNOWN)
+                if live_explicit_basis == PRICE_BASIS_RAW:
+                    _save_raw_daily_cache(c, live)
                 live_basis = infer_bars_price_basis(live, default=PRICE_BASIS_RAW)
                 live_last = _confirmed_last(live)
                 if live_last >= exp_date:
@@ -1538,7 +1695,6 @@ def load_stock_bars_for_forecast(
                         "price_basis": live_basis, "corporate_action_detected": False,
                         "confirmed_close_phase": confirmed_phase, "reason": "",
                     }
-                # Remote succeeded cleanly, yet still < exp_date -> stale_data (do NOT assume suspension!)
                 chosen = live[-limit:] if live_last > last_d else bars
                 return {
                     "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
@@ -2760,11 +2916,18 @@ def _save_bars_csv(path: str, bars: list[dict]):
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(
             f,
-            fieldnames=["date", "open", "high", "low", "close", "volume", "amount", "turnover", "amount_estimated", "price_basis"],
+            fieldnames=[
+                "date", "open", "high", "low", "close", "volume",
+                "amount", "turnover", "amount_estimated",
+                "price_basis", "source", "confirmed_close",
+            ],
             extrasaction="ignore",
         )
         w.writeheader()
         for b in merged:
+            cc = b.get("confirmed_close")
+            cc_str = "1" if cc is True else ("0" if cc is False else "")
+            p_basis = normalize_price_basis(str(b.get("price_basis") or ""), default=PRICE_BASIS_UNKNOWN)
             row = {
                 "date": b["date"],
                 "open": b["open"],
@@ -2775,7 +2938,9 @@ def _save_bars_csv(path: str, bars: list[dict]):
                 "amount": "" if b.get("amount") is None else b["amount"],
                 "turnover": "" if b.get("turnover") is None else b["turnover"],
                 "amount_estimated": "1" if (b.get("amount_estimated") or b.get("amount") is None) else "0",
-                "price_basis": str(b.get("price_basis") or PRICE_BASIS_RAW),
+                "price_basis": p_basis,
+                "source": str(b.get("source") or ""),
+                "confirmed_close": cc_str,
             }
             w.writerow(row)
 

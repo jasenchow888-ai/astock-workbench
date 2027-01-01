@@ -164,7 +164,7 @@ def _verify_all_pending_daily_models(clock_or_now, actions: dict, extra_codes: l
         try:
             fresh_res = md.load_stock_bars_for_forecast(c, limit=120, now_bj=cur_now, for_verification=True)
             bars = fresh_res.get("bars") or []
-            if fresh_res.get("is_demo") or fresh_res.get("status") == "basis_mismatch" or not bars:
+            if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis") or not bars:
                 continue
             ver = model_inference.verify_matured_predictions(
                 c, bars, now_bj=cur_now,
@@ -421,6 +421,10 @@ def run_forecast_cycle(
     fetcher = minutes_fetcher or (
         lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
     )
+    exp_sig_cycle = model_inference.expected_latest_completed_trading_day(now_bj)
+    model_inference.record_scheduler_run(
+        today, signal_date=exp_sig_cycle, codes_attempted=len(codes), now_bj=now_bj,
+    )
     for code in codes:
         db.yield_if_patrol_active(max_wait=0.03)
         q = quotes.get(code) or {}
@@ -435,28 +439,28 @@ def run_forecast_cycle(
         cur_stock_now = clock()
         fresh_res = md.load_stock_bars_for_forecast(code, limit=200, now_bj=cur_stock_now)
         bars = fresh_res.get("bars") or []
-        exp_sig = str(fresh_res.get("expected_date") or "")
-        if fresh_res.get("is_demo") or len(bars) < 62:
+        exp_sig = str(fresh_res.get("expected_date") or exp_sig_cycle)
+        if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis") or len(bars) < 62:
             actions["daily_model_insufficient_data"] += 1
-            model_inference.record_forecast_event(
+            model_inference.record_stock_forecast_events(
                 code,
-                "demo_rejected" if fresh_res.get("is_demo") else "failed_missing_data",
                 signal_date=exp_sig,
-                reason_code=str(fresh_res.get("status") or "insufficient_data"),
-                reason=str(fresh_res.get("reason") or "日线不足62根"),
+                failure_outcome="failed_missing_data",
+                reason_code=str(fresh_res.get("status") or ("demo_rejected" if fresh_res.get("is_demo") else "insufficient_data")),
+                reason=str(fresh_res.get("reason") or "日线不足62根或价格口径未确认"),
                 now_bj=cur_stock_now,
             )
             continue
         sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
         stock_name = (umap.get(code) or {}).get("name") or code
 
-        # 0) P0-1/P0-2/P0-6 & v1.10.4.3: Freshness-gated automatic Daily T+1/T+2/T+3 Model Freeze with REAL per-forecast clock!
+        # 0) P0-1/P0-2/P0-6 & v1.10.4.4: Freshness-gated automatic Daily T+1/T+2/T+3 Model Freeze with REAL per-forecast clock & deduplicated events!
         if not fresh_res.get("fresh"):
             actions["daily_model_stale_data"] += 1
-            model_inference.record_forecast_event(
+            model_inference.record_stock_forecast_events(
                 code,
-                str(fresh_res.get("status") or "stale_data"),
                 signal_date=exp_sig,
+                failure_outcome="failed_missing_data",
                 reason_code=str(fresh_res.get("status") or "stale_data"),
                 reason=str(fresh_res.get("reason") or "本地日线过期"),
                 now_bj=cur_stock_now,
@@ -487,13 +491,11 @@ def run_forecast_cycle(
                 actions["daily_model_late"] += n_late
                 actions["daily_model_write_failed"] += n_wfail
                 sig_d_ev = str(dm_res.get("signal_date") or exp_sig)
+                model_inference.record_stock_forecast_events(
+                    code, signal_date=sig_d_ev, dm_res=dm_res, now_bj=clock(),
+                )
                 if not dm_res.get("ok"):
                     rc = str(dm_res.get("reason_code") or "")
-                    ev_out = "failed_write_error" if n_wfail > 0 else (
-                        "failed_missing_model" if rc == "model_inactive" else (
-                            "basis_mismatch" if rc == "basis_mismatch" else "failed_missing_data"
-                        )
-                    )
                     if rc == "model_inactive":
                         actions["daily_model_inactive"] += 1
                     elif rc == "stale_data":
@@ -501,36 +503,18 @@ def run_forecast_cycle(
                     elif rc == "insufficient_data":
                         actions["daily_model_insufficient_data"] += 1
                     err_txt = dm_res.get("reason") or "; ".join(dm_res.get("runtime_errors") or ["failed"])
-                    model_inference.record_forecast_event(
-                        code, ev_out, signal_date=sig_d_ev, reason_code=rc, reason=str(err_txt),
-                        new_frozen_count=n_new, reused_frozen_count=n_reused,
-                        expired_rejected_count=n_exp, late_forecast_count=n_late,
-                        write_failed_count=n_wfail, now_bj=clock(),
-                    )
                     _log_sched_error("daily_model_predict", code, err_txt, clock())
-                else:
-                    if n_new > 0:
-                        ev_out = "late_only" if (n_late > 0 and n_new <= n_late) else "frozen"
-                    elif n_reused > 0:
-                        ev_out = "reused"
-                    elif n_exp > 0:
-                        ev_out = "expired_rejected"
-                    else:
-                        ev_out = "frozen"
-                    model_inference.record_forecast_event(
-                        code, ev_out, signal_date=sig_d_ev,
-                        new_frozen_count=n_new, reused_frozen_count=n_reused,
-                        expired_rejected_count=n_exp, late_forecast_count=n_late,
-                        write_failed_count=n_wfail, now_bj=clock(),
-                    )
-                    if dm_res.get("runtime_errors"):
-                        _log_sched_error("daily_model_predict", code, "; ".join(dm_res["runtime_errors"]), clock())
+                elif dm_res.get("runtime_errors"):
+                    _log_sched_error("daily_model_predict", code, "; ".join(dm_res["runtime_errors"]), clock())
             except Exception as exc:
                 actions["daily_model_write_failed"] += 1
-                model_inference.record_forecast_event(
-                    code, "failed_write_error", signal_date=exp_sig,
-                    reason_code=type(exc).__name__, reason=str(exc),
-                    write_failed_count=1, now_bj=clock(),
+                model_inference.record_stock_forecast_events(
+                    code,
+                    signal_date=exp_sig,
+                    failure_outcome="failed_write_error",
+                    reason_code=type(exc).__name__,
+                    reason=str(exc),
+                    now_bj=clock(),
                 )
                 _log_sched_error("daily_model_predict", code, exc, clock())
 

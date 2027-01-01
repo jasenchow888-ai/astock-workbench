@@ -487,29 +487,57 @@ def holding_conditional_outlook(
         "note": "今日剩余走势与未来 T+1/T+2/T+3 交易日严格区分；今日日内参考请看上方 5/15/30/60m 实时滚动预测，未来三日从下一交易日起算。",
     }
 
-    # Item #11 & v1.10.4.2: Parallel baseline vs verified daily-close model inference (immutably frozen & read back from SQLite)
+    # Item #11 & v1.10.4.4 Item 1: Unified raw-price validation entry for holding conditional daily forecast!
     trained_model_parallel = {"ok": False, "reason": "日线不足或演示数据"}
-    if not is_demo_daily and len(bars) >= 62:
-        try:
-            from . import model_inference
+    try:
+        from . import model_inference
+        fresh_raw = market_data.load_stock_bars_for_forecast(c6, limit=200, now_bj=now)
+        raw_bars_fc = fresh_raw.get("bars") or []
+        if (
+            not fresh_raw.get("ok")
+            or fresh_raw.get("is_demo")
+            or fresh_raw.get("status") in ("demo_rejected", "basis_mismatch", "unknown_basis")
+            or len(raw_bars_fc) < 62
+        ):
+            trained_model_parallel = {
+                "ok": False,
+                "code": c6,
+                "reason_code": fresh_raw.get("status", "insufficient_data"),
+                "price_basis": fresh_raw.get("price_basis", market_data.PRICE_BASIS_UNKNOWN),
+                "reason": fresh_raw.get("reason") or "缺少原始未复权确认日线（或不足62根），拒绝执行日线预测",
+            }
+        else:
             idx_b, idx_demo = market_data.load_index_bars()
             fmap = market_data.load_fundamentals_map() or {}
             umap = market_data.load_universe_map() or {}
             sec = (fmap.get(c6) or {}).get("sector") or (umap.get(c6) or {}).get("sector") or ""
+            nm = (umap.get(c6) or {}).get("name") or ""
             trained_model_parallel = model_inference.predict_parallel_t1_t3(
                 c6,
-                bars,
+                raw_bars_fc,
                 index_bars=None if idx_demo else idx_b,
                 as_of_date=as_of_completed,
                 sector=sec,
+                stock_name=nm,
                 now_bj=now,
                 persist_frozen=True,
                 enforce_fresh_daily=False,
+                price_basis=fresh_raw.get("price_basis"),
+                corporate_action_flag=bool(fresh_raw.get("corporate_action_detected")),
             )
-        except Exception as exc:
-            from .operations import event as _op_event
-            _op_event("forecast", "FAILED", c6, at=now, correlation=f"{type(exc).__name__}: {exc}"[:140])
-            trained_model_parallel = {"ok": False, "reason": f"并行研究模型调用失败({type(exc).__name__}: {exc})"}
+            trained_model_parallel["data_freshness"] = {
+                "fresh": bool(fresh_raw.get("fresh")),
+                "status": fresh_raw.get("status"),
+                "source": fresh_raw.get("source"),
+                "price_basis": fresh_raw.get("price_basis"),
+                "confirmed_close_phase": fresh_raw.get("confirmed_close_phase"),
+                "last_date": fresh_raw.get("last_date"),
+                "expected_date": fresh_raw.get("expected_date"),
+            }
+    except Exception as exc:
+        from .operations import event as _op_event
+        _op_event("forecast", "FAILED", c6, at=now, correlation=f"{type(exc).__name__}: {exc}"[:140])
+        trained_model_parallel = {"ok": False, "reason": f"并行研究模型调用失败({type(exc).__name__}: {exc})"}
 
     barriers = {}
     if ref_exit_px:
