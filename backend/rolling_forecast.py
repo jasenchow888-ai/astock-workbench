@@ -31,7 +31,8 @@ from .model_config import MODEL_CONFIG_VERSION, ROLLING_CONFIG
 ROLLING_MODEL_VERSION = "v1.9.4-rolling-2"
 
 HORIZONS_ALL = (1, 3, 5, 15, 30)
-HORIZONS_ROLLING = (5, 15, 30)
+HORIZONS_EXTENDED = (1, 3, 5, 15, 30, 60)
+HORIZONS_ROLLING = (5, 15, 30, 60)
 HORIZONS_EXPERIMENTAL = (1, 3)
 
 _SCHEMA_SQL = (
@@ -105,6 +106,7 @@ _DEFAULT_MODELS = (
     ("rolling_5m_ewma", 5, "intraday_rolling", "ewma_log_return", "experimental", "5分钟对数收益率+EWMA动态波动基线"),
     ("rolling_15m_ewma", 15, "intraday_rolling", "ewma_log_return", "experimental", "15分钟对数收益率+EWMA动态波动基线"),
     ("rolling_30m_ewma", 30, "intraday_rolling", "ewma_log_return", "experimental", "30分钟对数收益率+EWMA动态波动基线"),
+    ("rolling_60m_ewma", 60, "intraday_rolling", "ewma_log_return", "experimental", "60分钟对数收益率+EWMA动态波动基线"),
     ("micro_1m_ewma", 1, "experimental_micro", "ewma_log_return", "experimental", "1分钟实验性精细研究模型（不作实盘信号）"),
     ("micro_3m_ewma", 3, "experimental_micro", "ewma_log_return", "experimental", "3分钟实验性精细研究模型（不作实盘信号）"),
     ("momentum_reversion_research", 15, "intraday_rolling", "momentum_reversion", "experimental", "动量与均值回归，固定参数待验证"),

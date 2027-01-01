@@ -7,19 +7,23 @@ const workbenchLog = (() => {
     if (state.page!=="operations") return;
     const m=data.monitor_state||{}, d=data.discovery||{}, s=data.market||{};
     const status = !m.thread_alive?"未运行":m.holding_protection_degraded?"报价失联或不完整":m.holding_count?("最近有效 "+(m.last_valid_at||"未知")):"无巡检样本";
-    const q=data.scheduler?.queue_status;
-    const a=data.scheduler?.last_actions;
+    const sch = data.scheduler || {};
+    const q = sch.queue_status;
+    const a = sch.last_actions;
+    const nq = m.notification_queue;
+    const rp = d.v1_research_pool;
     const tiles=[
-      ["分钟与预测",a?`本轮归档 ${a.m1_archived} · 新预测 ${a.rolling_generated} · 核验 ${a.rolling_verified}`:"待命"],
-      ["预测采集队列",q?`活跃 ${q.active_count}/${q.capacity} · 排队 ${q.queued_count}`:"待核"],
+      ["预测任务状态", `${sch.state_label||"待命"} · 最近成功 ${sch.last_success_at||"未运行"} · 待核 ${sch.pending_count??0} / 已核 ${sch.verified_count??0} · 下次 ${sch.next_run_at||"待命"}${sch.last_error?" · 异常:"+sch.last_error:""}`],
+      ["分钟与滚动预测",a?`归档 ${a.m1_archived??0} · 滚动(1~60m)+${a.rolling_generated??0}/核${a.rolling_verified??0} · 日线模型+${a.daily_model_generated??0}/核${a.daily_model_verified??0}`:"待命"],
+      ["分钟采集队列",q?`活跃 ${q.active_codes?.length??q.active_count??0}/${q.capacity} · 排队 ${q.queued_count??0} · 研究待采 ${q.research_waiting_count??0}`:"待核"],
       ["本地后端",data.server_time+" · v"+data.version],
       ["指数行情", (s.freshness_label||"未知")+" "+(s.quote_time||s.date||"")],
       ["持仓巡检",status+" · 下次 "+(m.next_at||"待命")],
       ["星标观察", (m.thread_alive?"运行中":"未运行")+" · "+(m.star_count??"未知")+" 只"],
       ["动态发现", d.auto_health_message||"待命"],
-      ["五日低点轮转池", d.v1_research_pool ? `${d.v1_research_pool.status||"待命"} · 本轮 ${d.v1_research_pool.scanned_this_round??0}/${d.v1_research_pool.pool_total??0} · 覆盖 ${d.v1_research_pool.cumulative_coverage_pct??0}% · 候选 ${d.v1_research_pool.candidate_count??0}${d.v1_research_pool.last_error?" · 异常:"+d.v1_research_pool.last_error:""}` : "未启动"],
+      ["五日低点轮转池", rp ? `${rp.status||"待命"} · 有效筛查 ${rp.scanned_this_round??0}/${rp.pool_total??0} · 覆盖 ${rp.cumulative_coverage_pct??0}% · 候选 ${rp.candidate_count??0} · 待分钟 ${rp.waiting_minute_count??0} · 队列 ${rp.minute_queue_active??0}/${rp.minute_queue_capacity??25}${rp.last_error?" · 异常:"+rp.last_error:""}` : "未启动"],
       ["行情覆盖",d.reachable_count?`${d.valid_count}/${d.reachable_count} · ${d.coverage_pct}% · ${d.last_duration_sec}s`:"未运行或待命"],
-      ["手机推送",(d.external_channels_configured?.join("、")||"未配置")+" · 动态"+(d.push_live_enabled?"正式":"仅观察")+" · 实收待核"],
+      ["手机推送与队列",(d.external_channels_configured?.join("、")||"未配置")+" · 动态"+(d.push_live_enabled?"正式":"仅观察")+(nq?.degraded?` · 队列异常(待恢复${nq.recovery_pending})`:" · 队列正常")+" · 实收待核"],
       ["桌面提醒",window.Notification?.permission==="granted"?"已授权 · 需页面在线":"未授权或不支持"],
       ["16:30 复盘",data.report?.label||"未开启"],
       ["下次扫描",d.next_scan_at||d.next_at||"待命"],

@@ -83,6 +83,8 @@ DEFAULT_SETTINGS = {
     "discovery": {
         "enabled": True,
         "push_live_enabled": False,  # 须用户1日工程验收后手动开启，绝不按日期自动解锁
+        "v1_research_enabled": True,  # 五日低点研究全市场轮转独立启用开关
+        "v1_research_external_push": False,  # 五日低点研究独立外部推送开关（且受 push_live_enabled 总开关约束）
         "poll_seconds": 60,
         "tail_poll_seconds": 45,
         "daily_max_alerts": 3,

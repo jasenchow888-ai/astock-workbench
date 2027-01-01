@@ -487,24 +487,28 @@ def holding_conditional_outlook(
         "note": "今日剩余走势与未来 T+1/T+2/T+3 交易日严格区分；今日日内参考请看上方 5/15/30m 实时滚动预测，未来三日从下一交易日起算。",
     }
 
-    # Item #11: Parallel baseline vs re-verified trained model inference (frozen immutably in SQLite, strictly research-only)
+    # Item #11 & v1.10.4.1 §2/§4.2: Parallel baseline vs verified daily-close model inference (immutably frozen & read back from SQLite)
     trained_model_parallel = {"ok": False, "reason": "日线不足或演示数据"}
     if not is_demo_daily and len(bars) >= 62:
         try:
             from . import model_inference
-            raw_idx = market_data.load_index_bars("sh000001")
-            idx_b, idx_demo = (raw_idx[0], bool(raw_idx[1])) if isinstance(raw_idx, tuple) else (raw_idx, False)
+            idx_b, idx_demo = market_data.load_index_bars()
+            fmap = market_data.load_fundamentals_map() or {}
+            umap = market_data.load_universe_map() or {}
+            sec = (fmap.get(c6) or {}).get("sector") or (umap.get(c6) or {}).get("sector") or ""
             trained_model_parallel = model_inference.predict_parallel_t1_t3(
                 c6,
                 bars,
                 index_bars=None if idx_demo else idx_b,
                 as_of_date=as_of_completed,
-                ref_price_override=ref_exit_px,
-                anchor_trading_day=day,
+                sector=sec,
+                now_bj=now,
                 persist_frozen=True,
             )
         except Exception as exc:
-            trained_model_parallel = {"ok": False, "reason": f"并行研究模型未激活({type(exc).__name__})"}
+            from .operations import event as _op_event
+            _op_event("forecast", "FAILED", c6, at=now, correlation=f"{type(exc).__name__}: {exc}"[:140])
+            trained_model_parallel = {"ok": False, "reason": f"并行研究模型调用失败({type(exc).__name__}: {exc})"}
 
     barriers = {}
     if ref_exit_px:

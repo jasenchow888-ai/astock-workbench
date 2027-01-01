@@ -483,57 +483,209 @@ def _is_high_open_gt_3pct(open_p: float, prev_c: float) -> bool:
     return open_cents * 100 > prev_cents * 103
 
 
-# Each channel has its own bounded capacity. A slow SMTP connection cannot starve webhooks.
-_POOLS = {ch: ThreadPoolExecutor(max_workers=2, thread_name_prefix=ch)
-          for ch in ("feishu","dingtalk","email")}
+# Dedicated per-channel pools: critical/holding alerts are strictly isolated from research alerts
+# so slow/timeout research webhooks can NEVER block or starve holding hard-stop risk alerts!
+_POOLS = {ch: ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"crit-{ch}")
+          for ch in ("feishu", "dingtalk", "email")}
 _SLOTS = {ch: threading.BoundedSemaphore(32) for ch in _POOLS}
+_RESEARCH_POOLS = {ch: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"res-{ch}")
+                   for ch in ("feishu", "dingtalk", "email")}
+_RESEARCH_SLOTS = {ch: threading.BoundedSemaphore(16) for ch in _RESEARCH_POOLS}
+
+_QUEUE_LOCK = threading.Lock()
+_NOTIFY_QUEUE_STATS: dict[str, dict] = {
+    ch: {
+        "queued": 0, "in_flight": 0, "platform_accepted": 0,
+        "failed": 0, "unknown": 0, "queue_full_drops": 0,
+        "last_outcome": "", "last_error": "", "last_error_at": "",
+    }
+    for ch in ("feishu", "dingtalk", "email")
+}
+_RECOVERY_QUEUE: list[dict] = []  # Bounded retry buffer for queue-full / explicit-failed items (TTL <= 180s)
+_RECOVERY_TTL_SEC = 180.0
+_RECOVERY_MAX_LEN = 32
 
 
-def _deliver(alert_id, ch, title, msg):
+def get_notification_queue_status() -> dict:
+    with _QUEUE_LOCK:
+        per_ch = {ch: dict(st) for ch, st in _NOTIFY_QUEUE_STATS.items()}
+        rec_n = len(_RECOVERY_QUEUE)
+    degraded = any(
+        st["queue_full_drops"] > 0 or st["last_outcome"] in ("failed", "unknown")
+        for st in per_ch.values()
+    )
+    return {
+        "channels": per_ch,
+        "recovery_pending": rec_n,
+        "degraded": degraded,
+        "status_note": (
+            f"部分外部通知通道存在失败/超时或队列满（待恢复 {rec_n} 条）；持仓硬止损使用独立高优先级通道不受影响"
+            if degraded
+            else "外部通知异步队列正常（平台受理≠手机已读，持仓风控与研究通知通道严格隔离）"
+        ),
+    }
+
+
+def _sync_opportunity_outcome(sig_id: str | None, outcome: str, *, is_red: bool = False, detail: str = "") -> None:
+    if not sig_id:
+        return
+    try:
+        if outcome == "platform_accepted":
+            update_opportunity_delivery(
+                sig_id,
+                status="countertrend_sent" if is_red else "pattern_obs_sent",
+                delivery_status="platform_accepted",
+            )
+        elif outcome == "unknown":
+            update_opportunity_delivery(
+                sig_id,
+                status="countertrend_unknown" if is_red else "unknown",
+                delivery_status="unknown",
+                reject_reason=detail or "外部通知超时或结果未知（保留防重占位，不视为手机已送达）",
+            )
+        elif outcome == "queued":
+            update_opportunity_delivery(
+                sig_id,
+                status="countertrend_local" if is_red else "pattern_obs_local",
+                delivery_status="queued",
+            )
+        elif outcome == "queue_full":
+            update_opportunity_delivery(
+                sig_id,
+                status="countertrend_local" if is_red else "pattern_obs_local",
+                delivery_status="queue_full",
+                reject_reason=detail or "外部通知队列已满，已转本地提醒并加入有限恢复队列",
+            )
+        elif outcome == "failed":
+            update_opportunity_delivery(
+                sig_id,
+                status="failed",
+                delivery_status="failed",
+                reject_reason=detail or "外部通知发送明确失败",
+            )
+    except Exception as exc:
+        event("notification", "FAILED", correlation=f"sync_opp({sig_id}): {exc}"[:140])
+
+
+def _deliver(alert_id, ch, title, msg, *, sig_id: str | None = None, is_red: bool = False, slots_map=None):
     outcome = "unknown"
+    err_detail = ""
+    slots = slots_map if slots_map is not None else _SLOTS
+    with _QUEUE_LOCK:
+        _NOTIFY_QUEUE_STATS[ch]["in_flight"] += 1
     try:
         if ch not in _enabled_external_channels():
             outcome = "failed"
+            err_detail = "通道未启用或缺少配置"
         else:
             result = dispatch_external_notification(title, msg, return_detail=True, only_channel=ch)
             if isinstance(result, dict):
-                detail = next((d for d in result.get("details",[]) if d.get("channel")==ch),{})
+                detail = next((d for d in result.get("details", []) if d.get("channel") == ch), {})
                 channels = _normalize_channel_list(result.get("channels"))
                 if detail.get("outcome") == "unknown" or result.get("has_unknown"):
                     outcome = "unknown"
+                    err_detail = str(detail.get("error") or "网络超时或结果未知")
                 elif detail.get("ok") or ch in channels:
                     outcome = "platform_accepted"
                 else:
                     outcome = "failed"
-            elif isinstance(result,list):
+                    err_detail = str(detail.get("error") or "平台拒收或发送失败")
+            elif isinstance(result, list):
                 outcome = "platform_accepted" if ch in _normalize_channel_list(result) else "failed"
-    except Exception:
+    except Exception as exc:
         outcome = "unknown"
+        err_detail = f"{type(exc).__name__}: {exc}"
     finally:
-        _SLOTS[ch].release()
-    with get_conn() as c:
-        c.execute("UPDATE alert_delivery SET outcome=? WHERE alert_id=? AND channel=?", (outcome,alert_id,ch))
-    event(ch,{"platform_accepted":"PLATFORM_ACCEPTED","failed":"DELIVERY_FAILED"}.get(outcome,"DELIVERY_UNKNOWN"))
+        slots[ch].release()
+        with _QUEUE_LOCK:
+            st = _NOTIFY_QUEUE_STATS[ch]
+            st["in_flight"] = max(0, st["in_flight"] - 1)
+            st[outcome] = st.get(outcome, 0) + 1
+            st["last_outcome"] = outcome
+            if err_detail:
+                st["last_error"] = err_detail[:140]
+                st["last_error_at"] = now_beijing().strftime("%H:%M:%S")
+
+    if alert_id is not None:
+        try:
+            with get_conn() as c:
+                c.execute("UPDATE alert_delivery SET outcome=? WHERE alert_id=? AND channel=?", (outcome, alert_id, ch))
+        except Exception as exc:
+            event("notification", "FAILED", correlation=f"alert_delivery_upd: {exc}"[:140])
+    _sync_opportunity_outcome(sig_id, outcome, is_red=is_red, detail=err_detail)
+    event(ch, {"platform_accepted": "PLATFORM_ACCEPTED", "failed": "DELIVERY_FAILED"}.get(outcome, "DELIVERY_UNKNOWN"))
     return outcome
 
 
-def _enqueue(alert_id, channel, title, msg):
+def _enqueue(alert_id, channel, title, msg, *, sig_id: str | None = None, is_red: bool = False, priority: str = "critical"):
     # Reserve before network I/O. An interrupted request must stay unknown, even after restart.
-    got = _SLOTS[channel].acquire(False)
+    pools = _RESEARCH_POOLS if priority == "research" else _POOLS
+    slots = _RESEARCH_SLOTS if priority == "research" else _SLOTS
+    got = slots[channel].acquire(False)
+    if not got:
+        with _QUEUE_LOCK:
+            st = _NOTIFY_QUEUE_STATS[channel]
+            st["queue_full_drops"] += 1
+            st["last_outcome"] = "queue_full"
+            st["last_error"] = "通知队列已满，暂跳过外发"
+            st["last_error_at"] = now_beijing().strftime("%H:%M:%S")
+            if len(_RECOVERY_QUEUE) < _RECOVERY_MAX_LEN:
+                _RECOVERY_QUEUE.append({
+                    "alert_id": alert_id, "channel": channel, "title": title, "msg": msg,
+                    "sig_id": sig_id, "is_red": is_red, "priority": priority, "enqueued_at": time.monotonic(),
+                })
+        event(channel, "DELIVERY_FAILED", correlation="queue_full")
     try:
-        with get_conn() as c:
-            changed = c.execute("""INSERT INTO alert_delivery(alert_id,channel,outcome) VALUES(?,?,?)
-                ON CONFLICT(alert_id,channel) DO UPDATE SET outcome=excluded.outcome
-                WHERE alert_delivery.outcome='failed'""",
-                (alert_id,channel,"unknown" if got else "failed")).rowcount
+        if alert_id is not None:
+            with get_conn() as c:
+                changed = c.execute(
+                    """INSERT INTO alert_delivery(alert_id,channel,outcome) VALUES(?,?,?)
+                       ON CONFLICT(alert_id,channel) DO UPDATE SET outcome=excluded.outcome
+                       WHERE alert_delivery.outcome='failed'""",
+                    (alert_id, channel, "unknown" if got else "failed"),
+                ).rowcount
+        else:
+            changed = 1
         if got and changed:
-            return _POOLS[channel].submit(_deliver, alert_id,channel,title,msg)
+            with _QUEUE_LOCK:
+                _NOTIFY_QUEUE_STATS[channel]["queued"] += 1
+            return pools[channel].submit(_deliver, alert_id, channel, title, msg, sig_id=sig_id, is_red=is_red, slots_map=slots)
     except Exception:
         if got:
-            _SLOTS[channel].release()
+            slots[channel].release()
         raise
     if got:
-        _SLOTS[channel].release()
+        slots[channel].release()
+    return None
+
+
+def retry_dropped_notifications() -> dict:
+    """Recover non-expired queue-full items once channel slots free up (never retries expired alerts > 180s!)."""
+    now_m = time.monotonic()
+    retried = 0
+    expired = 0
+    remaining = []
+    with _QUEUE_LOCK:
+        batch = list(_RECOVERY_QUEUE)
+        _RECOVERY_QUEUE.clear()
+    for item in batch:
+        if (now_m - float(item.get("enqueued_at", 0.0))) > _RECOVERY_TTL_SEC:
+            expired += 1
+            continue
+        fut = _enqueue(
+            item["alert_id"], item["channel"], item["title"], item["msg"],
+            sig_id=item.get("sig_id"), is_red=bool(item.get("is_red")), priority=item.get("priority", "research"),
+        )
+        if fut is not None:
+            retried += 1
+        else:
+            remaining.append(item)
+    if remaining:
+        with _QUEUE_LOCK:
+            for it in remaining:
+                if len(_RECOVERY_QUEUE) < _RECOVERY_MAX_LEN:
+                    _RECOVERY_QUEUE.append(it)
+    return {"retried": retried, "expired_dropped": expired, "still_pending": len(remaining)}
 
 
 def delivery_results(alert_id):
@@ -548,46 +700,44 @@ def enqueue_external_alert(
     *,
     sig_id: str | None = None,
     is_red: bool = False,
+    priority: str = "research",
 ) -> dict:
     """Non-blocking external notification enqueue across enabled DingTalk/Feishu/Email pools.
-    Never blocks holding risk patrol or full-market scanner even when webhooks time out.
+    - Uses dedicated isolated research pool when priority=='research' so holding hard-stop patrol is NEVER blocked!
+    - Always writes async final delivery result back to `opportunity_events` when `sig_id` is supplied!
+    - Explicitly distinguishes queued / queue_full / local_only / platform_accepted / failed / unknown.
     """
     chs = _enabled_external_channels()
     if not chs:
-        return {"ok": False, "outcome": "local_only", "channels": [], "queued": False}
+        return {"ok": False, "outcome": "local_only", "channels": [], "queued": False, "futures": []}
+    # Set queued state BEFORE submitting async workers so fast worker completion can NEVER be overwritten by 'queued'!
+    _sync_opportunity_outcome(sig_id, "queued", is_red=is_red)
     queued_chs = []
+    busy_chs = []
+    futures = []
     for ch in chs:
-        if alert_id is not None:
-            if _enqueue(alert_id, ch, title, msg):
-                queued_chs.append(ch)
+        fut = _enqueue(alert_id, ch, title, msg, sig_id=sig_id, is_red=is_red, priority=priority)
+        if fut is not None:
+            queued_chs.append(ch)
+            futures.append(fut)
         else:
-            if _SLOTS[ch].acquire(False):
-                def _run_one(_c=ch):
-                    try:
-                        res = dispatch_external_notification(title, msg, return_detail=True, only_channel=_c)
-                        det = next((d for d in (res.get("details") or []) if d.get("channel") == _c), {}) if isinstance(res, dict) else {}
-                        if det.get("outcome") == "unknown" or (isinstance(res, dict) and res.get("has_unknown")):
-                            out = "unknown"
-                        elif det.get("ok") or (isinstance(res, dict) and _c in _normalize_channel_list(res.get("channels"))):
-                            out = "platform_accepted"
-                        else:
-                            out = "failed"
-                        event(_c, {"platform_accepted": "PLATFORM_ACCEPTED", "failed": "DELIVERY_FAILED"}.get(out, "DELIVERY_UNKNOWN"))
-                        if sig_id:
-                            try:
-                                if out == "platform_accepted":
-                                    update_opportunity_delivery(sig_id, status="countertrend_sent" if is_red else "pattern_obs_sent", delivery_status="platform_accepted")
-                                elif out == "unknown":
-                                    update_opportunity_delivery(sig_id, status="countertrend_unknown" if is_red else "unknown", delivery_status="unknown")
-                            except Exception:
-                                pass
-                    except Exception as exc:
-                        event(_c, "DELIVERY_FAILED", correlation=str(exc)[:120])
-                    finally:
-                        _SLOTS[_c].release()
-                _POOLS[ch].submit(_run_one)
-                queued_chs.append(ch)
-    return {"ok": bool(queued_chs), "outcome": "queued" if queued_chs else "busy_skipped", "channels": queued_chs, "queued": bool(queued_chs)}
+            busy_chs.append(ch)
+    if queued_chs:
+        outcome = "queued"
+    elif busy_chs:
+        _sync_opportunity_outcome(sig_id, "queue_full", is_red=is_red, detail=f"通道 {', '.join(busy_chs)} 队列已满")
+        outcome = "queue_full"
+    else:
+        outcome = "local_only"
+    return {
+        "ok": bool(queued_chs),
+        "outcome": outcome,
+        "channels": queued_chs,
+        "busy_channels": busy_chs,
+        "queued": bool(queued_chs),
+        "phone_delivery_note": "异步投递中；平台受理仅代表网关接收，手机实收需用户确认",
+        "futures": futures,
+    }
 
 
 def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = None) -> dict:
@@ -1325,10 +1475,11 @@ def _start_monitor():
             try:
                 poll_sec = max(15, int(get_settings().get("schedule", {}).get("intraday_poll_seconds", 30)))
                 evaluate_intraday_once(force=False)
-            except Exception:
-                MONITOR_STATE["last_summary"] = "巡检异常，请检查账本和行情"
+                retry_dropped_notifications()
+            except Exception as exc:
+                MONITOR_STATE["last_summary"] = f"巡检异常: {type(exc).__name__}"
                 MONITOR_STATE["holding_protection_degraded"]=True
-                event("holding","FAILED")
+                event("holding","FAILED", correlation=str(exc)[:120])
             delay=max(1,poll_sec-time.monotonic()+started)
             MONITOR_STATE["next_at"]=(now_beijing()+dt.timedelta(seconds=delay)).isoformat(timespec="seconds")
             _STOP_EVENT.wait(delay)
@@ -1373,5 +1524,12 @@ def get_monitor_state() -> dict:
         health = "waiting"
     else:
         health = "healthy"
-    return dict(MONITOR_STATE, thread_alive=alive, patrol_health=health,
-                last_auto_patrol_age_sec=age, session=session, phone_confirmed=False)
+    return dict(
+        MONITOR_STATE,
+        thread_alive=alive,
+        patrol_health=health,
+        last_auto_patrol_age_sec=age,
+        session=session,
+        phone_confirmed=False,
+        notification_queue=get_notification_queue_status(),
+    )
