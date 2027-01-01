@@ -1,6 +1,7 @@
 """Opt-in descriptive holding observations. No order, plan, or quota mutation."""
 import datetime as dt
 import math
+from typing import Any
 from . import ledger, minute_study, rolling_forecast
 
 def valid_px(x):
@@ -283,19 +284,23 @@ def holding_conditional_outlook(
     day: str | None = None,
     account_type: str = "real",
     now_bj: dt.datetime | None = None,
+    clock_fn: Any = None,
 ) -> dict:
-    """P0-4/5/6: Read-only post-entry holding conditional risk & barrier outlook (5/15/30m + future T+1..T+3).
+    """P0-4/5/6 & v1.10.4.5 Item 2: Read-only post-entry holding conditional risk & barrier outlook (5/15/30m + future T+1..T+3).
 
     - P0-4: Strictly passes `kind=account_type` to `ledger.positions(...)` so real and paper lots never mix!
     - P0-5: Filters out expired, historical backfill, and cross-session 5/15/30m predictions with explicit reasons.
     - P0-6: Computes genuine causal future T+1/T+2/T+3 conditional price distribution (never reuses today's V0/V1/V2!).
+    - v1.10.4.5 Item 2: Uses live `clock_fn` and reads already-frozen predictions strictly read-only (`persist_frozen=False`),
+      so page refreshes NEVER write extra official forecasts into SQLite!
     """
     from . import db, market_data, minute_archive, v1_research_chain as v1r
 
     if account_type not in ("real", "paper"):
         raise ValueError("账本类型无效，须为 real 或 paper")
     c6 = db.valid_code(code)
-    now = now_bj or ledger.now_beijing()
+    eff_clock = clock_fn if callable(clock_fn) else (market_data.now_beijing if now_bj is None else (lambda: now_bj))
+    now = eff_clock()
     day = day or now.date().isoformat()
     now_hhmm = now.strftime("%H:%M")
     settings = db.get_settings()
@@ -487,16 +492,18 @@ def holding_conditional_outlook(
         "note": "今日剩余走势与未来 T+1/T+2/T+3 交易日严格区分；今日日内参考请看上方 5/15/30/60m 实时滚动预测，未来三日从下一交易日起算。",
     }
 
-    # Item #11 & v1.10.4.4 Item 1: Unified raw-price validation entry for holding conditional daily forecast!
-    trained_model_parallel = {"ok": False, "reason": "日线不足或演示数据"}
+    # Item #11 / v1.10.4.4 / v1.10.4.5 Items 1 & 2: Unified raw-price provenance validation + strictly READ-ONLY frozen lookup!
+    # Holding observation panel refreshes MUST NEVER write extra official forecasts into SQLite (`persist_frozen=False`)
+    # and MUST use live `clock_fn=eff_clock` instead of a fixed `now_bj` snapshot!
+    trained_model_parallel = {"ok": False, "reason": "日线不足或演示数据", "read_only_panel": True}
     try:
         from . import model_inference
-        fresh_raw = market_data.load_stock_bars_for_forecast(c6, limit=200, now_bj=now)
+        fresh_raw = market_data.load_stock_bars_for_forecast(c6, limit=200, now_bj=eff_clock())
         raw_bars_fc = fresh_raw.get("bars") or []
         if (
             not fresh_raw.get("ok")
             or fresh_raw.get("is_demo")
-            or fresh_raw.get("status") in ("demo_rejected", "basis_mismatch", "unknown_basis")
+            or fresh_raw.get("status") in ("demo_rejected", "basis_mismatch", "unknown_basis", "unverified_basis_source")
             or len(raw_bars_fc) < 62
         ):
             trained_model_parallel = {
@@ -504,7 +511,9 @@ def holding_conditional_outlook(
                 "code": c6,
                 "reason_code": fresh_raw.get("status", "insufficient_data"),
                 "price_basis": fresh_raw.get("price_basis", market_data.PRICE_BASIS_UNKNOWN),
-                "reason": fresh_raw.get("reason") or "缺少原始未复权确认日线（或不足62根），拒绝执行日线预测",
+                "read_only_panel": True,
+                "persist_mode": "read_only_frozen_first",
+                "reason": fresh_raw.get("reason") or "缺少可追溯的原始未复权确认日线（或不足62根），拒绝执行日线预测",
             }
         else:
             idx_b, idx_demo = market_data.load_index_bars()
@@ -519,25 +528,32 @@ def holding_conditional_outlook(
                 as_of_date=as_of_completed,
                 sector=sec,
                 stock_name=nm,
-                now_bj=now,
-                persist_frozen=True,
+                clock_fn=eff_clock,
+                persist_frozen=False,
+                read_existing_frozen=True,
                 enforce_fresh_daily=False,
                 price_basis=fresh_raw.get("price_basis"),
+                price_basis_source=fresh_raw.get("price_basis_source"),
+                price_basis_evidence=fresh_raw.get("price_basis_evidence"),
                 corporate_action_flag=bool(fresh_raw.get("corporate_action_detected")),
             )
+            trained_model_parallel["read_only_panel"] = True
+            trained_model_parallel["persist_mode"] = "read_only_frozen_first"
             trained_model_parallel["data_freshness"] = {
                 "fresh": bool(fresh_raw.get("fresh")),
                 "status": fresh_raw.get("status"),
                 "source": fresh_raw.get("source"),
                 "price_basis": fresh_raw.get("price_basis"),
+                "price_basis_source": fresh_raw.get("price_basis_source"),
+                "basis_provenance_verified": bool(fresh_raw.get("basis_provenance_verified")),
                 "confirmed_close_phase": fresh_raw.get("confirmed_close_phase"),
                 "last_date": fresh_raw.get("last_date"),
                 "expected_date": fresh_raw.get("expected_date"),
             }
     except Exception as exc:
         from .operations import event as _op_event
-        _op_event("forecast", "FAILED", c6, at=now, correlation=f"{type(exc).__name__}: {exc}"[:140])
-        trained_model_parallel = {"ok": False, "reason": f"并行研究模型调用失败({type(exc).__name__}: {exc})"}
+        _op_event("forecast", "FAILED", c6, at=eff_clock(), correlation=f"{type(exc).__name__}: {exc}"[:140])
+        trained_model_parallel = {"ok": False, "read_only_panel": True, "reason": f"并行研究模型调用失败({type(exc).__name__}: {exc})"}
 
     barriers = {}
     if ref_exit_px:

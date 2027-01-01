@@ -92,6 +92,8 @@ def _make_daily_bars(n: int, end_day: str, base: float = 12.0, step: float = 0.0
             "close": px,
             "volume": 50000 + i * 200,
             "confirmed_close": True,
+            "price_basis": md.PRICE_BASIS_RAW,
+            "source": "tencent_day_raw",
         })
     return out
 
@@ -128,6 +130,7 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
         bars_30 = bars_29 + [{
             "date": "2026-12-30", "open": 11.4, "high": 11.7, "low": 11.2, "close": 11.55,
             "volume": 65000, "confirmed_close": True,
+            "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw",
         }]
 
         # 1) 14:30 on 2026-12-30 adding stock 600801 (signal_date=2026-12-29):
@@ -260,8 +263,8 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
         confirmed suspension -> unobservable_suspended."""
         bars_28 = _make_daily_bars(80, "2026-12-28", base=15.0)
         bars_30 = bars_28 + [
-            {"date": "2026-12-29", "open": 15.2, "high": 15.4, "low": 15.0, "close": 15.3, "volume": 60000, "confirmed_close": True},
-            {"date": "2026-12-30", "open": 15.3, "high": 15.6, "low": 15.2, "close": 15.5, "volume": 65000, "confirmed_close": True},
+            {"date": "2026-12-29", "open": 15.2, "high": 15.4, "low": 15.0, "close": 15.3, "volume": 60000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"},
+            {"date": "2026-12-30", "open": 15.3, "high": 15.6, "low": 15.2, "close": 15.5, "volume": 65000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"},
         ]
         now_30_post = dt.datetime(2026, 12, 30, 15, 30, 0, tzinfo=md.BJ_TZ)
 
@@ -297,9 +300,9 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
         self.assertEqual(meta_ok["status"], "refreshed_live")
         self.assertEqual(meta_ok["bars"][-1]["date"], "2026-12-30")
 
-        # Case D: Demo data strictly rejected!
+        # Case D: Demo data strictly rejected (on stock with no verified raw cache)!
         with patch.object(md, "load_stock_bars", return_value=(bars_30, True)):
-            meta_demo = md.load_stock_bars_for_forecast("600811", now_bj=now_30_post, allow_remote_refresh=False)
+            meta_demo = md.load_stock_bars_for_forecast("600819", now_bj=now_30_post, allow_remote_refresh=False)
         self.assertFalse(meta_demo["fresh"])
         self.assertEqual(meta_demo["status"], "demo_rejected")
 
@@ -551,6 +554,7 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
             d -= dt.timedelta(days=1)
         dates_50.reverse()
 
+        ev_str = "verified_raw_source:tencent_day_raw|confirmed_close=1|bars=80"
         with db.get_conn() as c:
             for idx_d in range(25):
                 sd = dates_50[idx_d]
@@ -561,15 +565,18 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
                             """INSERT INTO daily_model_forecasts (
                                 prediction_id, code, generated_at, info_cutoff, data_source_date, anchor_time,
                                 target_date, target_time, horizon, model_name, model_version, feature_version,
-                                feature_mode, input_fingerprint, data_sha256, ref_price, pred_price,
+                                feature_mode, price_basis, price_basis_source, price_basis_evidence,
+                                verify_price_basis, verify_price_basis_source,
+                                input_fingerprint, data_sha256, ref_price, pred_price,
                                 pred_low80, pred_high80, pred_low90, pred_high90, band_method, model_status, atr14_pct,
                                 verify_status, actual_price, abs_error, sq_error, in_80, in_90, interval_score_80, direction_hit,
                                 verified_at, record_class, forward_eligible
-                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                             (
                                 f"rc_{idx_d}_{code_s}_{m_name}_{fm}", code_s, f"{sd} 15:30:00", f"{sd} 15:00:00", sd,
                                 f"{sd} 15:00:00", td, "15:00", "T+1_close", m_name, "v1.10.4.1", "v11041-18f",
-                                fm, "fp", "sha", 10.0, 10.05 if m_name == "ridge" else 10.0,
+                                fm, "raw_unadjusted", "tencent_day_raw", ev_str, "raw_unadjusted", "tencent_day_raw",
+                                "fp", "sha", 10.0, 10.05 if m_name == "ridge" else 10.0,
                                 9.7, 10.3, 9.5, 10.5, "vol_normalized_conformal", "experimental_research", 0.02,
                                 "verified", 10.10, 0.05 if m_name == "ridge" else 0.10, 0.0025, 1, 1, 0.6, 1,
                                 f"{td} 15:10:00", "official_forward", 1,
@@ -599,15 +606,18 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
                         """INSERT INTO daily_model_forecasts (
                             prediction_id, code, generated_at, info_cutoff, data_source_date, anchor_time,
                             target_date, target_time, horizon, model_name, model_version, feature_version,
-                            feature_mode, input_fingerprint, data_sha256, ref_price, pred_price,
+                            feature_mode, price_basis, price_basis_source, price_basis_evidence,
+                            verify_price_basis, verify_price_basis_source,
+                            input_fingerprint, data_sha256, ref_price, pred_price,
                             pred_low80, pred_high80, pred_low90, pred_high90, band_method, model_status, atr14_pct,
                             verify_status, actual_price, abs_error, sq_error, in_80, in_90, interval_score_80, direction_hit,
                             verified_at, record_class, forward_eligible
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             f"rc_{idx_d}_600840_{m_name}_full_18f", "600840", f"{sd} 15:30:00", f"{sd} 15:00:00", sd,
                             f"{sd} 15:00:00", td, "15:00", "T+1_close", m_name, "v1.10.4.1", "v11041-18f",
-                            "full_18f", "fp", "sha", 10.0, 10.05 if m_name == "ridge" else 10.0,
+                            "full_18f", "raw_unadjusted", "tencent_day_raw", ev_str, "raw_unadjusted", "tencent_day_raw",
+                            "fp", "sha", 10.0, 10.05 if m_name == "ridge" else 10.0,
                             9.7, 10.3, 9.5, 10.5, "vol_normalized_conformal", "experimental_research", 0.02,
                             "verified", 10.10, 0.05 if m_name == "ridge" else 0.10, 0.0025, 1, 1, 0.6, 1,
                             f"{td} 15:10:00", "official_forward", 1,
@@ -684,9 +694,9 @@ class TestV11042ForwardIntegrity(unittest.TestCase):
         """P3-14: 3 consecutive trading days with NO browser open, simulated process restart
         between days, and concurrent background research load alongside fast holding patrol."""
         bars_25 = _make_daily_bars(85, "2026-12-25", base=14.0)
-        bars_28 = bars_25 + [{"date": "2026-12-28", "open": 14.3, "high": 14.6, "low": 14.1, "close": 14.45, "volume": 62000, "confirmed_close": True}]
-        bars_29 = bars_28 + [{"date": "2026-12-29", "open": 14.5, "high": 14.8, "low": 14.3, "close": 14.65, "volume": 68000, "confirmed_close": True}]
-        bars_30 = bars_29 + [{"date": "2026-12-30", "open": 14.7, "high": 15.0, "low": 14.5, "close": 14.85, "volume": 72000, "confirmed_close": True}]
+        bars_28 = bars_25 + [{"date": "2026-12-28", "open": 14.3, "high": 14.6, "low": 14.1, "close": 14.45, "volume": 62000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"}]
+        bars_29 = bars_28 + [{"date": "2026-12-29", "open": 14.5, "high": 14.8, "low": 14.3, "close": 14.65, "volume": 68000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"}]
+        bars_30 = bars_29 + [{"date": "2026-12-30", "open": 14.7, "high": 15.0, "low": 14.5, "close": 14.85, "volume": 72000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"}]
 
         db.create_trade({
             "account_type": "real", "code": "600860", "name": "多日长跑",

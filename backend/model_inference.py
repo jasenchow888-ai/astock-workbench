@@ -255,8 +255,11 @@ def ensure_schema(conn=None) -> None:
             feature_mode TEXT NOT NULL DEFAULT 'full_18f',
             protocol_version TEXT NOT NULL DEFAULT '2027-forward-protocol-v1',
             model_available_at TEXT NOT NULL DEFAULT '',
-            price_basis TEXT NOT NULL DEFAULT 'raw_unadjusted',
+            price_basis TEXT NOT NULL DEFAULT 'unknown',
+            price_basis_source TEXT NOT NULL DEFAULT '',
+            price_basis_evidence TEXT NOT NULL DEFAULT '',
             verify_price_basis TEXT NOT NULL DEFAULT '',
+            verify_price_basis_source TEXT NOT NULL DEFAULT '',
             corporate_action_flag INTEGER NOT NULL DEFAULT 0,
             input_fingerprint TEXT NOT NULL DEFAULT '',
             data_sha256 TEXT NOT NULL DEFAULT '',
@@ -368,9 +371,13 @@ def ensure_schema(conn=None) -> None:
         ("frozen_at", "TEXT NOT NULL DEFAULT ''"),
         ("protocol_version", "TEXT NOT NULL DEFAULT '2027-forward-protocol-v1'"),
         ("model_available_at", "TEXT NOT NULL DEFAULT ''"),
-        # v1.10.4.4 Item 1: Pre-existing legacy tables upgraded via ALTER TABLE MUST mark old rows 'unknown', NEVER 'raw_unadjusted'!
+        # v1.10.4.4/v1.10.4.5 Item 1: Pre-existing legacy tables upgraded via ALTER TABLE MUST mark old rows 'unknown', NEVER 'raw_unadjusted'!
+        # Additive provenance columns default to '' so v1.10.4.3 rows previously defaulted to 'raw_unadjusted' are audited without mutation!
         ("price_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
+        ("price_basis_source", "TEXT NOT NULL DEFAULT ''"),
+        ("price_basis_evidence", "TEXT NOT NULL DEFAULT ''"),
         ("verify_price_basis", "TEXT NOT NULL DEFAULT ''"),
+        ("verify_price_basis_source", "TEXT NOT NULL DEFAULT ''"),
         ("corporate_action_flag", "INTEGER NOT NULL DEFAULT 0"),
         ("fixed_low80", "REAL"),
         ("fixed_high80", "REAL"),
@@ -700,22 +707,47 @@ def _row_effective_freeze_ts(r: dict | Any) -> str:
     return f or g
 
 
-def _is_basis_unverified(r: dict | Any) -> tuple[bool, str]:
-    """v1.10.4.4 Item 1: Check whether a historical prediction's price_basis / verify_price_basis is unverified."""
+def _is_basis_unverified(r: dict | Any, *, check_verify_source: bool = True) -> tuple[bool, str]:
+    """v1.10.4.4/v1.10.4.5 Item 1: Check whether a historical prediction's input/verification price basis has traceable evidence.
+
+    - Cannot trust a bare `price_basis='raw_unadjusted'` label alone (e.g. v1.10.4.3 default backfill or untraceable local CSV)!
+    - Requires `price_basis == 'raw_unadjusted'` AND `price_basis_source in VERIFIED_RAW_SOURCES` AND non-empty `price_basis_evidence`.
+    - When `verify_status == 'verified'` (and `check_verify_source=True`), also requires `verify_price_basis == 'raw_unadjusted'`
+      AND `verify_price_basis_source in VERIFIED_RAW_SOURCES`.
+    """
+    from . import market_data as _md
+
     keys = r.keys() if hasattr(r, "keys") else ()
     pb = str(r["price_basis"] or "").strip().lower() if "price_basis" in keys else ""
+    pb_src = str(r["price_basis_source"] or "").strip() if "price_basis_source" in keys else ""
+    pb_ev = str(r["price_basis_evidence"] or "").strip() if "price_basis_evidence" in keys else ""
     vpb = str(r["verify_price_basis"] or "").strip().lower() if "verify_price_basis" in keys else ""
+    vpb_src = str(r["verify_price_basis_source"] or "").strip() if "verify_price_basis_source" in keys else ""
+    vst = str(r["verify_status"] or "").strip().lower() if "verify_status" in keys else ""
+
     if pb != "raw_unadjusted":
         return True, f"历史预测输入价格口径无法证实(price_basis={pb or 'empty'})，标注待审计并排除严格前向成绩"
+    if pb_src not in _md.VERIFIED_RAW_SOURCES or not pb_ev:
+        return True, (
+            f"历史预测虽标记 raw_unadjusted（可能源自 v1.10.4.3 默认回填或未验证缓存），"
+            f"但缺少可追溯原始行情来源/证据(source={pb_src or 'empty'})，标注待审计并排除严格前向成绩"
+        )
     if vpb and vpb != "raw_unadjusted":
         return True, f"历史预测核验价格口径非原始未复权(verify_price_basis={vpb})，标注待审计并排除严格前向成绩"
+    if check_verify_source and vst == "verified":
+        if vpb != "raw_unadjusted" or vpb_src not in _md.VERIFIED_RAW_SOURCES:
+            return True, (
+                f"历史已核验记录缺少可追溯原始未复权核验来源证据"
+                f"(verify_price_basis={vpb or 'empty'}, verify_source={vpb_src or 'empty'})，标注待审计并排除严格前向成绩"
+            )
     return False, ""
 
 
 def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) -> dict[str, int]:
-    """P0-1.7 / v1.10.4.3 / v1.10.4.4 Item 1: Non-destructively audit pre-existing rows in `daily_model_forecasts`
-    into `daily_forecast_audit`. NEVER deletes or mutates original prediction numbers/timestamps!
-    Marks both time-inadmissible rows AND rows whose price_basis cannot be verified as raw_unadjusted.
+    """P0-1.7 / v1.10.4.3 / v1.10.4.4 / v1.10.4.5 Item 1: Non-destructively audit pre-existing rows in `daily_model_forecasts`
+    into `daily_forecast_audit`. NEVER deletes, overwrites, or recomputes original prediction/verification records!
+    Marks both time-inadmissible rows AND rows whose price_basis/verify_price_basis lacks traceable raw source evidence
+    (including v1.10.4.3 rows previously defaulted to `raw_unadjusted`).
     """
     ts = _bj_now(now_bj).strftime("%Y-%m-%d %H:%M:%S")
     flagged = 0
@@ -729,7 +761,9 @@ def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) ->
         rows = c.execute(
             """SELECT f.prediction_id, f.data_source_date, f.generated_at, f.frozen_at,
                       f.info_cutoff, f.horizon, f.target_date, f.target_time,
-                      f.record_class, f.model_available_at, f.price_basis, f.verify_price_basis
+                      f.record_class, f.model_available_at, f.verify_status,
+                      f.price_basis, f.price_basis_source, f.price_basis_evidence,
+                      f.verify_price_basis, f.verify_price_basis_source
                FROM daily_model_forecasts f
                LEFT JOIN daily_forecast_audit a ON a.prediction_id = f.prediction_id
                WHERE a.prediction_id IS NULL"""
@@ -977,13 +1011,27 @@ def dependency_self_check(model_dir: Path | None = None, *, run_smoke_predict: b
                 days.append(ds)
             d_cur -= dt.timedelta(days=1)
         days.reverse()
-        s_bars = [{"date": ds, "open": 10.0, "high": 10.2, "low": 9.8, "close": round(10.0 + 0.01 * (i % 5), 2), "volume": 50000.0, "confirmed_close": True} for i, ds in enumerate(days)]
-        i_bars = [{"date": ds, "open": 3200.0, "high": 3220.0, "low": 3180.0, "close": round(3200.0 + 2.0 * (i % 5), 2), "volume": 1e8, "confirmed_close": True} for i, ds in enumerate(days)]
+        s_bars = [
+            {
+                "date": ds, "open": 10.0, "high": 10.2, "low": 9.8,
+                "close": round(10.0 + 0.01 * (i % 5), 2), "volume": 50000.0,
+                "confirmed_close": True, "price_basis": "raw_unadjusted", "source": "tencent_day_raw",
+            }
+            for i, ds in enumerate(days)
+        ]
+        i_bars = [
+            {
+                "date": ds, "open": 3200.0, "high": 3220.0, "low": 3180.0,
+                "close": round(3200.0 + 2.0 * (i % 5), 2), "volume": 1e8,
+                "confirmed_close": True, "price_basis": "raw_unadjusted", "source": "tencent_day_raw",
+            }
+            for i, ds in enumerate(days)
+        ]
         try:
             sm = predict_parallel_t1_t3(
                 "600000", s_bars, index_bars=i_bars, mkt_up_ratio=0.52, auto_compute_breadth=False,
                 now_bj=dt.datetime(2026, 12, 29, 15, 30, 0, tzinfo=BJ_TZ),
-                model_dir=model_dir, persist_frozen=False,
+                model_dir=model_dir, persist_frozen=False, read_existing_frozen=False,
             )
             t3_models = list(((sm.get("horizons") or {}).get("T+3_close") or {}).get("models", {}).keys())
             smoke_result = {
@@ -1206,7 +1254,9 @@ def _compute_causal_rolling_conformal_k(
             ensure_schema(c)
             rows = c.execute(
                 f"""SELECT f.target_date, f.target_time, f.data_source_date, f.generated_at, f.frozen_at,
-                           f.info_cutoff, f.horizon, f.model_available_at, f.verified_at,
+                           f.info_cutoff, f.horizon, f.model_available_at, f.verified_at, f.verify_status,
+                           f.price_basis, f.price_basis_source, f.price_basis_evidence,
+                           f.verify_price_basis, f.verify_price_basis_source,
                            f.pred_price, f.actual_price, f.atr14_pct
                     FROM daily_model_forecasts f
                     LEFT JOIN daily_forecast_audit a ON a.prediction_id = f.prediction_id
@@ -1225,9 +1275,11 @@ def _compute_causal_rolling_conformal_k(
         td = str(r["target_date"])
         if len(by_day) >= window_days and td not in by_day:
             break
-        # Strict causal double-check on each residual row's timeliness & verification timestamp
+        # Strict causal double-check on each residual row's timeliness, provenance & verification timestamp
         ver_ts = str(r["verified_at"] or "")
         if not ver_ts or ver_ts >= freeze_cutoff_str:
+            continue
+        if _is_basis_unverified(r)[0]:
             continue
         eff_ts = _row_effective_freeze_ts(r)
         _, elig_ok, _ = classify_forecast_timeliness(
@@ -1449,23 +1501,27 @@ def predict_parallel_t1_t3(
     clock_fn: Any = None,
     model_dir: Path | None = None,
     persist_frozen: bool = True,
+    read_existing_frozen: bool | None = None,
     run_mode: str = "live",
     use_online_rolling_conformal: bool = True,
     enforce_fresh_daily: bool = False,
     price_basis: str | None = None,
+    price_basis_source: str | None = None,
+    price_basis_evidence: str | None = None,
     corporate_action_flag: bool = False,
     # Legacy kwargs retained for signature compatibility ONLY — never used to fake intraday re-anchoring!
     ref_price_override: float | None = None,
     anchor_trading_day: str | None = None,
 ) -> dict[str, Any]:
-    """Run baseline + verified daily close models with strict v1.10.4.3 time admissibility,
-    per-forecast actual generation/freeze timestamps, raw price-basis guard, and paired fixed+rolling bands.
+    """Run baseline + verified daily close models with strict v1.10.4.3/v1.10.4.5 time admissibility,
+    per-forecast actual generation/freeze timestamps, traceable raw price-basis provenance guard, and paired fixed+rolling bands.
 
     - Official freeze window: [signal_date 15:05:00, next_trading_day(signal_date) 09:25:00) Beijing time.
-    - Actual `generated_at` and `frozen_at` are sampled per forecast (never substituting batch start time),
+    - Actual `generated_at` and `frozen_at` are sampled via live `clock_fn` per forecast (never substituting batch start time),
       and time admissibility is RE-CHECKED immediately before SQLite INSERT (handling 09:24->09:26 and 14:59->15:01 crossings!).
-    - Rejects qfq/hfq/mixed input bars (`reason_code='basis_mismatch'`).
-    - Always persists paired fixed conformal band (`fixed_low80/high80/low90/high90`) alongside active band.
+    - Rejects qfq/hfq/mixed/unknown AND unverified bare `raw_unadjusted` input bars (`reason_code='unverified_basis_source'`).
+    - When `persist_frozen=False` and `read_existing_frozen=True` (e.g. holding observation panel), returns already-frozen
+      DB predictions first and NEVER writes extra official forecasts to SQLite on refresh!
     """
     from . import market_data as _md
 
@@ -1494,17 +1550,44 @@ def predict_parallel_t1_t3(
             "write_failed_count": 0,
         }
 
-    # Item 2 / v1.10.4.4 Item 1: Strict raw price-basis guard on prediction inputs (reject qfq/hfq/mixed AND explicit unknown!)
-    default_basis = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_RAW)
-    input_basis = _md.infer_bars_price_basis(stock_bars, default=default_basis)
-    if input_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis", _md.PRICE_BASIS_UNKNOWN):
-        rc_b = "unknown_price_basis" if input_basis == _md.PRICE_BASIS_UNKNOWN else "basis_mismatch"
+    # Item 2 / v1.10.4.4 / v1.10.4.5 Item 1: Strict traceable raw provenance guard on prediction inputs!
+    # NEVER trusts bare `raw_unadjusted` without a verified raw source (`tencent_day_raw`/`sina_day_raw`/`exchange_raw_official`)!
+    prov = _md.assess_bars_raw_provenance(stock_bars)
+    if not prov["verified"]:
+        # Allow explicit caller-supplied verified raw source ONLY if bars themselves didn't declare a conflicting/unverified basis/source
+        explicit_pb = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_UNKNOWN)
+        explicit_src = str(price_basis_source or "").strip()
+        if (
+            explicit_pb == _md.PRICE_BASIS_RAW
+            and explicit_src in _md.VERIFIED_RAW_SOURCES
+            and prov["status"] == "unknown_basis"
+            and all(("price_basis" not in b and "adjust" not in b and "source" not in b) for b in (stock_bars or []) if isinstance(b, dict))
+        ):
+            prov = {
+                "verified": True,
+                "status": "verified_raw",
+                "price_basis": _md.PRICE_BASIS_RAW,
+                "primary_source": explicit_src,
+                "verified_sources": [explicit_src],
+                "unverified_sources": [],
+                "confirmed_close_present": True,
+                "evidence": str(price_basis_evidence or f"verified_raw_source:{explicit_src}|bars={len(stock_bars or [])}"),
+                "reason": "",
+            }
+    if not prov["verified"]:
+        st_p = prov["status"]
+        rc_b = (
+            "unknown_price_basis" if st_p == "unknown_basis"
+            else ("unverified_basis_source" if st_p == "unverified_basis_source" else "basis_mismatch")
+        )
         return {
             "ok": False,
             "code": c6,
             "reason_code": rc_b,
-            "reason": f"输入日线价格口径为 {input_basis}，日线预测仅允许经确认的原始未复权({_md.PRICE_BASIS_RAW})口径",
-            "price_basis": input_basis,
+            "reason": prov["reason"] or f"输入日线价格口径未证实({prov['price_basis']})，日线预测仅允许有可追溯来源的原始未复权口径",
+            "price_basis": prov["price_basis"],
+            "price_basis_source": "",
+            "price_basis_evidence": "",
             "bundle_status": get_bundle_status(model_dir),
             "horizons": {},
             "new_frozen_count": 0,
@@ -1513,6 +1596,9 @@ def predict_parallel_t1_t3(
             "late_forecast_count": 0,
             "write_failed_count": 0,
         }
+    input_basis = prov["price_basis"]
+    input_basis_source = str(price_basis_source or prov["primary_source"]).strip() or prov["primary_source"]
+    input_basis_evidence = str(price_basis_evidence or prov["evidence"]).strip() or prov["evidence"]
 
     eff_as_of = as_of_date or _select_completed_as_of_date(stock_bars, ref_now)
     feat = extract_causal_daily_features(
@@ -1618,7 +1704,8 @@ def predict_parallel_t1_t3(
     # Pre-load any already-frozen records for this (code, info_cutoff, model_version) so we NEVER re-create expired rows,
     # while still honestly returning legitimately pre-frozen rows (e.g. frozen at 09:15, viewed at 14:30)!
     existing_frozen: dict[tuple[str, str, str], dict] = {}
-    if persist_frozen:
+    should_read_frozen = bool(persist_frozen) if read_existing_frozen is None else bool(read_existing_frozen)
+    if should_read_frozen:
         try:
             with db.get_conn() as c:
                 if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_model_forecasts'").fetchone():
@@ -1717,7 +1804,9 @@ def predict_parallel_t1_t3(
                     "feature_version": ex["feature_version"],
                     "feature_mode": ex["feature_mode"],
                     "protocol_version": ex.get("protocol_version") or FORWARD_PROTOCOL_VERSION,
-                    "price_basis": ex.get("price_basis") or _md.PRICE_BASIS_RAW,
+                    "price_basis": ex.get("price_basis") or _md.PRICE_BASIS_UNKNOWN,
+                    "price_basis_source": ex.get("price_basis_source") or "",
+                    "price_basis_evidence": ex.get("price_basis_evidence") or "",
                     "model_status": ex["model_status"],
                     "generated_at": ex["generated_at"],
                     "frozen_at": ex.get("frozen_at") or ex["generated_at"],
@@ -1868,6 +1957,8 @@ def predict_parallel_t1_t3(
                 "calibration_sample_n": cal_n,
                 "calibration_days": cal_days,
                 "calibration_version": cal_ver,
+                "price_basis_source": input_basis_source,
+                "price_basis_evidence": input_basis_evidence,
                 "record_class": rec_class,
                 "forward_eligible": fwd_elig,
                 "audit_status": audit_st,
@@ -1882,6 +1973,7 @@ def predict_parallel_t1_t3(
                     "h_key": h_key, "m_name": m_name, "bundle_ver": bundle_ver, "feat_ver": feat_ver,
                     "f_mode": f_mode, "protocol_version": FORWARD_PROTOCOL_VERSION,
                     "model_available_at": model_avail_at, "price_basis": input_basis,
+                    "price_basis_source": input_basis_source, "price_basis_evidence": input_basis_evidence,
                     "corporate_action_flag": 1 if corporate_action_flag else 0,
                     "input_fp": input_fp, "data_sha": data_sha, "p0_2": p0_2, "px": px,
                     "lo80": lo80, "hi80": hi80, "lo90": lo90, "hi90": hi90,
@@ -1895,12 +1987,18 @@ def predict_parallel_t1_t3(
                 })
 
         date_relation = "今日(尚未收盘)" if tgt_date == today_str else ("未来交易日" if tgt_date > today_str else "历史交易日")
+        h_rec_class = rec_class
+        h_fwd_elig = fwd_elig
+        if m_out and all(bool(mv.get("frozen_from_db")) for mv in m_out.values()):
+            first_mv = next(iter(m_out.values()))
+            h_rec_class = str(first_mv.get("record_class") or rec_class)
+            h_fwd_elig = bool(first_mv.get("forward_eligible", fwd_elig))
         horizons_out[h_key] = {
             "target_date": tgt_date,
             "target_time": tgt_time,
             "date_relation": date_relation,
-            "record_class": rec_class,
-            "forward_eligible": fwd_elig,
+            "record_class": h_rec_class,
+            "forward_eligible": h_fwd_elig,
             "rejected_models": horizon_rejected,
             "models": m_out,
         }
@@ -1912,7 +2010,7 @@ def predict_parallel_t1_t3(
             with db.get_conn() as c:
                 ensure_schema(c)
                 for item in to_insert:
-                    # Item 1 PRE-WRITE RE-CHECK: Sample actual freeze time immediately before SQLite INSERT!
+                    # Item 1 / v1.10.4.5 Item 2 PRE-WRITE RE-CHECK: Sample actual freeze time immediately before SQLite INSERT!
                     write_now = _sample_clock()
                     frozen_at_str = write_now.strftime("%Y-%m-%d %H:%M:%S")
                     rc_w, elig_w, reason_w = classify_forecast_timeliness(
@@ -1943,13 +2041,22 @@ def predict_parallel_t1_t3(
                         if hk in horizons_out:
                             horizons_out[hk]["record_class"] = "late_forecast"
                             horizons_out[hk]["forward_eligible"] = False
+                            if mn in horizons_out[hk]["models"]:
+                                horizons_out[hk]["models"][mn].update({
+                                    "record_class": "late_forecast",
+                                    "forward_eligible": False,
+                                    "audit_status": "excluded_late_forecast",
+                                    "audit_reason": item["time_reason"],
+                                    "frozen_at": frozen_at_str,
+                                })
 
                     last_frozen_at = frozen_at_str
                     rc_ins = c.execute(
                         """INSERT OR IGNORE INTO daily_model_forecasts
                            (prediction_id, code, generated_at, frozen_at, info_cutoff, data_source_date, anchor_time,
                             target_date, target_time, horizon, model_name, model_version, feature_version,
-                            feature_mode, protocol_version, model_available_at, price_basis, corporate_action_flag,
+                            feature_mode, protocol_version, model_available_at,
+                            price_basis, price_basis_source, price_basis_evidence, corporate_action_flag,
                             input_fingerprint, data_sha256, ref_price, pred_price,
                             pred_low80, pred_high80, pred_low90, pred_high90,
                             fixed_low80, fixed_high80, fixed_low90, fixed_high90,
@@ -1957,14 +2064,15 @@ def predict_parallel_t1_t3(
                             price_tier, vol_bucket, market_regime, sector,
                             record_class, forward_eligible, audit_status, audit_reason,
                             atr14_pct, calibration_cutoff, calibration_sample_n, calibration_days, calibration_version)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             item["pred_id"], item["c6"], item["gen_at"], frozen_at_str,
                             item["info_cutoff"], item["sig_date"], item["anchor_time"],
                             item["tgt_date"], item["tgt_time"], item["h_key"], item["m_name"],
                             item["bundle_ver"], item["feat_ver"], item["f_mode"],
                             item["protocol_version"], item["model_available_at"],
-                            item["price_basis"], item["corporate_action_flag"],
+                            item["price_basis"], item["price_basis_source"], item["price_basis_evidence"],
+                            item["corporate_action_flag"],
                             item["input_fp"], item["data_sha"], item["p0_2"], item["px"],
                             item["lo80"], item["hi80"], item["lo90"], item["hi90"],
                             item["fixed_lo80"], item["fixed_hi80"], item["fixed_lo90"], item["fixed_hi90"],
@@ -1976,6 +2084,11 @@ def predict_parallel_t1_t3(
                     ).rowcount
                     if rc_ins == 1:
                         new_frozen_count += 1
+                        if item["rec_class"] == "late_forecast":
+                            c.execute(
+                                "INSERT OR IGNORE INTO daily_forecast_audit(prediction_id, audit_status, reason, audited_at) VALUES (?,?,?,?)",
+                                (item["pred_id"], "excluded_late_forecast", item["time_reason"], frozen_at_str),
+                            )
                     else:
                         reused_frozen_count += 1
                 # Read back exact frozen rows so UI ALWAYS matches DB!
@@ -1997,7 +2110,9 @@ def predict_parallel_t1_t3(
                         "feature_version": fr["feature_version"],
                         "feature_mode": fr["feature_mode"],
                         "protocol_version": fr["protocol_version"] or FORWARD_PROTOCOL_VERSION,
-                        "price_basis": fr["price_basis"] or _md.PRICE_BASIS_RAW,
+                        "price_basis": fr["price_basis"] or _md.PRICE_BASIS_UNKNOWN,
+                        "price_basis_source": fr["price_basis_source"] if "price_basis_source" in fr.keys() else "",
+                        "price_basis_evidence": fr["price_basis_evidence"] if "price_basis_evidence" in fr.keys() else "",
                         "ref_price": rf_p,
                         "pred_price": pr_p,
                         "pred_chg_pct": round((pr_p / rf_p - 1.0) * 100.0, 2) if rf_p > 0 else 0.0,
@@ -2011,6 +2126,8 @@ def predict_parallel_t1_t3(
                         "model_status": fr["model_status"],
                         "record_class": fr["record_class"],
                         "forward_eligible": bool(fr["forward_eligible"]),
+                        "audit_status": fr["audit_status"],
+                        "audit_reason": fr["audit_reason"],
                         "verify_status": fr["verify_status"],
                         "actual_price": fr["actual_price"],
                         "abs_error": fr["abs_error"],
@@ -2037,6 +2154,10 @@ def predict_parallel_t1_t3(
         "model_type_scope": "daily_close_only",
         "protocol_version": FORWARD_PROTOCOL_VERSION,
         "price_basis": input_basis,
+        "price_basis_source": input_basis_source,
+        "price_basis_evidence": input_basis_evidence,
+        "persist_frozen": bool(persist_frozen),
+        "read_only_mode": not bool(persist_frozen),
         "signal_date": sig_date,
         "data_source_date": sig_date,
         "info_cutoff": info_cutoff,
@@ -2139,16 +2260,15 @@ def verify_matured_predictions(
     data_source_error: bool = False,
     explicit_suspended_dates: set[str] | list[str] | None = None,
     price_basis: str | None = None,
+    price_basis_source: str | None = None,
 ) -> dict[str, int]:
-    """v1.10.4.3 Items 1/2/3/4: Strictly verify pending predictions ONLY against confirmed raw unadjusted daily bars.
+    """v1.10.4.3/v1.10.4.5: Strictly verify pending predictions ONLY against confirmed raw unadjusted daily bars with traceable source.
 
-    - Item 1: Independently audits time-admissibility on every row (`_row_effective_freeze_ts`, horizon, info_cutoff,
-      model_available_at); non-compliant rows are tagged in `daily_forecast_audit` and excluded from formal leaderboard.
-    - Item 2: Rejects verifying against qfq/hfq/mixed adjusted bars (`basis_mismatch_rejected`), flags ex-dividend /
-      corporate-action days as `unobservable_corporate_action`, and persists `verify_price_basis`.
-    - Item 3: Marks `unobservable_suspended` ONLY from explicit suspension evidence (`explicit_suspended_dates`,
-      `suspended=True`, `suspension_placeholder=True`, or reliable zero-volume placeholder). NEVER uses `td < max_bar_date`
-      alone as suspension proof! Unconfirmed missing dates stay `missing_data_retry` for automatic re-verification.
+    - Item 1: Independently audits time-admissibility AND input basis provenance on every row; non-compliant rows are
+      tagged in `daily_forecast_audit` and NEVER promoted to `audit_status='clean', forward_eligible=1`.
+    - Item 2: Rejects verifying against qfq/hfq/mixed/unknown OR unverified bare `raw_unadjusted` bars, flags ex-dividend /
+      corporate-action days as `unobservable_corporate_action`, and persists `verify_price_basis` + `verify_price_basis_source`.
+    - Item 3: Marks `unobservable_suspended` ONLY from explicit suspension evidence. Unconfirmed missing dates stay `missing_data_retry`.
     - Item 4: Scores BOTH active conformal band and paired fixed conformal baseline (`fixed_in_80/90`, `fixed_interval_score_80`).
     """
     from . import market_data as _md
@@ -2160,10 +2280,32 @@ def verify_matured_predictions(
     c6 = db.valid_code(code)
     now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Item 2 / v1.10.4.4 Item 1: Check price basis of verification bars BEFORE verifying (reject qfq/hfq/mixed/unknown!)
-    default_vb = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_RAW)
-    verify_basis = _md.infer_bars_price_basis(stock_bars, default=default_vb)
-    if verify_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis", _md.PRICE_BASIS_UNKNOWN):
+    # Item 2 / v1.10.4.4 / v1.10.4.5 Item 1: Verify traceable raw provenance on non-suspension verification bars BEFORE verifying!
+    non_susp_bars = [
+        b for b in (stock_bars or [])
+        if isinstance(b, dict) and not b.get("suspended") and not b.get("suspension_placeholder")
+    ]
+    prov_v = _md.assess_bars_raw_provenance(non_susp_bars or (stock_bars or []))
+    if not prov_v["verified"]:
+        explicit_vb = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_UNKNOWN)
+        explicit_vsrc = str(price_basis_source or "").strip()
+        if (
+            explicit_vb == _md.PRICE_BASIS_RAW
+            and explicit_vsrc in _md.VERIFIED_RAW_SOURCES
+            and prov_v["status"] == "unknown_basis"
+            and all(("price_basis" not in b and "adjust" not in b and "source" not in b) for b in (non_susp_bars or []) if isinstance(b, dict))
+        ):
+            prov_v = {
+                "verified": True,
+                "status": "verified_raw",
+                "price_basis": _md.PRICE_BASIS_RAW,
+                "primary_source": explicit_vsrc,
+                "reason": "",
+            }
+
+    verify_basis = prov_v["price_basis"]
+    verify_source = str(price_basis_source or prov_v.get("primary_source") or "").strip() or str(prov_v.get("primary_source") or "")
+    if not prov_v["verified"] and prov_v["status"] != "empty_bars":
         rejected_n = 0
         with db.get_conn() as c:
             ensure_schema(c)
@@ -2185,8 +2327,8 @@ def verify_matured_predictions(
                            verify_note=?
                        WHERE prediction_id=?""",
                     (
-                        verify_basis,
-                        f"核验行情为复权/混合口径({verify_basis})，核验实际开盘与收盘价必须使用原始未复权价格，已拒绝核验等待原始日线",
+                        verify_basis if prov_v["status"] != "unverified_basis_source" else "unverified_raw_source",
+                        prov_v.get("reason") or f"核验行情口径未证实({verify_basis})，核验实际开盘与收盘价必须使用可追溯的原始未复权价格，已拒绝核验等待原始日线",
                         r["prediction_id"],
                     ),
                 )
@@ -2247,6 +2389,8 @@ def verify_matured_predictions(
         rows = c.execute(
             """SELECT prediction_id, horizon, data_source_date, generated_at, frozen_at, info_cutoff,
                       target_date, target_time, model_available_at,
+                      price_basis, price_basis_source, price_basis_evidence,
+                      verify_price_basis, verify_price_basis_source,
                       ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
                       fixed_low80, fixed_high80, fixed_low90, fixed_high90,
                       record_class, forward_eligible, verify_status
@@ -2258,7 +2402,7 @@ def verify_matured_predictions(
             td = str(r["target_date"])
             is_open_h = r["horizon"] == "T+1_open"
 
-            # Independent Item 1 time-admissibility check at verification entry!
+            # Independent Item 1 time-admissibility AND basis-provenance check at verification entry!
             rc_saved = str(r["record_class"] or "official_forward")
             run_m = "research_backfill" if rc_saved == "research_backfill" else "live"
             eff_ts = _row_effective_freeze_ts(r)
@@ -2270,10 +2414,17 @@ def verify_matured_predictions(
                 info_cutoff=str(r["info_cutoff"] or "") or None,
                 model_available_at=str(r["model_available_at"] or "") or None,
             )
+            unver_in, unver_in_reason = _is_basis_unverified(r, check_verify_source=False)
             if not elig_chk:
                 c.execute(
                     "INSERT OR IGNORE INTO daily_forecast_audit(prediction_id, audit_status, reason, audited_at) VALUES (?,?,?,?)",
                     (r["prediction_id"], f"excluded_{rc_chk}", time_reason, now_str),
+                )
+                audited_excluded += 1
+            elif unver_in:
+                c.execute(
+                    "INSERT OR IGNORE INTO daily_forecast_audit(prediction_id, audit_status, reason, audited_at) VALUES (?,?,?,?)",
+                    (r["prediction_id"], "pending_audit_unverified_basis", unver_in_reason, now_str),
                 )
                 audited_excluded += 1
 
@@ -2291,10 +2442,10 @@ def verify_matured_predictions(
                 c.execute(
                     """UPDATE daily_model_forecasts
                        SET verify_status='unobservable_corporate_action', verified_at=?,
-                           verify_price_basis=?, corporate_action_flag=1,
+                           verify_price_basis=?, verify_price_basis_source=?, corporate_action_flag=1,
                            verify_note='目标交易日发生除权除息/拆股事件，原始价格不连续，已标记不可直接核验并保留审计'
                        WHERE prediction_id=?""",
-                    (now_str, verify_basis, r["prediction_id"]),
+                    (now_str, verify_basis, verify_source, r["prediction_id"]),
                 )
                 corp_act_n += 1
                 unobs += 1
@@ -2308,10 +2459,10 @@ def verify_matured_predictions(
                     c.execute(
                         """UPDATE daily_model_forecasts
                            SET verify_status='unobservable_suspended', verified_at=?,
-                               verify_price_basis=?,
+                               verify_price_basis=?, verify_price_basis_source=?,
                                verify_note='目标交易日存在明确停牌证据或可靠停牌占位，标记不可核验，绝不顺延冒充'
                            WHERE prediction_id=?""",
-                        (now_str, verify_basis, r["prediction_id"]),
+                        (now_str, verify_basis, verify_source, r["prediction_id"]),
                     )
                     unobs += 1
                 elif r["verify_status"] != "missing_data_retry":
@@ -2351,26 +2502,37 @@ def verify_matured_predictions(
                 return 1 if ch > 0.002 else (-1 if ch < -0.002 else 0)
 
             dhit = 1 if _dir_cls(pred_p) == _dir_cls(act) else 0
-            note = f"已用原始未复权确认日线({verify_basis})核验（正式前向有效）" if elig_chk else f"已核验但已排除正式排行榜（{time_reason}）"
+            eff_elig = bool(elig_chk and not unver_in)
+            if not elig_chk:
+                out_audit_st = f"excluded_{rc_chk}"
+                out_audit_reason = time_reason
+                note = f"已核验但已排除正式排行榜（{time_reason}）"
+            elif unver_in:
+                out_audit_st = "pending_audit_unverified_basis"
+                out_audit_reason = unver_in_reason
+                note = f"已记录核验价({verify_source})，但原预测输入口径未证实，保留待审计并排除严格前向成绩"
+            else:
+                out_audit_st = "clean"
+                out_audit_reason = ""
+                note = f"已用可追溯原始未复权确认日线({verify_basis}/{verify_source})核验（正式前向有效）"
+
             c.execute(
                 """UPDATE daily_model_forecasts
                    SET verify_status='verified', actual_price=?, abs_error=?, sq_error=?,
                        in_80=?, in_90=?, interval_score_80=?,
                        fixed_in_80=?, fixed_in_90=?, fixed_interval_score_80=?,
-                       direction_hit=?, verified_at=?, verify_price_basis=?,
+                       direction_hit=?, verified_at=?, verify_price_basis=?, verify_price_basis_source=?,
                        verify_note=?, audit_status=?, audit_reason=?, forward_eligible=?
                    WHERE prediction_id=?""",
                 (
                     act, err, sq, in80, in90, is80, fin80, fin90, fis80,
-                    dhit, now_str, verify_basis, note,
-                    "clean" if elig_chk else f"excluded_{rc_chk}",
-                    "" if elig_chk else time_reason,
-                    1 if elig_chk else 0,
+                    dhit, now_str, verify_basis, verify_source, note,
+                    out_audit_st, out_audit_reason, 1 if eff_elig else 0,
                     r["prediction_id"],
                 ),
             )
             verified += 1
-            if elig_chk:
+            if eff_elig:
                 verified_official += 1
 
         # Continue verifying any legacy v1.10.4 pending rows too!

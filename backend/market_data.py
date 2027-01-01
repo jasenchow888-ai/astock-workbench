@@ -36,6 +36,13 @@ PRICE_BASIS_QFQ = "qfq_forward_adjusted"
 PRICE_BASIS_HFQ = "hfq_backward_adjusted"
 PRICE_BASIS_UNKNOWN = "unknown"
 
+# v1.10.4.5 Item 1: Traceable confirmed raw-unadjusted sources (cannot trust bare raw_unadjusted label alone!)
+VERIFIED_RAW_SOURCES = frozenset({
+    "tencent_day_raw",
+    "sina_day_raw",
+    "exchange_raw_official",
+})
+
 
 def normalize_price_basis(val: str | None, default: str = PRICE_BASIS_UNKNOWN) -> str:
     """Normalize any price-adjustment tag into a canonical PRICE_BASIS_* constant."""
@@ -78,6 +85,95 @@ def infer_bars_price_basis(bars: list[dict], default: str = PRICE_BASIS_UNKNOWN)
     return next(iter(seen))
 
 
+def assess_bars_raw_provenance(
+    bars: list[dict],
+    *,
+    require_confirmed_close: bool = False,
+) -> dict:
+    """v1.10.4.5 Item 1: Verify BOTH price_basis label AND traceable confirmed raw source evidence.
+
+    - NEVER trusts a bare `price_basis='raw_unadjusted'` label (e.g. v1.10.4.3 default backfill or local CSV
+      without a verified raw source such as `tencent_day_raw`, `sina_day_raw`, `exchange_raw_official`)!
+    - When `require_confirmed_close=True` (used for disk caches), also requires persisted `confirmed_close` metadata.
+    """
+    valid_bars = [b for b in (bars or []) if isinstance(b, dict) and float(b.get("close") or 0) > 0]
+    if not valid_bars:
+        return {
+            "verified": False,
+            "status": "empty_bars",
+            "price_basis": PRICE_BASIS_UNKNOWN,
+            "primary_source": "",
+            "verified_sources": [],
+            "unverified_sources": [],
+            "confirmed_close_present": False,
+            "evidence": "",
+            "reason": "缺少有效日线数据",
+        }
+    basis = infer_bars_price_basis(valid_bars, default=PRICE_BASIS_UNKNOWN)
+    if basis != PRICE_BASIS_RAW:
+        st = "unknown_basis" if basis == PRICE_BASIS_UNKNOWN else "basis_mismatch"
+        return {
+            "verified": False,
+            "status": st,
+            "price_basis": basis,
+            "primary_source": "",
+            "verified_sources": [],
+            "unverified_sources": sorted({str(b.get("source") or "").strip() for b in valid_bars}),
+            "confirmed_close_present": any(b.get("confirmed_close") is not None for b in valid_bars),
+            "evidence": "",
+            "reason": f"日线价格口径为 {basis}，非经确认的原始未复权({PRICE_BASIS_RAW})口径",
+        }
+
+    sources = {str(b.get("source") or "").strip() for b in valid_bars}
+    verified_sources = sorted(s for s in sources if s in VERIFIED_RAW_SOURCES)
+    unverified_sources = sorted(s for s in sources if s not in VERIFIED_RAW_SOURCES)
+    conf_present = any(b.get("confirmed_close") is not None for b in valid_bars)
+
+    if unverified_sources or not verified_sources:
+        disp = ",".join(s or "empty" for s in (unverified_sources or [""]))
+        return {
+            "verified": False,
+            "status": "unverified_basis_source",
+            "price_basis": PRICE_BASIS_RAW,
+            "primary_source": "",
+            "verified_sources": verified_sources,
+            "unverified_sources": unverified_sources,
+            "confirmed_close_present": conf_present,
+            "evidence": "",
+            "reason": (
+                f"行情虽标记 {PRICE_BASIS_RAW}，但来源({disp})缺少可追溯原始行情证据，"
+                "不能仅凭已有标签认定有效（待审计）"
+            ),
+        }
+
+    if require_confirmed_close and not conf_present:
+        return {
+            "verified": False,
+            "status": "unverified_basis_source",
+            "price_basis": PRICE_BASIS_RAW,
+            "primary_source": verified_sources[0],
+            "verified_sources": verified_sources,
+            "unverified_sources": ["missing_confirmed_close"],
+            "confirmed_close_present": False,
+            "evidence": "",
+            "reason": "行情缓存缺少收盘确认标记(confirmed_close)，无法证实其口径与收盘状态（待审计）",
+        }
+
+    primary_src = verified_sources[0]
+    ev = f"verified_raw_source:{','.join(verified_sources)}|confirmed_close={'1' if conf_present else '0'}|bars={len(valid_bars)}"
+    return {
+        "verified": True,
+        "status": "verified_raw",
+        "price_basis": PRICE_BASIS_RAW,
+        "primary_source": primary_src,
+        "verified_sources": verified_sources,
+        "unverified_sources": [],
+        "confirmed_close_present": conf_present,
+        "evidence": ev,
+        "reason": "",
+    }
+
+
 def _raw_daily_cache_dir() -> str:
     """Independent directory for confirmed raw_unadjusted daily bars; NEVER overwrites user legacy CSVs."""
     try:
@@ -90,6 +186,20 @@ def _raw_daily_cache_dir() -> str:
 
 def _raw_daily_cache_path(code: str) -> str:
     return os.path.join(_raw_daily_cache_dir(), f"{str(code).zfill(6)}.csv")
+
+
+def _raw_daily_cache_verified_dir() -> str:
+    """Secondary isolated directory for v1.10.4.5+ verified raw cache when an unverified legacy file occupies raw_daily_cache."""
+    try:
+        from . import db as _db
+        base = _db.STORAGE_DIR
+    except Exception:
+        base = STORAGE_DIR
+    return os.path.join(base, "raw_daily_cache_verified")
+
+
+def _raw_daily_cache_verified_path(code: str) -> str:
+    return os.path.join(_raw_daily_cache_verified_dir(), f"{str(code).zfill(6)}.csv")
 
 
 def identify_legacy_csv_source(
@@ -591,14 +701,20 @@ def _read_csv_bars(path: str) -> list[dict]:
                 raw_t = _parse_optional_float(r.get("turnover") if "turnover" in r else r.get("换手率"))
                 t = round(raw_t, 2) if (raw_t is not None and raw_t > 0) else None
 
-                # v1.10.4.4 Item 1: Missing price_basis MUST be marked 'unknown', NEVER defaulted to 'raw_unadjusted'!
+                # v1.10.4.4/v1.10.4.5 Item 1: Missing price_basis MUST be marked 'unknown', NEVER defaulted to 'raw_unadjusted'!
                 raw_basis = str(r.get("price_basis") or r.get("adjust") or "").strip()
                 p_basis = normalize_price_basis(raw_basis, default=PRICE_BASIS_UNKNOWN)
 
                 row_src = str(r.get("source") or "").strip()
                 if not row_src:
-                    row_src = legacy_src if p_basis == PRICE_BASIS_UNKNOWN else "local_csv"
-                # If explicit source wasn't accompanied by price_basis, keep p_basis=unknown unless source is explicitly raw/qfq
+                    if p_basis == PRICE_BASIS_UNKNOWN:
+                        row_src = legacy_src
+                    elif p_basis == PRICE_BASIS_RAW:
+                        # Bare raw_unadjusted label with NO source column (e.g. v1.10.4.3 default) MUST NOT be trusted!
+                        row_src = "unverified_csv_raw_label"
+                    else:
+                        row_src = "local_csv"
+                # If explicit source wasn't accompanied by price_basis, keep p_basis=unknown unless source is explicitly qfq
                 if p_basis == PRICE_BASIS_UNKNOWN and row_src in ("tencent_day_qfq",):
                     p_basis = PRICE_BASIS_QFQ
 
@@ -610,6 +726,7 @@ def _read_csv_bars(path: str) -> list[dict]:
                 else:
                     conf_close = None
 
+                prov_ok = bool(p_basis == PRICE_BASIS_RAW and row_src in VERIFIED_RAW_SOURCES and conf_close is not None)
                 if d_str and c > 0 and v >= 0:
                     bar_obj = {
                         "date": d_str,
@@ -624,6 +741,8 @@ def _read_csv_bars(path: str) -> list[dict]:
                         "price_basis": p_basis,
                         "source": row_src,
                         "confirmed_close": conf_close,
+                        "basis_provenance_verified": prov_ok,
+                        "basis_audit_status": "verified_raw" if prov_ok else "pending_audit_unverified_basis",
                     }
                     if p_basis == PRICE_BASIS_UNKNOWN and legacy_qfq_suspected:
                         bar_obj["legacy_qfq_suspected"] = True
@@ -635,33 +754,113 @@ def _read_csv_bars(path: str) -> list[dict]:
 
 
 def _read_raw_daily_cache(code: str, limit: int = 200) -> list[dict]:
-    """Read confirmed raw_unadjusted daily bars from the independent raw_daily_cache directory."""
-    p = _raw_daily_cache_path(code)
-    if not os.path.isfile(p):
-        return []
-    bars = _read_csv_bars(p)
-    if not bars:
-        return []
-    if infer_bars_price_basis(bars, default=PRICE_BASIS_UNKNOWN) != PRICE_BASIS_RAW:
-        return []
-    return bars[-limit:]
+    """Read confirmed raw_unadjusted daily bars ONLY if traceable source + confirmed_close provenance passes!
+    - Checks `raw_daily_cache_verified/{code}.csv` first, then `raw_daily_cache/{code}.csv`.
+    - Any v1.10.4.3 / untrusted cache file lacking verified raw source provenance is NEVER trusted (and NEVER deleted/overwritten!).
+    """
+    for p in (_raw_daily_cache_verified_path(code), _raw_daily_cache_path(code)):
+        if not os.path.isfile(p):
+            continue
+        bars = _read_csv_bars(p)
+        if not bars:
+            continue
+        prov = assess_bars_raw_provenance(bars, require_confirmed_close=True)
+        if prov["verified"]:
+            return bars[-limit:]
+    return []
 
 
 def _save_raw_daily_cache(code: str, bars: list[dict]) -> str | None:
-    """Persist confirmed raw_unadjusted daily bars into independent raw_daily_cache (NEVER overwrites legacy CSVs!)."""
+    """Persist confirmed raw_unadjusted daily bars into independent raw cache (NEVER overwrites legacy CSVs or unverified caches!).
+
+    - Strictly requires BOTH `price_basis == raw_unadjusted` AND `source in VERIFIED_RAW_SOURCES` (NEVER fabricates a raw source!).
+    - If `raw_daily_cache/{code}.csv` already exists and fails provenance verification (e.g. a v1.10.4.3 unverified cache),
+      preserves that file bit-for-bit untouched and writes verified bars into `raw_daily_cache_verified/{code}.csv` instead!
+    """
     if not bars:
         return None
     raw_only = [
-        dict(b, price_basis=PRICE_BASIS_RAW, source=str(b.get("source") or "tencent_day_raw"))
+        dict(b, price_basis=PRICE_BASIS_RAW)
         for b in bars
         if normalize_price_basis(str(b.get("price_basis") or ""), default=PRICE_BASIS_UNKNOWN) == PRICE_BASIS_RAW
+        and str(b.get("source") or "").strip() in VERIFIED_RAW_SOURCES
         and float(b.get("close") or 0) > 0
     ]
     if not raw_only:
         return None
     p = _raw_daily_cache_path(code)
+    if os.path.isfile(p):
+        existing_bars = _read_csv_bars(p)
+        if existing_bars and not assess_bars_raw_provenance(existing_bars, require_confirmed_close=True)["verified"]:
+            # Preserve unverified legacy cache file verbatim; write verified bars to secondary verified cache!
+            p = _raw_daily_cache_verified_path(code)
     _save_bars_csv(p, raw_only)
     return p
+
+
+def audit_market_data_caches(data_dir: str | None = None) -> dict:
+    """v1.10.4.5 Item 1: Non-destructively audit local CSVs & raw caches for unverified `raw_unadjusted` labels.
+    NEVER modifies, overwrites, or deletes any file on disk!
+    """
+    dirs_to_scan: list[tuple[str, str]] = []
+    if data_dir:
+        dirs_to_scan.append(("data_dir", data_dir))
+    else:
+        resolved, _ = resolve_data_dir()
+        if resolved:
+            dirs_to_scan.append(("data_dir", resolved))
+    dirs_to_scan.append(("raw_daily_cache", _raw_daily_cache_dir()))
+    dirs_to_scan.append(("raw_daily_cache_verified", _raw_daily_cache_verified_dir()))
+
+    verified_files: list[dict] = []
+    pending_audit_raw_label_files: list[dict] = []
+    legacy_unknown_files: list[dict] = []
+    qfq_or_other_files: list[dict] = []
+
+    seen_paths: set[str] = set()
+    for bucket, dpath in dirs_to_scan:
+        if not dpath or not os.path.isdir(dpath):
+            continue
+        for fname in sorted(os.listdir(dpath)):
+            if not fname.lower().endswith(".csv"):
+                continue
+            fpath = os.path.abspath(os.path.join(dpath, fname))
+            if fpath in seen_paths:
+                continue
+            seen_paths.add(fpath)
+            bars = _read_csv_bars(fpath)
+            if not bars:
+                continue
+            prov = assess_bars_raw_provenance(bars, require_confirmed_close=True)
+            entry = {
+                "bucket": bucket,
+                "path": fpath,
+                "rows": len(bars),
+                "price_basis": prov["price_basis"],
+                "status": prov["status"],
+                "verified_sources": prov["verified_sources"],
+                "unverified_sources": prov["unverified_sources"],
+                "reason": prov["reason"],
+            }
+            if prov["verified"]:
+                verified_files.append(entry)
+            elif prov["status"] == "unverified_basis_source":
+                pending_audit_raw_label_files.append(entry)
+            elif prov["price_basis"] == PRICE_BASIS_UNKNOWN:
+                legacy_unknown_files.append(entry)
+            else:
+                qfq_or_other_files.append(entry)
+
+    return {
+        "verified_count": len(verified_files),
+        "pending_audit_raw_label_count": len(pending_audit_raw_label_files),
+        "legacy_unknown_count": len(legacy_unknown_files),
+        "qfq_or_other_count": len(qfq_or_other_files),
+        "verified_files": verified_files,
+        "pending_audit_raw_label_files": pending_audit_raw_label_files,
+        "legacy_unknown_files": legacy_unknown_files,
+        "qfq_or_other_files": qfq_or_other_files,
+    }
 
 
 _MEM_CACHE: dict[str, tuple[float, object]] = {}
@@ -1549,44 +1748,55 @@ def load_stock_bars_for_forecast(
                 "reason": "仅存在演示数据或无真实日线，禁止参与预测与评分",
             }
 
-    # Check price_basis on local bars: explicit 'unknown' (e.g. legacy CSV without price_basis!) or 'qfq'/'hfq'/'mixed'
-    # MUST NOT be accepted as raw_unadjusted! Re-fetch confirmed raw bars into independent raw_daily_cache!
-    local_basis = infer_bars_price_basis(bars, default=PRICE_BASIS_RAW)
-    local_src = str((bars[-1].get("source") if bars else "") or "local_csv")
+    # v1.10.4.5 Item 1: Verify BOTH price_basis label AND traceable confirmed raw source evidence!
+    # NEVER trust a bare `raw_unadjusted` label (e.g. v1.10.4.3 default backfill or local CSV without verified raw source).
+    local_prov = assess_bars_raw_provenance(bars)
+    local_basis = local_prov["price_basis"]
+    local_src = local_prov["primary_source"] or str((bars[-1].get("source") if bars else "") or "local_csv")
+    local_ev = local_prov["evidence"]
     legacy_qfq_flag = bool(any(b.get("legacy_qfq_suspected") for b in bars[-5:]))
 
-    if required_basis == PRICE_BASIS_RAW and local_basis in (PRICE_BASIS_UNKNOWN, PRICE_BASIS_QFQ, PRICE_BASIS_HFQ, "mixed_basis"):
-        # Step 1: Check independent raw_daily_cache first (never touches user's legacy CSV!)
+    if required_basis == PRICE_BASIS_RAW and not local_prov["verified"]:
+        # Step 1: Check independent verified raw cache first (never touches user's legacy CSV or unverified cache!)
         cached_raw = _read_raw_daily_cache(c, limit=limit)
         if cached_raw:
+            c_prov = assess_bars_raw_provenance(cached_raw, require_confirmed_close=True)
             c_last = _confirmed_last(cached_raw)
             if c_last >= exp_date:
                 return {
                     "ok": True, "fresh": True, "status": "fresh", "is_demo": False,
                     "data_source_error": False, "source": "raw_daily_cache",
                     "last_date": c_last, "expected_date": exp_date, "bars": cached_raw,
-                    "price_basis": PRICE_BASIS_RAW, "corporate_action_detected": False,
+                    "price_basis": PRICE_BASIS_RAW,
+                    "price_basis_source": c_prov["primary_source"],
+                    "price_basis_evidence": c_prov["evidence"],
+                    "basis_provenance_verified": True,
+                    "corporate_action_detected": False,
                     "confirmed_close_phase": confirmed_phase, "legacy_source": local_src,
                     "legacy_qfq_suspected": legacy_qfq_flag, "reason": "",
                 }
-            # Cached raw exists but stale -> use it as raw baseline for refresh below
+            # Cached verified raw exists but stale -> use it as raw baseline for refresh below
             bars = cached_raw
+            local_prov = c_prov
             local_basis = PRICE_BASIS_RAW
-            local_src = "raw_daily_cache"
+            local_src = c_prov["primary_source"]
+            local_ev = c_prov["evidence"]
         else:
-            err_status = "unknown_basis" if local_basis == PRICE_BASIS_UNKNOWN else "basis_mismatch"
+            err_status = local_prov["status"] if local_prov["status"] in ("unknown_basis", "unverified_basis_source", "basis_mismatch") else "unknown_basis"
             if not allow_remote_refresh:
                 return {
                     "ok": False, "fresh": False, "status": err_status, "is_demo": False,
                     "data_source_error": True, "source": local_src, "last_date": "",
                     "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                    "price_basis_source": "", "price_basis_evidence": "",
+                    "basis_provenance_verified": False,
                     "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                     "legacy_qfq_suspected": legacy_qfq_flag,
-                    "reason": (
-                        f"本地日线口径不明确({local_basis}，来源 {local_src})，禁止默认当作原始未复权({PRICE_BASIS_RAW})用于预测或核验"
+                    "reason": local_prov["reason"] or (
+                        f"本地日线口径或来源未证实({local_basis}，来源 {local_src})，禁止默认当作原始未复权({PRICE_BASIS_RAW})用于预测或核验"
                     ),
                 }
-            # Step 2: Re-fetch confirmed raw unadjusted bars and store ONLY in independent raw_daily_cache!
+            # Step 2: Re-fetch confirmed raw unadjusted bars and store ONLY in independent verified cache!
             _db.yield_if_patrol_active(max_wait=0.02)
             try:
                 raw_live = fetch_tencent_raw_daily_bars(c, count=limit, bypass_cache=allow_today_close, now_bj=ref_now)
@@ -1595,48 +1805,63 @@ def load_stock_bars_for_forecast(
                     "ok": False, "fresh": False, "status": "source_error", "is_demo": False,
                     "data_source_error": True, "source": local_src, "last_date": "",
                     "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                    "price_basis_source": "", "price_basis_evidence": "",
+                    "basis_provenance_verified": False,
                     "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                     "legacy_qfq_suspected": legacy_qfq_flag,
-                    "reason": f"旧日线口径不明确({local_basis})且远端原始日线重采异常({type(exc).__name__})",
+                    "reason": f"旧日线口径未证实({local_basis}/{local_src})且远端原始日线重采异常({type(exc).__name__})",
                 }
             if not raw_live:
                 return {
                     "ok": False, "fresh": False, "status": err_status, "is_demo": False,
                     "data_source_error": True, "source": local_src, "last_date": "",
                     "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                    "price_basis_source": "", "price_basis_evidence": "",
+                    "basis_provenance_verified": False,
                     "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                     "legacy_qfq_suspected": legacy_qfq_flag,
-                    "reason": f"旧日线口径为 {local_basis}({local_src}) 且原始未复权接口返回空，拒绝混用",
+                    "reason": f"旧日线口径未证实({local_basis}/{local_src})且原始未复权接口返回空，拒绝混用",
                 }
-            raw_basis = infer_bars_price_basis(raw_live, default=PRICE_BASIS_UNKNOWN)
-            if raw_basis != PRICE_BASIS_RAW:
+            raw_prov = assess_bars_raw_provenance(raw_live)
+            if not raw_prov["verified"]:
                 return {
-                    "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
-                    "data_source_error": True, "source": "conflict", "last_date": "",
-                    "expected_date": exp_date, "bars": [], "price_basis": raw_basis,
+                    "ok": False, "fresh": False,
+                    "status": raw_prov["status"] if raw_prov["status"] == "unverified_basis_source" else "basis_mismatch",
+                    "is_demo": False, "data_source_error": True, "source": "conflict", "last_date": "",
+                    "expected_date": exp_date, "bars": [], "price_basis": raw_prov["price_basis"],
+                    "price_basis_source": "", "price_basis_evidence": "",
+                    "basis_provenance_verified": False,
                     "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                     "legacy_qfq_suspected": legacy_qfq_flag,
-                    "reason": f"远端接口返回非原始口径({raw_basis})，拒绝用于预测或核验",
+                    "reason": raw_prov["reason"] or f"远端接口返回未证实原始口径({raw_prov['price_basis']})，拒绝用于预测或核验",
                 }
-            _save_raw_daily_cache(c, raw_live)
+            saved_cache_p = _save_raw_daily_cache(c, raw_live)
             raw_last = _confirmed_last(raw_live)
             if raw_last >= exp_date:
                 return {
                     "ok": True, "fresh": True, "status": "refreshed_live", "is_demo": False,
-                    "data_source_error": False, "source": str(raw_live[-1].get("source") or "tencent_day_raw"),
+                    "data_source_error": False, "source": raw_prov["primary_source"],
                     "last_date": raw_last, "expected_date": exp_date, "bars": raw_live[-limit:],
-                    "price_basis": PRICE_BASIS_RAW, "corporate_action_detected": False,
+                    "price_basis": PRICE_BASIS_RAW,
+                    "price_basis_source": raw_prov["primary_source"],
+                    "price_basis_evidence": raw_prov["evidence"],
+                    "basis_provenance_verified": True,
+                    "corporate_action_detected": False,
                     "confirmed_close_phase": confirmed_phase, "legacy_source": local_src,
-                    "legacy_qfq_suspected": legacy_qfq_flag, "cache_path": _raw_daily_cache_path(c),
+                    "legacy_qfq_suspected": legacy_qfq_flag, "cache_path": saved_cache_p or _raw_daily_cache_path(c),
                     "reason": "",
                 }
             return {
                 "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
                 "data_source_error": False, "source": "tencent_day_raw_stale",
                 "last_date": raw_last, "expected_date": exp_date, "bars": raw_live[-limit:],
-                "price_basis": PRICE_BASIS_RAW, "corporate_action_detected": False,
+                "price_basis": PRICE_BASIS_RAW,
+                "price_basis_source": raw_prov["primary_source"],
+                "price_basis_evidence": raw_prov["evidence"],
+                "basis_provenance_verified": True,
+                "corporate_action_detected": False,
                 "confirmed_close_phase": confirmed_phase, "legacy_source": local_src,
-                "legacy_qfq_suspected": legacy_qfq_flag, "cache_path": _raw_daily_cache_path(c),
+                "legacy_qfq_suspected": legacy_qfq_flag, "cache_path": saved_cache_p or _raw_daily_cache_path(c),
                 "reason": f"已重采原始未复权日线至独立缓存，最新为 {raw_last}，尚未达到 {exp_date}",
             }
 
@@ -1646,7 +1871,11 @@ def load_stock_bars_for_forecast(
             "ok": True, "fresh": True, "status": "fresh", "is_demo": False,
             "data_source_error": False, "source": local_src,
             "last_date": last_d, "expected_date": exp_date, "bars": bars,
-            "price_basis": local_basis, "corporate_action_detected": False,
+            "price_basis": local_basis,
+            "price_basis_source": local_src if local_prov["verified"] else "",
+            "price_basis_evidence": local_ev,
+            "basis_provenance_verified": bool(local_prov["verified"]),
+            "corporate_action_detected": False,
             "confirmed_close_phase": confirmed_phase, "reason": "",
         }
 
@@ -1666,6 +1895,9 @@ def load_stock_bars_for_forecast(
                     "ok": True, "fresh": False, "status": "source_error", "is_demo": False,
                     "data_source_error": True, "source": "local_csv_stale", "last_date": last_d,
                     "expected_date": exp_date, "bars": bars, "price_basis": local_basis,
+                    "price_basis_source": local_src if local_prov["verified"] else "",
+                    "price_basis_evidence": local_ev,
+                    "basis_provenance_verified": bool(local_prov["verified"]),
                     "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                     "reason": f"本地日线过期({last_d}<{exp_date})且远端原始日线补采异常({type(exc).__name__})",
                 }
@@ -1677,30 +1909,52 @@ def load_stock_bars_for_forecast(
                         "data_source_error": True, "source": "conflict", "last_date": last_d,
                         "expected_date": exp_date, "bars": [],
                         "price_basis": compat.get("remote_basis") or PRICE_BASIS_UNKNOWN,
+                        "price_basis_source": "", "price_basis_evidence": "",
+                        "basis_provenance_verified": False,
                         "corporate_action_detected": bool(compat.get("corporate_action_detected")),
                         "confirmed_close_phase": confirmed_phase,
                         "basis_check": compat,
                         "reason": compat.get("reason") or "本地CSV与远端日线价格口径不一致，拒绝混用",
                     }
-                live_explicit_basis = infer_bars_price_basis(live, default=PRICE_BASIS_UNKNOWN)
-                if live_explicit_basis == PRICE_BASIS_RAW:
+                live_prov = assess_bars_raw_provenance(live)
+                if required_basis == PRICE_BASIS_RAW and not live_prov["verified"]:
+                    return {
+                        "ok": False, "fresh": False,
+                        "status": live_prov["status"] if live_prov["status"] == "unverified_basis_source" else "basis_mismatch",
+                        "is_demo": False, "data_source_error": True, "source": "conflict",
+                        "last_date": last_d, "expected_date": exp_date, "bars": [],
+                        "price_basis": live_prov["price_basis"],
+                        "price_basis_source": "", "price_basis_evidence": "",
+                        "basis_provenance_verified": False,
+                        "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                        "reason": live_prov["reason"] or "远端补采日线缺少可验证原始来源证据，拒绝使用",
+                    }
+                if live_prov["verified"]:
                     _save_raw_daily_cache(c, live)
-                live_basis = infer_bars_price_basis(live, default=PRICE_BASIS_RAW)
+                live_basis = live_prov["price_basis"]
                 live_last = _confirmed_last(live)
                 if live_last >= exp_date:
                     return {
                         "ok": True, "fresh": True, "status": "refreshed_live", "is_demo": False,
-                        "data_source_error": False, "source": str(live[-1].get("source") or "tencent_day_raw"),
+                        "data_source_error": False, "source": live_prov["primary_source"] or "tencent_day_raw",
                         "last_date": live_last, "expected_date": exp_date, "bars": live[-limit:],
-                        "price_basis": live_basis, "corporate_action_detected": False,
+                        "price_basis": live_basis,
+                        "price_basis_source": live_prov["primary_source"],
+                        "price_basis_evidence": live_prov["evidence"],
+                        "basis_provenance_verified": bool(live_prov["verified"]),
+                        "corporate_action_detected": False,
                         "confirmed_close_phase": confirmed_phase, "reason": "",
                     }
                 chosen = live[-limit:] if live_last > last_d else bars
+                chosen_prov = live_prov if live_last > last_d else local_prov
                 return {
                     "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
                     "data_source_error": False, "source": "tencent_day_raw_stale",
                     "last_date": max(live_last, last_d), "expected_date": exp_date, "bars": chosen,
-                    "price_basis": live_basis if live_last > last_d else local_basis,
+                    "price_basis": chosen_prov["price_basis"],
+                    "price_basis_source": chosen_prov["primary_source"],
+                    "price_basis_evidence": chosen_prov["evidence"],
+                    "basis_provenance_verified": bool(chosen_prov["verified"]),
                     "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                     "reason": f"日线最新为 {max(live_last, last_d)}，尚未达到应完成交易日 {exp_date}（待补采，不直接判停牌）",
                 }
@@ -1708,6 +1962,9 @@ def load_stock_bars_for_forecast(
                 "ok": True, "fresh": False, "status": "source_error", "is_demo": False,
                 "data_source_error": True, "source": "local_csv_stale", "last_date": last_d,
                 "expected_date": exp_date, "bars": bars, "price_basis": local_basis,
+                "price_basis_source": local_src if local_prov["verified"] else "",
+                "price_basis_evidence": local_ev,
+                "basis_provenance_verified": bool(local_prov["verified"]),
                 "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
                 "reason": f"本地日线过期({last_d}<{exp_date})且远端原始日线补采返回空",
             }
@@ -1716,6 +1973,9 @@ def load_stock_bars_for_forecast(
         "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
         "data_source_error": False, "source": "local_csv_stale", "last_date": last_d,
         "expected_date": exp_date, "bars": bars, "price_basis": local_basis,
+        "price_basis_source": local_src if local_prov["verified"] else "",
+        "price_basis_evidence": local_ev,
+        "basis_provenance_verified": bool(local_prov["verified"]),
         "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
         "reason": f"本地日线过期({last_d}<{exp_date})，限流期内等待补采，拒绝冒充今日最新预测",
     }

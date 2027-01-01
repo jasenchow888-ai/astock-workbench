@@ -215,7 +215,11 @@ class V1104FullAuditTests(unittest.TestCase):
         while d <= dt.date(2026, 12, 29):
             if d.weekday() < 5 and db.is_valid_cn_trading_date(d.isoformat()):
                 px = round(px + 0.02, 2)
-                bars.append({"date": d.isoformat(), "open": round(px - 0.02, 2), "high": round(px + 0.08, 2), "low": round(px - 0.06, 2), "close": px, "volume": 50000})
+                bars.append({
+                    "date": d.isoformat(), "open": round(px - 0.02, 2), "high": round(px + 0.08, 2),
+                    "low": round(px - 0.06, 2), "close": px, "volume": 50000,
+                    "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw",
+                })
             d += dt.timedelta(days=1)
 
         # Freeze official pre-open daily forecast inside [15:05, next_day 09:25) first, then verify intraday outlook at 10:20
@@ -250,8 +254,8 @@ class V1104FullAuditTests(unittest.TestCase):
 
         # Verify matured predictions once 2026-12-30 & 2026-12-31 confirmed bars arrive!
         bars_with_31 = bars + [
-            {"date": "2026-12-30", "open": px, "high": px + 0.1, "low": px - 0.1, "close": px + 0.05, "volume": 50000},
-            {"date": "2026-12-31", "open": px + 0.06, "high": px + 0.15, "low": px - 0.05, "close": px + 0.10, "volume": 50000},
+            {"date": "2026-12-30", "open": px, "high": px + 0.1, "low": px - 0.1, "close": px + 0.05, "volume": 50000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"},
+            {"date": "2026-12-31", "open": px + 0.06, "high": px + 0.15, "low": px - 0.05, "close": px + 0.10, "volume": 50000, "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw"},
         ]
         ver = mi.verify_matured_predictions(
             "600701", bars_with_31, now_bj=dt.datetime(2026, 12, 31, 15, 10, tzinfo=md.BJ_TZ)

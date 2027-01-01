@@ -350,18 +350,19 @@ def api_models_predict(code: str):
     c6 = _clean_code6(code)
     now_bj = now_beijing()
     fresh_res = market_data.load_stock_bars_for_forecast(c6, now_bj=now_bj)
-    if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis") or not fresh_res.get("bars"):
+    if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis", "unverified_basis_source") or not fresh_res.get("bars"):
         return {
             "ok": False, "code": c6,
             "reason_code": fresh_res.get("status", "demo_rejected"),
             "price_basis": fresh_res.get("price_basis"),
-            "reason": fresh_res.get("reason") or "缺少经确认的原始未复权历史日线，拒绝预测",
+            "reason": fresh_res.get("reason") or "缺少可追溯的原始未复权历史日线，拒绝预测",
         }
     bars = fresh_res["bars"]
     ver = model_inference.verify_matured_predictions(
         c6, bars, now_bj=now_beijing(),
         data_source_error=bool(fresh_res.get("data_source_error")),
         price_basis=fresh_res.get("price_basis"),
+        price_basis_source=fresh_res.get("price_basis_source"),
     )
     idx_b, idx_demo = market_data.load_index_bars()
     fmap = market_data.load_fundamentals_map() or {}
@@ -378,6 +379,8 @@ def api_models_predict(code: str):
         persist_frozen=True,
         enforce_fresh_daily=not fresh_res.get("fresh", True),
         price_basis=fresh_res.get("price_basis"),
+        price_basis_source=fresh_res.get("price_basis_source"),
+        price_basis_evidence=fresh_res.get("price_basis_evidence"),
         corporate_action_flag=bool(fresh_res.get("corporate_action_detected")),
     )
     res["data_freshness"] = {
@@ -385,6 +388,8 @@ def api_models_predict(code: str):
         "status": fresh_res.get("status"),
         "source": fresh_res.get("source"),
         "price_basis": fresh_res.get("price_basis"),
+        "price_basis_source": fresh_res.get("price_basis_source"),
+        "basis_provenance_verified": bool(fresh_res.get("basis_provenance_verified")),
         "confirmed_close_phase": fresh_res.get("confirmed_close_phase"),
         "last_date": fresh_res.get("last_date"),
         "expected_date": fresh_res.get("expected_date"),
@@ -1244,7 +1249,9 @@ def holding_outlook(code: str, account_type: str = "real"):
     try:
         c6 = db.valid_code(code)
         q_map = fetch_realtime_quotes([c6]) if not TEST else {}
-        return holding_observations.holding_conditional_outlook(c6, quote=q_map.get(c6), account_type=account_type)
+        return holding_observations.holding_conditional_outlook(
+            c6, quote=q_map.get(c6), account_type=account_type, clock_fn=now_beijing,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
