@@ -95,6 +95,25 @@ def _price_limit_pct(code: str, name: str = "") -> float:
     return 0.10
 
 
+def _expected_horizon_target(signal_date: str, horizon: str | None) -> tuple[str | None, str | None]:
+    """Return expected (target_date, target_time) for a daily horizon using the real CN trading calendar."""
+    spec = {
+        "T+1_open": (1, "09:30"),
+        "T+1_close": (1, "15:00"),
+        "T+2_close": (2, "15:00"),
+        "T+3_close": (3, "15:00"),
+    }.get(str(horizon or ""))
+    if spec is None or not signal_date or not ledger.trading(signal_date):
+        return None, None
+    steps, exp_time = spec
+    cur = signal_date
+    for _ in range(steps):
+        cur = ledger.next_day(cur)
+        if not cur:
+            return None, None
+    return cur, exp_time
+
+
 def classify_forecast_timeliness(
     signal_date: str,
     generated_at: str | dt.datetime,
@@ -102,19 +121,25 @@ def classify_forecast_timeliness(
     target_time: str,
     *,
     run_mode: str = "live",
+    horizon: str | None = None,
+    info_cutoff: str | None = None,
+    model_available_at: str | dt.datetime | None = None,
+    enforce_model_available: bool = False,
 ) -> tuple[str, bool, str]:
-    """Authoritative P0-1 time-admissibility gate shared by generation, verification, and leaderboard.
+    """Authoritative v1.10.4.3 Item 1 time-admissibility gate shared by generation, verification, and leaderboard.
 
     Pre-declared official daily-close freeze window for `signal_date`:
       [signal_date 15:05:00, next_trading_day(signal_date) 09:25:00) Beijing time.
 
     Returns: `(record_class, forward_eligible, audit_reason)`.
     `record_class` is one of:
-      - `official_forward`: generated inside official freeze window & before target -> eligible for formal forward leaderboard.
-      - `late_forecast`: missed 09:25 pre-open freeze window, still strictly before target -> saved for observation ONLY, excluded from leaderboard.
-      - `expired_target`: generated at or after target_date target_time -> REJECTED at generation, excluded from scoring.
+      - `official_forward`: generated & frozen inside [15:05:00, next_day 09:25:00), valid horizon/cutoff/model_available_at.
+      - `pre_freeze_unconfirmed`: generated during [15:00:00, 15:05:00) before confirmed close freeze window opens.
+      - `late_forecast`: missed 09:25 pre-open freeze window, still strictly before target -> observation ONLY, excluded from leaderboard.
+      - `expired_target`: generated/frozen at or after target_date target_time -> REJECTED at generation, excluded from scoring.
+      - `pre_model_available`: generated before model bundle actual availability time -> excluded from 2027 forward protocol.
       - `research_backfill`: explicit historical backfill -> excluded from formal forward leaderboard.
-      - `invalid_clock`: missing/malformed timestamps, non-trading signal/target date, or generated before signal_date 15:00 close.
+      - `invalid_clock`: missing/malformed timestamps, non-trading signal/target date, horizon/cutoff mismatch, or < 15:00 close.
     """
     if run_mode == "research_backfill":
         return ("research_backfill", False, "历史研究回填(research_backfill)，不得计入正式前向排行榜")
@@ -124,19 +149,54 @@ def classify_forecast_timeliness(
         return ("invalid_clock", False, "生成时间戳格式无效")
     if not signal_date or not target_date or not ledger.trading(signal_date) or not ledger.trading(target_date):
         return ("invalid_clock", False, f"信号日({signal_date})或目标日({target_date})非有效A股交易日")
+    if target_date <= signal_date:
+        return ("invalid_clock", False, f"目标交易日({target_date})必须严格晚于信号日({signal_date})")
+
+    if info_cutoff:
+        cutoff_dt = _parse_bj_ts(info_cutoff)
+        if cutoff_dt is None or cutoff_dt.date().isoformat() != signal_date:
+            return ("invalid_clock", False, f"信息截止时间({info_cutoff})与信号日({signal_date})不一致")
+        if gen_dt < cutoff_dt:
+            return ("invalid_clock", False, f"生成时间({gen_dt.strftime('%Y-%m-%d %H:%M:%S')})早于信息截止({info_cutoff})")
+
+    if horizon:
+        exp_td, exp_tt = _expected_horizon_target(signal_date, horizon)
+        if exp_td is None:
+            return ("invalid_clock", False, f"未知预测周期({horizon})或交易日历无法推算目标日")
+        if target_date != exp_td:
+            return ("invalid_clock", False, f"周期({horizon})对应目标交易日应为 {exp_td}，实际为 {target_date}")
+        tt_norm = str(target_time or "").strip()[:5]
+        if tt_norm and exp_tt and tt_norm != exp_tt:
+            return ("invalid_clock", False, f"周期({horizon})对应目标时刻应为 {exp_tt}，实际为 {tt_norm}")
 
     t_hhmm = str(target_time or "15:00").strip()
     if len(t_hhmm) == 5:
         t_hhmm += ":00"
     target_dt = _parse_bj_ts(f"{target_date} {t_hhmm}")
     close_dt = _parse_bj_ts(f"{signal_date} 15:00:00")
-    if target_dt is None or close_dt is None:
+    freeze_start_dt = _parse_bj_ts(f"{signal_date} 15:05:00")
+    if target_dt is None or close_dt is None or freeze_start_dt is None:
         return ("invalid_clock", False, "目标时刻或收盘截止时刻无效")
 
     if gen_dt < close_dt:
         return ("invalid_clock", False, f"生成时间({gen_dt.strftime('%Y-%m-%d %H:%M:%S')})早于信号日收盘({signal_date} 15:00:00)")
+    if gen_dt < freeze_start_dt:
+        return (
+            "pre_freeze_unconfirmed",
+            False,
+            f"生成时间({gen_dt.strftime('%Y-%m-%d %H:%M:%S')})早于收盘确认冻结起点({signal_date} 15:05:00)，日线未确认，禁止计入正式前向",
+        )
     if gen_dt >= target_dt:
         return ("expired_target", False, f"目标时刻({target_date} {t_hhmm})已过，禁止事后补造前向预测")
+
+    if model_available_at and (enforce_model_available or signal_date >= "2027-01-01"):
+        avail_dt = _bj_now(model_available_at) if isinstance(model_available_at, dt.datetime) else _parse_bj_ts(str(model_available_at))
+        if avail_dt is not None and gen_dt < avail_dt:
+            return (
+                "pre_model_available",
+                False,
+                f"生成时间({gen_dt.strftime('%Y-%m-%d %H:%M:%S')})早于模型实际可用时间({avail_dt.strftime('%Y-%m-%d %H:%M:%S')})，排除前向评分",
+            )
 
     nxt_td = ledger.next_day(signal_date)
     freeze_deadline = _parse_bj_ts(f"{nxt_td} 09:25:00") if nxt_td else target_dt
@@ -182,6 +242,7 @@ def ensure_schema(conn=None) -> None:
             prediction_id TEXT PRIMARY KEY,
             code TEXT NOT NULL,
             generated_at TEXT NOT NULL,
+            frozen_at TEXT NOT NULL DEFAULT '',
             info_cutoff TEXT NOT NULL,
             data_source_date TEXT NOT NULL,
             anchor_time TEXT NOT NULL,
@@ -192,6 +253,11 @@ def ensure_schema(conn=None) -> None:
             model_version TEXT NOT NULL,
             feature_version TEXT NOT NULL,
             feature_mode TEXT NOT NULL DEFAULT 'full_18f',
+            protocol_version TEXT NOT NULL DEFAULT '2027-forward-protocol-v1',
+            model_available_at TEXT NOT NULL DEFAULT '',
+            price_basis TEXT NOT NULL DEFAULT 'raw_unadjusted',
+            verify_price_basis TEXT NOT NULL DEFAULT '',
+            corporate_action_flag INTEGER NOT NULL DEFAULT 0,
             input_fingerprint TEXT NOT NULL DEFAULT '',
             data_sha256 TEXT NOT NULL DEFAULT '',
             ref_price REAL NOT NULL,
@@ -200,6 +266,10 @@ def ensure_schema(conn=None) -> None:
             pred_high80 REAL NOT NULL,
             pred_low90 REAL NOT NULL,
             pred_high90 REAL NOT NULL,
+            fixed_low80 REAL,
+            fixed_high80 REAL,
+            fixed_low90 REAL,
+            fixed_high90 REAL,
             band_method TEXT NOT NULL DEFAULT 'vol_normalized_conformal',
             model_status TEXT NOT NULL DEFAULT 'experimental_research',
             price_tier TEXT NOT NULL DEFAULT '',
@@ -213,6 +283,9 @@ def ensure_schema(conn=None) -> None:
             in_80 INTEGER,
             in_90 INTEGER,
             interval_score_80 REAL,
+            fixed_in_80 INTEGER,
+            fixed_in_90 INTEGER,
+            fixed_interval_score_80 REAL,
             direction_hit INTEGER,
             verified_at TEXT,
             verify_note TEXT NOT NULL DEFAULT '',
@@ -236,9 +309,29 @@ def ensure_schema(conn=None) -> None:
             audited_at TEXT NOT NULL
         )
         """,
+        """
+        CREATE TABLE IF NOT EXISTS daily_forecast_events (
+            event_id TEXT PRIMARY KEY,
+            event_date TEXT NOT NULL,
+            signal_date TEXT NOT NULL DEFAULT '',
+            target_date TEXT NOT NULL DEFAULT '',
+            code TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            reason_code TEXT NOT NULL DEFAULT '',
+            reason TEXT NOT NULL DEFAULT '',
+            new_frozen_count INTEGER NOT NULL DEFAULT 0,
+            reused_frozen_count INTEGER NOT NULL DEFAULT 0,
+            expired_rejected_count INTEGER NOT NULL DEFAULT 0,
+            late_forecast_count INTEGER NOT NULL DEFAULT 0,
+            write_failed_count INTEGER NOT NULL DEFAULT 0,
+            protocol_version TEXT NOT NULL DEFAULT '2027-forward-protocol-v1',
+            recorded_at TEXT NOT NULL
+        )
+        """,
         "CREATE INDEX IF NOT EXISTS idx_dmf_code_status ON daily_model_forecasts(code, verify_status)",
         "CREATE INDEX IF NOT EXISTS idx_dmf_target_status ON daily_model_forecasts(target_date, verify_status)",
         "CREATE INDEX IF NOT EXISTS idx_dmf_horizon_model ON daily_model_forecasts(horizon, model_name, verify_status)",
+        "CREATE INDEX IF NOT EXISTS idx_dfe_date_code ON daily_forecast_events(event_date, code, outcome)",
     )
     extra_cols = (
         ("record_class", "TEXT NOT NULL DEFAULT 'official_forward'"),
@@ -250,6 +343,19 @@ def ensure_schema(conn=None) -> None:
         ("calibration_sample_n", "INTEGER NOT NULL DEFAULT 0"),
         ("calibration_days", "INTEGER NOT NULL DEFAULT 0"),
         ("calibration_version", "TEXT NOT NULL DEFAULT ''"),
+        ("frozen_at", "TEXT NOT NULL DEFAULT ''"),
+        ("protocol_version", "TEXT NOT NULL DEFAULT '2027-forward-protocol-v1'"),
+        ("model_available_at", "TEXT NOT NULL DEFAULT ''"),
+        ("price_basis", "TEXT NOT NULL DEFAULT 'raw_unadjusted'"),
+        ("verify_price_basis", "TEXT NOT NULL DEFAULT ''"),
+        ("corporate_action_flag", "INTEGER NOT NULL DEFAULT 0"),
+        ("fixed_low80", "REAL"),
+        ("fixed_high80", "REAL"),
+        ("fixed_low90", "REAL"),
+        ("fixed_high90", "REAL"),
+        ("fixed_in_80", "INTEGER"),
+        ("fixed_in_90", "INTEGER"),
+        ("fixed_interval_score_80", "REAL"),
     )
 
     def _apply(c):
@@ -267,9 +373,59 @@ def ensure_schema(conn=None) -> None:
         _apply(c)
 
 
+def record_forecast_event(
+    code: str,
+    outcome: str,
+    *,
+    signal_date: str = "",
+    target_date: str = "",
+    reason_code: str = "",
+    reason: str = "",
+    new_frozen_count: int = 0,
+    reused_frozen_count: int = 0,
+    expired_rejected_count: int = 0,
+    late_forecast_count: int = 0,
+    write_failed_count: int = 0,
+    now_bj: dt.datetime | None = None,
+) -> None:
+    """v1.10.4.3 Item 5: Record expected forecast scheduling event outcome for truthful coverage denominators."""
+    ref_now = _bj_now(now_bj)
+    c6 = db.valid_code(code) if code else ""
+    ev_date = target_date or (ledger.next_day(signal_date) if (signal_date and ledger.trading(signal_date)) else "") or ref_now.date().isoformat()
+    ev_id = f"{ev_date}:{c6}:{outcome}:{uuid.uuid4().hex[:8]}"
+    try:
+        with db.get_conn() as c:
+            ensure_schema(c)
+            c.execute(
+                """INSERT OR IGNORE INTO daily_forecast_events (
+                    event_id, event_date, signal_date, target_date, code, outcome, reason_code, reason,
+                    new_frozen_count, reused_frozen_count, expired_rejected_count, late_forecast_count,
+                    write_failed_count, protocol_version, recorded_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    ev_id, ev_date, str(signal_date or ""), str(target_date or ev_date), c6,
+                    str(outcome), str(reason_code or ""), str(reason or "")[:240],
+                    int(new_frozen_count), int(reused_frozen_count), int(expired_rejected_count),
+                    int(late_forecast_count), int(write_failed_count),
+                    FORWARD_PROTOCOL_VERSION, ref_now.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+    except Exception as exc:
+        _log_forecast_error(c6, f"记录预测事件统计失败: {exc}", ref_now)
+
+
+def _row_effective_freeze_ts(r: dict | Any) -> str:
+    """Return authoritative timestamp for timeliness audit: max(generated_at, frozen_at) when both exist."""
+    g = str(r["generated_at"] or "")
+    f = str(r["frozen_at"] or "") if "frozen_at" in r.keys() else ""
+    if f and g:
+        return max(g, f)
+    return f or g
+
+
 def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) -> dict[str, int]:
-    """P0-1.7: Non-destructively audit pre-existing rows in `daily_model_forecasts` into `daily_forecast_audit`.
-    NEVER deletes or mutates original prediction numbers/timestamps!
+    """P0-1.7 / v1.10.4.3 Item 1: Non-destructively audit pre-existing rows in `daily_model_forecasts`
+    into `daily_forecast_audit`. NEVER deletes or mutates original prediction numbers/timestamps!
     """
     ts = _bj_now(now_bj).strftime("%Y-%m-%d %H:%M:%S")
     flagged = 0
@@ -280,7 +436,9 @@ def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) ->
             return
         ensure_schema(c)
         rows = c.execute(
-            """SELECT f.prediction_id, f.data_source_date, f.generated_at, f.target_date, f.target_time, f.record_class
+            """SELECT f.prediction_id, f.data_source_date, f.generated_at, f.frozen_at,
+                      f.info_cutoff, f.horizon, f.target_date, f.target_time,
+                      f.record_class, f.model_available_at
                FROM daily_model_forecasts f
                LEFT JOIN daily_forecast_audit a ON a.prediction_id = f.prediction_id
                WHERE a.prediction_id IS NULL"""
@@ -289,10 +447,14 @@ def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) ->
         for r in rows:
             rc_saved = str(r["record_class"] or "official_forward")
             run_m = "research_backfill" if rc_saved == "research_backfill" else "live"
+            eff_ts = _row_effective_freeze_ts(r)
             rc, elig, reason = classify_forecast_timeliness(
-                str(r["data_source_date"]), str(r["generated_at"]),
+                str(r["data_source_date"]), eff_ts,
                 str(r["target_date"]), str(r["target_time"]),
                 run_mode=run_m,
+                horizon=str(r["horizon"] or "") or None,
+                info_cutoff=str(r["info_cutoff"] or "") or None,
+                model_available_at=str(r["model_available_at"] or "") or None,
             )
             if not elig:
                 to_audit.append((r["prediction_id"], f"excluded_{rc}", reason, ts))
@@ -689,32 +851,72 @@ def _compute_causal_rolling_conformal_k(
     signal_date: str,
     h_num: int,
     *,
+    model_version: str | None = None,
+    feature_mode: str | None = None,
+    protocol_version: str | None = None,
+    current_freeze_at: str | dt.datetime | None = None,
     min_days: int = ROLLING_CONFORMAL_MIN_DAYS,
     window_days: int = ROLLING_CONFORMAL_WINDOW_DAYS,
 ) -> dict[str, Any] | None:
-    """P1-9: Online causal rolling conformal calibration using ONLY strictly matured (`target_date < signal_date`)
-    official forward verified residuals from the last `window_days` distinct trading days.
-    Returns None when distinct matured trading days < `min_days` (40) -> falls back to fixed vol-normalized conformal.
+    """P1-9 / v1.10.4.3 Item 4: Strictly isolated online causal rolling conformal calibration.
+
+    - Isolates by `(horizon, model_name, model_version, feature_mode, protocol_version)`:
+      NEVER mixes 17f vs 18f, different model versions, or historical backfill residuals!
+    - Requires BOTH `target_date < signal_date` AND `verified_at < current_freeze_at` (actual verification
+      completed strictly BEFORE current forecast freeze time!).
+    - Independently validates each residual row's timeliness (`official_forward`, `forward_eligible=1`,
+      not in `daily_forecast_audit`).
+    - Returns None until >= `min_days` (40) valid distinct trading days exist for THIS isolated model.
     """
     scale_h = math.sqrt(float(h_num))
+    if current_freeze_at is None:
+        freeze_cutoff_str = f"{signal_date} 15:05:00"
+    elif isinstance(current_freeze_at, dt.datetime):
+        freeze_cutoff_str = _bj_now(current_freeze_at).strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        parsed_f = _parse_bj_ts(str(current_freeze_at))
+        freeze_cutoff_str = parsed_f.strftime("%Y-%m-%d %H:%M:%S") if parsed_f else f"{signal_date} 15:05:00"
+
+    where_clauses = [
+        "f.horizon = ?",
+        "f.model_name = ?",
+        "f.verify_status = 'verified'",
+        "f.record_class = 'official_forward'",
+        "f.forward_eligible = 1",
+        "a.prediction_id IS NULL",
+        "f.target_date < ?",
+        "f.verified_at IS NOT NULL",
+        "f.verified_at != ''",
+        "f.verified_at < ?",
+        "f.actual_price IS NOT NULL",
+        "f.actual_price > 0",
+        "f.pred_price > 0",
+    ]
+    params: list[Any] = [horizon, model_name, signal_date, freeze_cutoff_str]
+    if model_version:
+        where_clauses.append("f.model_version = ?")
+        params.append(str(model_version))
+    if feature_mode:
+        where_clauses.append("f.feature_mode = ?")
+        params.append(str(feature_mode))
+    if protocol_version:
+        where_clauses.append("f.protocol_version = ?")
+        params.append(str(protocol_version))
+
     try:
         with db.get_conn() as c:
             if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_model_forecasts'").fetchone():
                 return None
             ensure_schema(c)
             rows = c.execute(
-                """SELECT f.target_date, f.pred_price, f.actual_price, f.atr14_pct, f.ref_price,
-                          f.pred_high80, f.pred_low80
-                   FROM daily_model_forecasts f
-                   LEFT JOIN daily_forecast_audit a ON a.prediction_id = f.prediction_id
-                   WHERE f.horizon=? AND f.model_name=? AND f.verify_status='verified'
-                     AND f.record_class='official_forward' AND f.forward_eligible=1
-                     AND a.prediction_id IS NULL
-                     AND f.target_date < ?
-                     AND f.actual_price IS NOT NULL AND f.actual_price > 0
-                     AND f.pred_price > 0
-                   ORDER BY f.target_date DESC""",
-                (horizon, model_name, signal_date),
+                f"""SELECT f.target_date, f.target_time, f.data_source_date, f.generated_at, f.frozen_at,
+                           f.info_cutoff, f.horizon, f.model_available_at, f.verified_at,
+                           f.pred_price, f.actual_price, f.atr14_pct
+                    FROM daily_model_forecasts f
+                    LEFT JOIN daily_forecast_audit a ON a.prediction_id = f.prediction_id
+                    WHERE {' AND '.join(where_clauses)}
+                    ORDER BY f.target_date DESC, f.verified_at DESC""",
+                params,
             ).fetchall()
     except Exception:
         return None
@@ -722,10 +924,25 @@ def _compute_causal_rolling_conformal_k(
     if not rows:
         return None
     by_day: dict[str, list[float]] = {}
+    max_verified_at = ""
     for r in rows:
         td = str(r["target_date"])
         if len(by_day) >= window_days and td not in by_day:
             break
+        # Strict causal double-check on each residual row's timeliness & verification timestamp
+        ver_ts = str(r["verified_at"] or "")
+        if not ver_ts or ver_ts >= freeze_cutoff_str:
+            continue
+        eff_ts = _row_effective_freeze_ts(r)
+        _, elig_ok, _ = classify_forecast_timeliness(
+            str(r["data_source_date"] or ""), eff_ts, td, str(r["target_time"] or "15:00"),
+            run_mode="live",
+            horizon=str(r["horizon"] or "") or None,
+            info_cutoff=str(r["info_cutoff"] or "") or None,
+            model_available_at=str(r["model_available_at"] or "") or None,
+        )
+        if not elig_ok:
+            continue
         act = float(r["actual_price"])
         pred = float(r["pred_price"])
         atr_val = float(r["atr14_pct"]) if (r["atr14_pct"] is not None and float(r["atr14_pct"]) > 0) else 0.025
@@ -733,6 +950,8 @@ def _compute_causal_rolling_conformal_k(
         norm_err = abs(math.log(act / pred)) / (atr_eff * scale_h)
         if math.isfinite(norm_err):
             by_day.setdefault(td, []).append(norm_err)
+            if ver_ts > max_verified_at:
+                max_verified_at = ver_ts
 
     distinct_days = len(by_day)
     if distinct_days < min_days:
@@ -744,14 +963,17 @@ def _compute_causal_rolling_conformal_k(
     k90 = _quantile_sorted(scores, 0.90)
     if k80 is None or k90 is None:
         return None
+    fm_tag = str(feature_mode or "any")
+    mv_tag = str(model_version or "any")
     return {
         "k80": round(float(k80), 6),
         "k90": round(float(k90), 6),
         "band_method": "online_causal_rolling_conformal",
         "calibration_cutoff": max(by_day.keys()),
+        "calibration_max_verified_at": max_verified_at,
         "calibration_sample_n": len(scores),
         "calibration_days": distinct_days,
-        "calibration_version": f"causal-rolling-{window_days}d-v1",
+        "calibration_version": f"causal-rolling-{window_days}d-{mv_tag}-{fm_tag}-v2",
     }
 
 
@@ -928,24 +1150,37 @@ def predict_parallel_t1_t3(
     sector: str = "",
     stock_name: str = "",
     now_bj: dt.datetime | None = None,
+    clock_fn: Any = None,
     model_dir: Path | None = None,
     persist_frozen: bool = True,
     run_mode: str = "live",
     use_online_rolling_conformal: bool = True,
     enforce_fresh_daily: bool = False,
+    price_basis: str | None = None,
+    corporate_action_flag: bool = False,
     # Legacy kwargs retained for signature compatibility ONLY — never used to fake intraday re-anchoring!
     ref_price_override: float | None = None,
     anchor_trading_day: str | None = None,
 ) -> dict[str, Any]:
-    """Run baseline + verified daily close models with strict P0-1 time admissibility & P0-6 truthful counters.
+    """Run baseline + verified daily close models with strict v1.10.4.3 time admissibility,
+    per-forecast actual generation/freeze timestamps, raw price-basis guard, and paired fixed+rolling bands.
 
-    - Expired targets (`now_bj >= target_date target_time`) are REJECTED (never inserted as new forward predictions!).
-    - Missed pre-open freeze window (`next_day(signal_date) 09:25 <= now_bj < target_dt`) are tagged
-      `record_class='late_forecast'`, `forward_eligible=0` (observation-only, NEVER admitted into official forward leaderboard!).
-    - `persist_frozen=True` reports exact `new_frozen_count`, `reused_frozen_count`, `expired_rejected_count`,
-      `late_forecast_count`, and `write_failed_count` (never conflating DB read-back with newly generated predictions!).
+    - Official freeze window: [signal_date 15:05:00, next_trading_day(signal_date) 09:25:00) Beijing time.
+    - Actual `generated_at` and `frozen_at` are sampled per forecast (never substituting batch start time),
+      and time admissibility is RE-CHECKED immediately before SQLite INSERT (handling 09:24->09:26 and 14:59->15:01 crossings!).
+    - Rejects qfq/hfq/mixed input bars (`reason_code='basis_mismatch'`).
+    - Always persists paired fixed conformal band (`fixed_low80/high80/low90/high90`) alongside active band.
     """
-    ref_now = _bj_now(now_bj)
+    from . import market_data as _md
+
+    def _sample_clock() -> dt.datetime:
+        if callable(clock_fn):
+            return _bj_now(clock_fn())
+        if now_bj is None:
+            return _bj_now(None)
+        return _bj_now(now_bj)
+
+    ref_now = _sample_clock()
     c6 = db.valid_code(code)
     bundle = load_model_bundle(model_dir)
     if not bundle.get("available"):
@@ -959,6 +1194,26 @@ def predict_parallel_t1_t3(
             "new_frozen_count": 0,
             "reused_frozen_count": 0,
             "expired_rejected_count": 0,
+            "late_forecast_count": 0,
+            "write_failed_count": 0,
+        }
+
+    # Item 2: Strict raw price-basis guard on prediction inputs
+    default_basis = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_RAW)
+    input_basis = _md.infer_bars_price_basis(stock_bars, default=default_basis)
+    if input_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis"):
+        return {
+            "ok": False,
+            "code": c6,
+            "reason_code": "basis_mismatch",
+            "reason": f"输入日线价格口径为 {input_basis}，日线预测仅允许原始未复权({_md.PRICE_BASIS_RAW})口径",
+            "price_basis": input_basis,
+            "bundle_status": get_bundle_status(model_dir),
+            "horizons": {},
+            "new_frozen_count": 0,
+            "reused_frozen_count": 0,
+            "expired_rejected_count": 0,
+            "late_forecast_count": 0,
             "write_failed_count": 0,
         }
 
@@ -977,11 +1232,13 @@ def predict_parallel_t1_t3(
             "code": c6,
             "reason_code": feat.get("reason_code", "insufficient_data"),
             "reason": feat.get("reason", "特征提取失败"),
+            "price_basis": input_basis,
             "bundle_status": get_bundle_status(model_dir),
             "horizons": {},
             "new_frozen_count": 0,
             "reused_frozen_count": 0,
             "expired_rejected_count": 0,
+            "late_forecast_count": 0,
             "write_failed_count": 0,
         }
 
@@ -995,11 +1252,13 @@ def predict_parallel_t1_t3(
             "reason": f"本地日线已过期（最新 {sig_date} < 应完成交易日 {exp_latest}），拒绝冒充今日最新预测",
             "signal_date": sig_date,
             "expected_latest_date": exp_latest,
+            "price_basis": input_basis,
             "bundle_status": get_bundle_status(model_dir),
             "horizons": {},
             "new_frozen_count": 0,
             "reused_frozen_count": 0,
             "expired_rejected_count": 0,
+            "late_forecast_count": 0,
             "write_failed_count": 0,
         }
 
@@ -1011,7 +1270,7 @@ def predict_parallel_t1_t3(
     p0_2 = round(p0, 2)
     info_cutoff = f"{sig_date} 15:00:00"
     anchor_time = info_cutoff
-    gen_at = ref_now.strftime("%Y-%m-%d %H:%M:%S")
+    model_avail_at = str(manifest.get("model_available_at") or manifest.get("trained_at") or "")
     f_mode = feat["feature_mode"]
     atr_eff = max(float(feat["atr14_pct"]), 0.005)
     vol_cuts = jw.get("vol_cuts")
@@ -1050,12 +1309,14 @@ def predict_parallel_t1_t3(
     today_str = ref_now.date().isoformat()
     runtime_errors: list[str] = []
     horizons_out: dict[str, dict[str, Any]] = {}
-    to_insert: list[tuple] = []
+    to_insert: list[dict[str, Any]] = []
     bundle_ver = str(manifest.get("model_bundle_version") or "unknown")
     data_sha = str(manifest.get("data_sha256") or "")
 
     expired_rejected_count = 0
     late_forecast_count = 0
+    last_gen_at = ref_now.strftime("%Y-%m-%d %H:%M:%S")
+    last_frozen_at = ""
 
     # Pre-load any already-frozen records for this (code, info_cutoff, model_version) so we NEVER re-create expired rows,
     # while still honestly returning legitimately pre-frozen rows (e.g. frozen at 09:15, viewed at 14:30)!
@@ -1078,6 +1339,7 @@ def predict_parallel_t1_t3(
             _log_forecast_error(c6, err_msg, ref_now)
 
     reused_frozen_count = 0
+    _REJECT_CLASSES = ("expired_target", "invalid_clock", "pre_freeze_unconfirmed", "pre_model_available")
 
     for h_key, h_num, tgt_time in (
         ("T+1_open", 1, "09:30"),
@@ -1095,11 +1357,6 @@ def predict_parallel_t1_t3(
             h_jw = (jw.get("horizons") or {}).get(h_key)
         if not h_jw:
             continue
-
-        # Check timeliness BEFORE creating any new prediction for this horizon!
-        rec_class, fwd_elig, time_reason = classify_forecast_timeliness(
-            sig_date, ref_now, tgt_date, tgt_time, run_mode=run_mode,
-        )
 
         preds_logr: dict[str, float] = {"naive_persistence": 0.0}
         if x_raw is not None and mode_key != "baseline_only":
@@ -1131,6 +1388,16 @@ def predict_parallel_t1_t3(
                         runtime_errors.append(err_msg)
                         _log_forecast_error(c6, err_msg, ref_now)
 
+        # Sample actual generation completion timestamp for this horizon (never stale batch start time!)
+        gen_now = _sample_clock()
+        gen_at = gen_now.strftime("%Y-%m-%d %H:%M:%S")
+        last_gen_at = gen_at
+        rec_class, fwd_elig, time_reason = classify_forecast_timeliness(
+            sig_date, gen_now, tgt_date, tgt_time,
+            run_mode=run_mode, horizon=h_key, info_cutoff=info_cutoff,
+            model_available_at=model_avail_at,
+        )
+
         bands_dict = h_jw.get("bands") or h_jw.get("cal_bands") or {}
         lim_up = round(p0 * ((1.0 + lim_pct) ** h_num), 2)
         lim_dn = max(0.01, round(p0 * ((1.0 - lim_pct) ** h_num), 2))
@@ -1152,8 +1419,11 @@ def predict_parallel_t1_t3(
                     "model_version": ex["model_version"],
                     "feature_version": ex["feature_version"],
                     "feature_mode": ex["feature_mode"],
+                    "protocol_version": ex.get("protocol_version") or FORWARD_PROTOCOL_VERSION,
+                    "price_basis": ex.get("price_basis") or _md.PRICE_BASIS_RAW,
                     "model_status": ex["model_status"],
                     "generated_at": ex["generated_at"],
+                    "frozen_at": ex.get("frozen_at") or ex["generated_at"],
                     "info_cutoff": ex["info_cutoff"],
                     "data_source_date": ex["data_source_date"],
                     "anchor_time": ex["anchor_time"],
@@ -1166,6 +1436,8 @@ def predict_parallel_t1_t3(
                     "high80": float(ex["pred_high80"]),
                     "low90": float(ex["pred_low90"]),
                     "high90": float(ex["pred_high90"]),
+                    "fixed_low80": float(ex["fixed_low80"]) if ex.get("fixed_low80") is not None else float(ex["pred_low80"]),
+                    "fixed_high80": float(ex["fixed_high80"]) if ex.get("fixed_high80") is not None else float(ex["pred_high80"]),
                     "band_method": ex["band_method"],
                     "calibration_cutoff": ex.get("calibration_cutoff") or "",
                     "calibration_sample_n": int(ex.get("calibration_sample_n") or 0),
@@ -1181,10 +1453,8 @@ def predict_parallel_t1_t3(
                 }
                 continue
 
-            # 2. P0-1 HARD GATE: Expired target or invalid clock -> REJECT new prediction creation!
-            #    (Protects against 14:30 adding a stock creating 09:30 forecast, post-close fabricating close forecast,
-            #     or mid-day model activation back-creating expired sibling predictions!)
-            if rec_class in ("expired_target", "invalid_clock"):
+            # 2. Item 1 HARD GATE: Expired target / pre-15:05 / invalid clock / pre-model-available -> REJECT!
+            if rec_class in _REJECT_CLASSES:
                 expired_rejected_count += 1
                 horizon_rejected.append(f"{m_name}: {time_reason}")
                 continue
@@ -1201,9 +1471,46 @@ def predict_parallel_t1_t3(
             }.get(m_name, (m_name,))
             b_cfg = next((bands_dict[k] for k in b_key_candidates if k in bands_dict), {})
 
-            # P1-9: Online causal rolling conformal (>= 40 matured distinct days) vs fixed vol-normalized baseline
+            # Always compute FIXED conformal baseline FIRST (retained side-by-side even when rolling is active!)
+            if "vol_norm_k80" in b_cfg and "vol_norm_k90" in b_cfg:
+                fq80_log = float(b_cfg["vol_norm_k80"]) * atr_eff * float(b_cfg.get("scale_h", scale_h))
+                fq90_log = float(b_cfg["vol_norm_k90"]) * atr_eff * float(b_cfg.get("scale_h", scale_h))
+                fixed_method = "vol_normalized_conformal"
+                fixed_cal_cutoff = "2025-12-26"
+                fixed_cal_n = 24000
+                fixed_cal_days = 55
+                fixed_cal_ver = "v11041-fixed-volnorm"
+            elif "q80_log" in b_cfg:
+                fq80_log = float(b_cfg["q80_log"])
+                fq90_log = float(b_cfg.get("q90_log", fq80_log * 1.3))
+                fixed_method = "global_split_conformal"
+                fixed_cal_cutoff = "2025-12-26"
+                fixed_cal_n = 24000
+                fixed_cal_days = 55
+                fixed_cal_ver = "v11041-fixed-global"
+            else:
+                fq80_log = float(b_cfg.get("band80", 0.03 * scale_h))
+                fq90_log = float(b_cfg.get("band90", 0.05 * scale_h))
+                fixed_method = "legacy_split_conformal"
+                fixed_cal_cutoff = "2025-12-26"
+                fixed_cal_n = 0
+                fixed_cal_days = 0
+                fixed_cal_ver = "v1104-legacy"
+
+            fixed_lo80 = max(lim_dn, math.floor(p0 * math.exp(logr - fq80_log) * 100.0 + 1e-9) / 100.0)
+            fixed_hi80 = min(lim_up, math.ceil(p0 * math.exp(logr + fq80_log) * 100.0 - 1e-9) / 100.0)
+            fixed_lo90 = max(lim_dn, math.floor(p0 * math.exp(logr - fq90_log) * 100.0 + 1e-9) / 100.0)
+            fixed_hi90 = min(lim_up, math.ceil(p0 * math.exp(logr + fq90_log) * 100.0 - 1e-9) / 100.0)
+
+            # Item 4: Strictly isolated online causal rolling conformal (>= 40 valid days for THIS exact model)
             rc_cal = (
-                _compute_causal_rolling_conformal_k(h_key, m_name, sig_date, h_num)
+                _compute_causal_rolling_conformal_k(
+                    h_key, m_name, sig_date, h_num,
+                    model_version=bundle_ver,
+                    feature_mode=f_mode,
+                    protocol_version=FORWARD_PROTOCOL_VERSION,
+                    current_freeze_at=gen_now,
+                )
                 if (use_online_rolling_conformal and run_mode == "live")
                 else None
             )
@@ -1215,35 +1522,18 @@ def predict_parallel_t1_t3(
                 cal_n = int(rc_cal["calibration_sample_n"])
                 cal_days = int(rc_cal["calibration_days"])
                 cal_ver = rc_cal["calibration_version"]
-            elif "vol_norm_k80" in b_cfg and "vol_norm_k90" in b_cfg:
-                q80_log = float(b_cfg["vol_norm_k80"]) * atr_eff * float(b_cfg.get("scale_h", scale_h))
-                q90_log = float(b_cfg["vol_norm_k90"]) * atr_eff * float(b_cfg.get("scale_h", scale_h))
-                band_method = "vol_normalized_conformal"
-                cal_cutoff = "2025-12-26"
-                cal_n = 24000
-                cal_days = 55
-                cal_ver = "v11041-fixed-volnorm"
-            elif "q80_log" in b_cfg:
-                q80_log = float(b_cfg["q80_log"])
-                q90_log = float(b_cfg.get("q90_log", q80_log * 1.3))
-                band_method = "global_split_conformal"
-                cal_cutoff = "2025-12-26"
-                cal_n = 24000
-                cal_days = 55
-                cal_ver = "v11041-fixed-global"
+                lo80 = max(lim_dn, math.floor(p0 * math.exp(logr - q80_log) * 100.0 + 1e-9) / 100.0)
+                hi80 = min(lim_up, math.ceil(p0 * math.exp(logr + q80_log) * 100.0 - 1e-9) / 100.0)
+                lo90 = max(lim_dn, math.floor(p0 * math.exp(logr - q90_log) * 100.0 + 1e-9) / 100.0)
+                hi90 = min(lim_up, math.ceil(p0 * math.exp(logr + q90_log) * 100.0 - 1e-9) / 100.0)
             else:
-                q80_log = float(b_cfg.get("band80", 0.03 * scale_h))
-                q90_log = float(b_cfg.get("band90", 0.05 * scale_h))
-                band_method = "legacy_split_conformal"
-                cal_cutoff = "2025-12-26"
-                cal_n = 0
-                cal_days = 0
-                cal_ver = "v1104-legacy"
+                band_method = fixed_method
+                cal_cutoff = fixed_cal_cutoff
+                cal_n = fixed_cal_n
+                cal_days = fixed_cal_days
+                cal_ver = fixed_cal_ver
+                lo80, hi80, lo90, hi90 = fixed_lo80, fixed_hi80, fixed_lo90, fixed_hi90
 
-            lo80 = max(lim_dn, math.floor(p0 * math.exp(logr - q80_log) * 100.0 + 1e-9) / 100.0)
-            hi80 = min(lim_up, math.ceil(p0 * math.exp(logr + q80_log) * 100.0 - 1e-9) / 100.0)
-            lo90 = max(lim_dn, math.floor(p0 * math.exp(logr - q90_log) * 100.0 + 1e-9) / 100.0)
-            hi90 = min(lim_up, math.ceil(p0 * math.exp(logr + q90_log) * 100.0 - 1e-9) / 100.0)
             st = "baseline" if m_name == "naive_persistence" else (
                 "degraded_17f_research" if f_mode == "degraded_17f_nobreadth" else "experimental_research"
             )
@@ -1255,8 +1545,11 @@ def predict_parallel_t1_t3(
                 "model_version": bundle_ver,
                 "feature_version": feat_ver,
                 "feature_mode": f_mode,
+                "protocol_version": FORWARD_PROTOCOL_VERSION,
+                "price_basis": input_basis,
                 "model_status": st,
                 "generated_at": gen_at,
+                "frozen_at": gen_at,
                 "info_cutoff": info_cutoff,
                 "data_source_date": sig_date,
                 "anchor_time": anchor_time,
@@ -1269,6 +1562,10 @@ def predict_parallel_t1_t3(
                 "high80": hi80,
                 "low90": lo90,
                 "high90": hi90,
+                "fixed_low80": fixed_lo80,
+                "fixed_high80": fixed_hi80,
+                "fixed_low90": fixed_lo90,
+                "fixed_high90": fixed_hi90,
                 "band_method": band_method,
                 "calibration_cutoff": cal_cutoff,
                 "calibration_sample_n": cal_n,
@@ -1282,14 +1579,23 @@ def predict_parallel_t1_t3(
                 "frozen_from_db": False,
             }
             if persist_frozen:
-                to_insert.append((
-                    pred_id, c6, gen_at, info_cutoff, sig_date, anchor_time, tgt_date, tgt_time,
-                    h_key, m_name, bundle_ver, feat_ver, f_mode, input_fp, data_sha,
-                    p0_2, px, lo80, hi80, lo90, hi90, band_method, st,
-                    price_tier, vol_bucket, regime, str(sector or ""),
-                    rec_class, 1 if fwd_elig else 0, audit_st, time_reason,
-                    round(float(feat["atr14_pct"]), 6), cal_cutoff, cal_n, cal_days, cal_ver,
-                ))
+                to_insert.append({
+                    "pred_id": pred_id, "c6": c6, "gen_at": gen_at, "info_cutoff": info_cutoff,
+                    "sig_date": sig_date, "anchor_time": anchor_time, "tgt_date": tgt_date, "tgt_time": tgt_time,
+                    "h_key": h_key, "m_name": m_name, "bundle_ver": bundle_ver, "feat_ver": feat_ver,
+                    "f_mode": f_mode, "protocol_version": FORWARD_PROTOCOL_VERSION,
+                    "model_available_at": model_avail_at, "price_basis": input_basis,
+                    "corporate_action_flag": 1 if corporate_action_flag else 0,
+                    "input_fp": input_fp, "data_sha": data_sha, "p0_2": p0_2, "px": px,
+                    "lo80": lo80, "hi80": hi80, "lo90": lo90, "hi90": hi90,
+                    "fixed_lo80": fixed_lo80, "fixed_hi80": fixed_hi80,
+                    "fixed_lo90": fixed_lo90, "fixed_hi90": fixed_hi90,
+                    "band_method": band_method, "st": st,
+                    "price_tier": price_tier, "vol_bucket": vol_bucket, "regime": regime, "sector": str(sector or ""),
+                    "rec_class": rec_class, "fwd_elig": fwd_elig, "audit_st": audit_st, "time_reason": time_reason,
+                    "atr14_pct": round(float(feat["atr14_pct"]), 6),
+                    "cal_cutoff": cal_cutoff, "cal_n": cal_n, "cal_days": cal_days, "cal_ver": cal_ver,
+                })
 
         date_relation = "今日(尚未收盘)" if tgt_date == today_str else ("未来交易日" if tgt_date > today_str else "历史交易日")
         horizons_out[h_key] = {
@@ -1308,18 +1614,68 @@ def predict_parallel_t1_t3(
         try:
             with db.get_conn() as c:
                 ensure_schema(c)
-                for row_t in to_insert:
+                for item in to_insert:
+                    # Item 1 PRE-WRITE RE-CHECK: Sample actual freeze time immediately before SQLite INSERT!
+                    write_now = _sample_clock()
+                    frozen_at_str = write_now.strftime("%Y-%m-%d %H:%M:%S")
+                    rc_w, elig_w, reason_w = classify_forecast_timeliness(
+                        item["sig_date"], write_now, item["tgt_date"], item["tgt_time"],
+                        run_mode=run_mode, horizon=item["h_key"], info_cutoff=item["info_cutoff"],
+                        model_available_at=item["model_available_at"],
+                    )
+                    hk = item["h_key"]
+                    mn = item["m_name"]
+                    if rc_w in _REJECT_CLASSES:
+                        # Crossed target deadline (e.g. 14:59 -> 15:01) right before write: DROP without inserting!
+                        expired_rejected_count += 1
+                        if hk in horizons_out:
+                            horizons_out[hk]["models"].pop(mn, None)
+                            horizons_out[hk]["rejected_models"].append(f"{mn}: 落库前复检拦截({reason_w})")
+                            if not horizons_out[hk]["models"]:
+                                horizons_out[hk]["record_class"] = rc_w
+                                horizons_out[hk]["forward_eligible"] = False
+                        continue
+
+                    if rc_w == "late_forecast" and item["rec_class"] != "late_forecast":
+                        # Crossed 09:25 freeze deadline (e.g. 09:24 -> 09:26) right before write: reclassify late!
+                        late_forecast_count += 1
+                        item["rec_class"] = "late_forecast"
+                        item["fwd_elig"] = False
+                        item["audit_st"] = "excluded_late_forecast"
+                        item["time_reason"] = f"落库前复检越过冻结窗口({frozen_at_str}): {reason_w}"
+                        if hk in horizons_out:
+                            horizons_out[hk]["record_class"] = "late_forecast"
+                            horizons_out[hk]["forward_eligible"] = False
+
+                    last_frozen_at = frozen_at_str
                     rc_ins = c.execute(
                         """INSERT OR IGNORE INTO daily_model_forecasts
-                           (prediction_id, code, generated_at, info_cutoff, data_source_date, anchor_time,
+                           (prediction_id, code, generated_at, frozen_at, info_cutoff, data_source_date, anchor_time,
                             target_date, target_time, horizon, model_name, model_version, feature_version,
-                            feature_mode, input_fingerprint, data_sha256, ref_price, pred_price,
-                            pred_low80, pred_high80, pred_low90, pred_high90, band_method, model_status,
+                            feature_mode, protocol_version, model_available_at, price_basis, corporate_action_flag,
+                            input_fingerprint, data_sha256, ref_price, pred_price,
+                            pred_low80, pred_high80, pred_low90, pred_high90,
+                            fixed_low80, fixed_high80, fixed_low90, fixed_high90,
+                            band_method, model_status,
                             price_tier, vol_bucket, market_regime, sector,
                             record_class, forward_eligible, audit_status, audit_reason,
                             atr14_pct, calibration_cutoff, calibration_sample_n, calibration_days, calibration_version)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        row_t,
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (
+                            item["pred_id"], item["c6"], item["gen_at"], frozen_at_str,
+                            item["info_cutoff"], item["sig_date"], item["anchor_time"],
+                            item["tgt_date"], item["tgt_time"], item["h_key"], item["m_name"],
+                            item["bundle_ver"], item["feat_ver"], item["f_mode"],
+                            item["protocol_version"], item["model_available_at"],
+                            item["price_basis"], item["corporate_action_flag"],
+                            item["input_fp"], item["data_sha"], item["p0_2"], item["px"],
+                            item["lo80"], item["hi80"], item["lo90"], item["hi90"],
+                            item["fixed_lo80"], item["fixed_hi80"], item["fixed_lo90"], item["fixed_hi90"],
+                            item["band_method"], item["st"],
+                            item["price_tier"], item["vol_bucket"], item["regime"], item["sector"],
+                            item["rec_class"], 1 if item["fwd_elig"] else 0, item["audit_st"], item["time_reason"],
+                            item["atr14_pct"], item["cal_cutoff"], item["cal_n"], item["cal_days"], item["cal_ver"],
+                        ),
                     ).rowcount
                     if rc_ins == 1:
                         new_frozen_count += 1
@@ -1340,8 +1696,11 @@ def predict_parallel_t1_t3(
                     horizons_out[hk]["models"][mn].update({
                         "prediction_id": fr["prediction_id"],
                         "generated_at": fr["generated_at"],
+                        "frozen_at": fr["frozen_at"] or fr["generated_at"],
                         "feature_version": fr["feature_version"],
                         "feature_mode": fr["feature_mode"],
+                        "protocol_version": fr["protocol_version"] or FORWARD_PROTOCOL_VERSION,
+                        "price_basis": fr["price_basis"] or _md.PRICE_BASIS_RAW,
                         "ref_price": rf_p,
                         "pred_price": pr_p,
                         "pred_chg_pct": round((pr_p / rf_p - 1.0) * 100.0, 2) if rf_p > 0 else 0.0,
@@ -1349,6 +1708,8 @@ def predict_parallel_t1_t3(
                         "high80": float(fr["pred_high80"]),
                         "low90": float(fr["pred_low90"]),
                         "high90": float(fr["pred_high90"]),
+                        "fixed_low80": float(fr["fixed_low80"]) if fr["fixed_low80"] is not None else float(fr["pred_low80"]),
+                        "fixed_high80": float(fr["fixed_high80"]) if fr["fixed_high80"] is not None else float(fr["pred_high80"]),
                         "band_method": fr["band_method"],
                         "model_status": fr["model_status"],
                         "record_class": fr["record_class"],
@@ -1378,15 +1739,18 @@ def predict_parallel_t1_t3(
         "code": c6,
         "model_type_scope": "daily_close_only",
         "protocol_version": FORWARD_PROTOCOL_VERSION,
+        "price_basis": input_basis,
         "signal_date": sig_date,
         "data_source_date": sig_date,
         "info_cutoff": info_cutoff,
         "anchor_time": anchor_time,
-        "generated_at": gen_at,
+        "generated_at": last_gen_at,
+        "frozen_at": last_frozen_at or last_gen_at,
         "ref_price": p0_2,
         "price_limit_pct": lim_pct,
         "bundle_version": bundle_ver,
         "trained_at": manifest.get("trained_at"),
+        "model_available_at": model_avail_at,
         "feature_version": feat_ver,
         "feature_mode": f_mode,
         "missing_features": feat["missing_features"],
@@ -1405,8 +1769,8 @@ def predict_parallel_t1_t3(
         "write_failed_count": write_failed_count,
         "horizons": horizons_out,
         "formal_trade_allowed": False,
-        "intraday_model_scope_note": "本组为日线收盘模型（预声明冻结窗口为收盘15:05至次一交易日09:25前；迟到记录与过期目标绝不进入正式前向评分）。",
-        "note": "基准与候选模型并行冻结留档并从数据库回读展示；绝不自动放宽硬止损或T+1风控。",
+        "intraday_model_scope_note": "本组为日线收盘模型（预声明冻结窗口严格为收盘15:05至次一交易日09:25前；落库前复检越界并排除迟到与过期目标）。",
+        "note": "基准与候选模型并行冻结留档并从数据库回读展示；保留固定共形基线与滚动共形对照；绝不自动放宽硬止损或T+1风控。",
     }
 
 
@@ -1476,45 +1840,107 @@ def verify_matured_predictions(
     *,
     now_bj: dt.datetime | None = None,
     data_source_error: bool = False,
+    explicit_suspended_dates: set[str] | list[str] | None = None,
+    price_basis: str | None = None,
 ) -> dict[str, int]:
-    """P0-1.6 & P0-2: Strictly verify pending predictions ONLY against confirmed closed daily bars.
+    """v1.10.4.3 Items 1/2/3/4: Strictly verify pending predictions ONLY against confirmed raw unadjusted daily bars.
 
-    - Independently audits time-admissibility on every row before verification (`classify_forecast_timeliness`):
-      late/backfill/expired rows are tagged in `daily_forecast_audit` and NEVER promoted to official forward scores!
-    - Cleanly separates:
-      1. Confirmed suspension (`td < max_bar_date` with real non-demo bars existing strictly AFTER `td`) -> `unobservable_suspended`.
-      2. Temporarily missing / stale local data (`td > max_bar_date` or `data_source_error=True`) -> `missing_data_retry`
-         so once real data is later refreshed, it automatically re-verifies!
+    - Item 1: Independently audits time-admissibility on every row (`_row_effective_freeze_ts`, horizon, info_cutoff,
+      model_available_at); non-compliant rows are tagged in `daily_forecast_audit` and excluded from formal leaderboard.
+    - Item 2: Rejects verifying against qfq/hfq/mixed adjusted bars (`basis_mismatch_rejected`), flags ex-dividend /
+      corporate-action days as `unobservable_corporate_action`, and persists `verify_price_basis`.
+    - Item 3: Marks `unobservable_suspended` ONLY from explicit suspension evidence (`explicit_suspended_dates`,
+      `suspended=True`, `suspension_placeholder=True`, or reliable zero-volume placeholder). NEVER uses `td < max_bar_date`
+      alone as suspension proof! Unconfirmed missing dates stay `missing_data_retry` for automatic re-verification.
+    - Item 4: Scores BOTH active conformal band and paired fixed conformal baseline (`fixed_in_80/90`, `fixed_interval_score_80`).
     """
+    from . import market_data as _md
+
     ref_now = _bj_now(now_bj)
     today = ref_now.date().isoformat()
     after_close = (ref_now.hour, ref_now.minute) >= (15, 5)
     after_open = (ref_now.hour, ref_now.minute) >= (9, 31)
     c6 = db.valid_code(code)
+    now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
+
+    # Item 2: Check price basis of verification bars BEFORE verifying!
+    default_vb = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_RAW)
+    verify_basis = _md.infer_bars_price_basis(stock_bars, default=default_vb)
+    if verify_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis"):
+        rejected_n = 0
+        with db.get_conn() as c:
+            ensure_schema(c)
+            rows = c.execute(
+                """SELECT prediction_id, horizon, target_date, verify_status
+                   FROM daily_model_forecasts
+                   WHERE code=? AND verify_status IN ('pending', 'missing_data_retry')""",
+                (c6,),
+            ).fetchall()
+            for r in rows:
+                td = str(r["target_date"])
+                is_open_h = r["horizon"] == "T+1_open"
+                if td > today or (td == today and ((is_open_h and not after_open) or (not is_open_h and not after_close))):
+                    continue
+                c.execute(
+                    """UPDATE daily_model_forecasts
+                       SET verify_status='missing_data_retry',
+                           verify_price_basis=?,
+                           verify_note=?
+                       WHERE prediction_id=?""",
+                    (
+                        verify_basis,
+                        f"核验行情为复权/混合口径({verify_basis})，核验实际开盘与收盘价必须使用原始未复权价格，已拒绝核验等待原始日线",
+                        r["prediction_id"],
+                    ),
+                )
+                rejected_n += 1
+        return {
+            "verified": 0, "verified_official": 0, "unobservable": 0, "corporate_action": 0,
+            "missing_data_retry": rejected_n, "basis_mismatch_rejected": rejected_n,
+            "audited_excluded": 0, "legacy_verified": 0,
+        }
 
     by_date: dict[str, dict] = {}
-    suspended_dates: set[str] = set()
+    suspended_dates: set[str] = {str(d)[:10] for d in (explicit_suspended_dates or []) if str(d).strip()}
+    corporate_action_dates: set[str] = set()
+    _RELIABLE_SUSP_SOURCES = {"tencent_day_raw", "exchange_status", "official_placeholder"}
+
     for b in stock_bars or []:
         if b.get("is_demo") or b.get("confirmed_close") is False:
             continue
         d = str(b.get("date") or "")[:10]
         if not d:
             continue
-        if b.get("suspended") or (b.get("volume") is not None and float(b.get("volume") or 0) <= 0):
+        if b.get("ex_dividend") or b.get("corporate_action"):
+            corporate_action_dates.add(d)
+        # Item 3: Reliable suspension evidence ONLY (explicit flag or verified suspension placeholder)
+        is_explicit_susp = bool(b.get("suspended") is True or b.get("suspension_placeholder") is True)
+        is_reliable_zero_vol = (
+            b.get("volume") is not None
+            and float(b.get("volume") or 0) <= 0
+            and str(b.get("source") or "") in _RELIABLE_SUSP_SOURCES
+        )
+        if is_explicit_susp or is_reliable_zero_vol:
             suspended_dates.add(d)
+            continue
+        if b.get("volume") is not None and float(b.get("volume") or 0) <= 0:
+            # Unconfirmed zero-volume bar from unverified source: do NOT treat as confirmed suspension or valid trade
             continue
         if float(b.get("close") or 0) <= 0:
             continue
         by_date[d] = b
 
-    if not by_date and not suspended_dates:
-        return {"verified": 0, "verified_official": 0, "unobservable": 0, "missing_data_retry": 0, "audited_excluded": 0, "legacy_verified": 0}
+    if not by_date and not suspended_dates and not corporate_action_dates:
+        return {
+            "verified": 0, "verified_official": 0, "unobservable": 0, "corporate_action": 0,
+            "missing_data_retry": 0, "basis_mismatch_rejected": 0,
+            "audited_excluded": 0, "legacy_verified": 0,
+        }
 
-    max_bar_date = max(by_date.keys()) if by_date else ""
-    now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
     verified = 0
     verified_official = 0
     unobs = 0
+    corp_act_n = 0
     missing_retry = 0
     audited_excluded = 0
     legacy_verified = 0
@@ -1522,8 +1948,10 @@ def verify_matured_predictions(
     with db.get_conn() as c:
         ensure_schema(c)
         rows = c.execute(
-            """SELECT prediction_id, horizon, data_source_date, generated_at, target_date, target_time,
+            """SELECT prediction_id, horizon, data_source_date, generated_at, frozen_at, info_cutoff,
+                      target_date, target_time, model_available_at,
                       ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
+                      fixed_low80, fixed_high80, fixed_low90, fixed_high90,
                       record_class, forward_eligible, verify_status
                FROM daily_model_forecasts
                WHERE code=? AND verify_status IN ('pending', 'missing_data_retry')""",
@@ -1533,12 +1961,17 @@ def verify_matured_predictions(
             td = str(r["target_date"])
             is_open_h = r["horizon"] == "T+1_open"
 
-            # Independent P0-1 time-admissibility check at verification entry!
+            # Independent Item 1 time-admissibility check at verification entry!
             rc_saved = str(r["record_class"] or "official_forward")
             run_m = "research_backfill" if rc_saved == "research_backfill" else "live"
+            eff_ts = _row_effective_freeze_ts(r)
             rc_chk, elig_chk, time_reason = classify_forecast_timeliness(
-                str(r["data_source_date"]), str(r["generated_at"]),
-                td, str(r["target_time"]), run_mode=run_m,
+                str(r["data_source_date"]), eff_ts,
+                td, str(r["target_time"]),
+                run_mode=run_m,
+                horizon=str(r["horizon"] or "") or None,
+                info_cutoff=str(r["info_cutoff"] or "") or None,
+                model_available_at=str(r["model_available_at"] or "") or None,
             )
             if not elig_chk:
                 c.execute(
@@ -1556,24 +1989,39 @@ def verify_matured_predictions(
                 if (not is_open_h) and not after_close:
                     continue
 
+            # Item 2: Explicit ex-dividend / split / corporate-action day -> mark auditable, never silently distort error
+            if td in corporate_action_dates:
+                c.execute(
+                    """UPDATE daily_model_forecasts
+                       SET verify_status='unobservable_corporate_action', verified_at=?,
+                           verify_price_basis=?, corporate_action_flag=1,
+                           verify_note='目标交易日发生除权除息/拆股事件，原始价格不连续，已标记不可直接核验并保留审计'
+                       WHERE prediction_id=?""",
+                    (now_str, verify_basis, r["prediction_id"]),
+                )
+                corp_act_n += 1
+                unobs += 1
+                continue
+
             b = by_date.get(td)
             if (td in suspended_dates) or not b:
-                # Distinguish confirmed suspension (explicit suspended/zero-volume bar OR real bars exist strictly AFTER td)
-                # vs temporarily stale/missing local data!
-                if (td in suspended_dates) or ((not data_source_error) and max_bar_date and td < max_bar_date):
+                # Item 3: Mark unobservable_suspended ONLY on explicit confirmed suspension evidence!
+                # Missing target_date (even if later bars exist!) MUST stay missing_data_retry!
+                if td in suspended_dates:
                     c.execute(
                         """UPDATE daily_model_forecasts
                            SET verify_status='unobservable_suspended', verified_at=?,
-                               verify_note='目标交易日停牌或无有效成交（已确认停牌），标记不可核验，绝不顺延冒充'
+                               verify_price_basis=?,
+                               verify_note='目标交易日存在明确停牌证据或可靠停牌占位，标记不可核验，绝不顺延冒充'
                            WHERE prediction_id=?""",
-                        (now_str, r["prediction_id"]),
+                        (now_str, verify_basis, r["prediction_id"]),
                     )
                     unobs += 1
                 elif r["verify_status"] != "missing_data_retry":
                     c.execute(
                         """UPDATE daily_model_forecasts
                            SET verify_status='missing_data_retry',
-                               verify_note='本地日线尚未同步至目标日或数据源暂异常，待真实数据补齐后重新核验'
+                               verify_note='目标交易日真实日线缺失且无明确停牌证据，保留 missing_data_retry 待补齐后自动核验'
                            WHERE prediction_id=?""",
                         (r["prediction_id"],),
                     )
@@ -1587,26 +2035,37 @@ def verify_matured_predictions(
             ref_p = float(r["ref_price"])
             lo80, hi80 = float(r["pred_low80"]), float(r["pred_high80"])
             lo90, hi90 = float(r["pred_low90"]), float(r["pred_high90"])
+            flo80 = float(r["fixed_low80"]) if r["fixed_low80"] is not None else lo80
+            fhi80 = float(r["fixed_high80"]) if r["fixed_high80"] is not None else hi80
+            flo90 = float(r["fixed_low90"]) if r["fixed_low90"] is not None else lo90
+            fhi90 = float(r["fixed_high90"]) if r["fixed_high90"] is not None else hi90
+
             err = round(abs(pred_p - act), 6)
             sq = round((pred_p - act) ** 2, 8)
             in80 = 1 if lo80 <= act <= hi80 else 0
             in90 = 1 if lo90 <= act <= hi90 else 0
             is80 = round((hi80 - lo80) + (2.0 / 0.20) * max(lo80 - act, 0.0) + (2.0 / 0.20) * max(act - hi80, 0.0), 6)
+            fin80 = 1 if flo80 <= act <= fhi80 else 0
+            fin90 = 1 if flo90 <= act <= fhi90 else 0
+            fis80 = round((fhi80 - flo80) + (2.0 / 0.20) * max(flo80 - act, 0.0) + (2.0 / 0.20) * max(act - fhi80, 0.0), 6)
 
             def _dir_cls(px_v: float) -> int:
                 ch = (px_v / ref_p - 1.0) if ref_p > 0 else 0.0
                 return 1 if ch > 0.002 else (-1 if ch < -0.002 else 0)
 
             dhit = 1 if _dir_cls(pred_p) == _dir_cls(act) else 0
-            note = "已用确认收盘日线核验（正式前向有效）" if elig_chk else f"已核验但已排除正式排行榜（{time_reason}）"
+            note = f"已用原始未复权确认日线({verify_basis})核验（正式前向有效）" if elig_chk else f"已核验但已排除正式排行榜（{time_reason}）"
             c.execute(
                 """UPDATE daily_model_forecasts
                    SET verify_status='verified', actual_price=?, abs_error=?, sq_error=?,
-                       in_80=?, in_90=?, interval_score_80=?, direction_hit=?, verified_at=?,
+                       in_80=?, in_90=?, interval_score_80=?,
+                       fixed_in_80=?, fixed_in_90=?, fixed_interval_score_80=?,
+                       direction_hit=?, verified_at=?, verify_price_basis=?,
                        verify_note=?, audit_status=?, audit_reason=?, forward_eligible=?
                    WHERE prediction_id=?""",
                 (
-                    act, err, sq, in80, in90, is80, dhit, now_str, note,
+                    act, err, sq, in80, in90, is80, fin80, fin90, fis80,
+                    dhit, now_str, verify_basis, note,
                     "clean" if elig_chk else f"excluded_{rc_chk}",
                     "" if elig_chk else time_reason,
                     1 if elig_chk else 0,
@@ -1630,6 +2089,8 @@ def verify_matured_predictions(
                 is_open_h = lr["horizon"] == "T+1_open"
                 if td > today or (td == today and ((is_open_h and not after_open) or (not is_open_h and not after_close))):
                     continue
+                if td in corporate_action_dates:
+                    continue
                 b = by_date.get(td)
                 if not b:
                     continue
@@ -1651,7 +2112,9 @@ def verify_matured_predictions(
         "verified": verified,
         "verified_official": verified_official,
         "unobservable": unobs,
+        "corporate_action": corp_act_n,
         "missing_data_retry": missing_retry,
+        "basis_mismatch_rejected": 0,
         "audited_excluded": audited_excluded,
         "legacy_verified": legacy_verified,
     }
@@ -1678,33 +2141,65 @@ def _day_block_ci_paired(day_pairs: list[tuple[float, float]], n_boot: int = 400
     return [round(lo, 5), round(hi, 5)] if (lo is not None and hi is not None) else None
 
 
+def _row_cohort(target_date: str) -> str:
+    return "forward_2027" if str(target_date or "") >= "2027-01-01" else "historical_2026"
+
+
 def get_daily_model_leaderboard(
     horizon: str | None = None,
     *,
     window_days: int | None = None,
     breakdown_by: str | None = None,
     feature_mode: str | None = None,
+    cohort: str = "all",
     model_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """P0-1.6 + P1-7 + P1-10: Strictly read-only, time-audited, feature-mode-isolated, paired day-grouped leaderboard.
+    """v1.10.4.3 Items 1/4/5: Strictly read-only, time-audited, feature-mode-isolated, cohort-separated leaderboard.
 
-    - Independently re-verifies every row's time admissibility (`classify_forecast_timeliness`);
-      late_forecast / research_backfill / expired_target / audited rows NEVER enter formal scoring!
-    - Separates `full_18f` and `degraded_17f_nobreadth` cleanly (never mixes feature versions!).
-    - Lifecycle gates: `<20` paired days -> `insufficient_days`; `20..29` -> `preliminary_watch`;
-      `>=30` paired days -> `candidate_verified` / `candidate_watch` / `demoted`.
+    - Separates `forward_2027` (`target_date >= '2027-01-01'`) and `historical_2026` (`target_date < '2027-01-01'`).
+    - Applies the EXACT same `allowed_dates` window to BOTH numerator AND denominator (`total_frozen`,
+      `matured_verifiable`, `verified_n`, `unobservable_n`, `missing_retry_n`, and `coverage_summary`).
+    - Reports paired fixed conformal vs online rolling conformal metrics (`fixed_cov80`, `fixed_mean_width80`,
+      `fixed_interval_score_80` alongside `rolling_cov80`, `rolling_mean_width80`, `rolling_interval_score_80`).
     """
     bundle_stat = get_bundle_status(model_dir)
     dep_check = dependency_self_check(model_dir)
     counts = get_verification_counts()
+    norm_cohort = cohort if cohort in ("forward_2027", "historical_2026", "all") else "all"
+
+    empty_cov = {
+        "cohort": norm_cohort,
+        "window_days": window_days,
+        "window_date_range": [],
+        "expected_events": 0,
+        "frozen_events": 0,
+        "failed_missing_data": 0,
+        "failed_missing_model": 0,
+        "failed_write_error": 0,
+        "matured_verifiable": 0,
+        "verified_success": 0,
+        "suspended_count": 0,
+        "corporate_action_count": 0,
+        "missing_data_retry_count": 0,
+        "excluded_late_or_backfill": 0,
+        "freeze_rate_pct": None,
+        "verification_coverage_pct": None,
+    }
+    empty_cohorts = {
+        "forward_2027": {"label": "2027正式前向研究", "frozen_n": 0, "verified_n": 0, "pending_n": 0, "missing_retry_n": 0, "suspended_n": 0, "excluded_n": 0, "distinct_days": 0},
+        "historical_2026": {"label": "2026历史复核", "frozen_n": 0, "verified_n": 0, "pending_n": 0, "missing_retry_n": 0, "suspended_n": 0, "excluded_n": 0, "distinct_days": 0},
+    }
 
     with db.get_conn() as c:
         has_new = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_model_forecasts'").fetchone())
         if not has_new:
             return {
                 "protocol_version": FORWARD_PROTOCOL_VERSION,
+                "cohort": norm_cohort,
+                "cohorts_summary": empty_cohorts,
+                "coverage_summary": empty_cov,
                 "rows": [],
-                "excluded_counts": {"late_forecast": 0, "research_backfill": 0, "expired_target": 0, "invalid_clock": 0, "audited_table": 0},
+                "excluded_counts": {"late_forecast": 0, "research_backfill": 0, "expired_target": 0, "pre_freeze_unconfirmed": 0, "pre_model_available": 0, "invalid_clock": 0, "audited_table": 0},
                 "window_days": window_days,
                 "supported_windows": [5, 10, 20, 30, 60, None],
                 "counts": counts,
@@ -1718,6 +2213,8 @@ def get_daily_model_leaderboard(
             if has_audit_tbl
             else set()
         )
+        has_events_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_forecast_events'").fetchone())
+        event_rows = [dict(r) for r in c.execute("SELECT * FROM daily_forecast_events").fetchall()] if has_events_tbl else []
         where = []
         params: list[Any] = []
         if horizon:
@@ -1729,30 +2226,135 @@ def get_daily_model_leaderboard(
         sql = "SELECT * FROM daily_model_forecasts" + (" WHERE " + " AND ".join(where) if where else "")
         raw_rows = [dict(r) for r in c.execute(sql, params).fetchall()]
 
-    excluded_counts = {"late_forecast": 0, "research_backfill": 0, "expired_target": 0, "invalid_clock": 0, "audited_table": 0}
-    eligible_rows: list[dict] = []
+    # Build cohort-level summary across ALL rows (always separating 2027 formal forward vs 2026 historical review!)
+    cohorts_summary = {
+        k: dict(v) for k, v in empty_cohorts.items()
+    }
+    cohort_ver_days: dict[str, set[str]] = {"forward_2027": set(), "historical_2026": set()}
+    classified_rows: list[tuple[dict, bool, str]] = []
     for r in raw_rows:
         rc_saved = str(r.get("record_class") or "official_forward")
+        c_key = _row_cohort(str(r.get("target_date") or ""))
+        excl_reason = ""
         if int(r.get("forward_eligible", 1) or 0) != 1 or rc_saved != "official_forward":
-            excluded_counts[rc_saved if rc_saved in excluded_counts else "late_forecast"] += 1
-            continue
-        if r["prediction_id"] in audited_ids:
-            excluded_counts["audited_table"] += 1
-            continue
-        # Independent re-verification of timestamps at leaderboard read time (P0-1.6)!
-        rc_chk, elig_chk, _ = classify_forecast_timeliness(
-            str(r.get("data_source_date") or ""), str(r.get("generated_at") or ""),
-            str(r.get("target_date") or ""), str(r.get("target_time") or "15:00"),
-            run_mode="live",
-        )
-        if not elig_chk:
-            excluded_counts[rc_chk if rc_chk in excluded_counts else "invalid_clock"] += 1
-            continue
-        eligible_rows.append(r)
+            excl_reason = rc_saved
+        elif r["prediction_id"] in audited_ids:
+            excl_reason = "audited_table"
+        else:
+            eff_ts = _row_effective_freeze_ts(r)
+            rc_chk, elig_chk, _ = classify_forecast_timeliness(
+                str(r.get("data_source_date") or ""), eff_ts,
+                str(r.get("target_date") or ""), str(r.get("target_time") or "15:00"),
+                run_mode="live",
+                horizon=str(r.get("horizon") or "") or None,
+                info_cutoff=str(r.get("info_cutoff") or "") or None,
+                model_available_at=str(r.get("model_available_at") or "") or None,
+            )
+            if not elig_chk:
+                excl_reason = rc_chk
+        is_elig = not bool(excl_reason)
+        classified_rows.append((r, is_elig, excl_reason))
 
-    if not eligible_rows:
+        cs = cohorts_summary[c_key]
+        if not is_elig:
+            cs["excluded_n"] += 1
+        else:
+            cs["frozen_n"] += 1
+            vst = str(r.get("verify_status") or "pending")
+            if vst == "verified":
+                cs["verified_n"] += 1
+                cohort_ver_days[c_key].add(str(r.get("target_date") or ""))
+            elif vst == "pending":
+                cs["pending_n"] += 1
+            elif vst == "missing_data_retry":
+                cs["missing_retry_n"] += 1
+            elif vst in ("unobservable_suspended", "unobservable_corporate_action"):
+                cs["suspended_n"] += 1
+    for ck in ("forward_2027", "historical_2026"):
+        cohorts_summary[ck]["distinct_days"] = len(cohort_ver_days[ck])
+
+    # Apply requested cohort filter
+    cohort_items = [
+        (r, is_elig, excl_reason)
+        for (r, is_elig, excl_reason) in classified_rows
+        if norm_cohort == "all" or _row_cohort(str(r.get("target_date") or "")) == norm_cohort
+    ]
+    cohort_events = [
+        ev for ev in event_rows
+        if norm_cohort == "all" or _row_cohort(str(ev.get("target_date") or ev.get("event_date") or "")) == norm_cohort
+    ]
+
+    eligible_rows = [r for (r, is_elig, _) in cohort_items if is_elig]
+    excluded_rows = [(r, reason) for (r, is_elig, reason) in cohort_items if not is_elig]
+
+    # Exact shared date window applied to BOTH numerator AND denominator (Item 5!)
+    matured_dates = sorted({r["target_date"] for r in eligible_rows if r["verify_status"] != "pending"})
+    all_cohort_dates = matured_dates if matured_dates else sorted({r["target_date"] for r in eligible_rows})
+    allowed_dates = set(all_cohort_dates[-int(window_days):]) if (window_days and int(window_days) > 0 and all_cohort_dates) else None
+
+    excluded_counts = {
+        "late_forecast": 0, "research_backfill": 0, "expired_target": 0,
+        "pre_freeze_unconfirmed": 0, "pre_model_available": 0, "invalid_clock": 0, "audited_table": 0,
+    }
+    for r, reason in excluded_rows:
+        if allowed_dates is not None and r["target_date"] not in allowed_dates:
+            continue
+        k_ex = reason if reason in excluded_counts else "invalid_clock"
+        excluded_counts[k_ex] += 1
+
+    win_eligible = [r for r in eligible_rows if (allowed_dates is None or r["target_date"] in allowed_dates)]
+    win_events = [
+        ev for ev in cohort_events
+        if allowed_dates is None or str(ev.get("target_date") or ev.get("event_date") or "") in allowed_dates
+    ]
+
+    # Compute exact window-matched coverage_summary (all 7 required metrics!)
+    win_frozen_n = len(win_eligible)
+    win_verified_n = sum(1 for r in win_eligible if r["verify_status"] == "verified")
+    win_susp_n = sum(1 for r in win_eligible if r["verify_status"] == "unobservable_suspended")
+    win_corp_n = sum(1 for r in win_eligible if r["verify_status"] == "unobservable_corporate_action")
+    win_retry_n = sum(1 for r in win_eligible if r["verify_status"] == "missing_data_retry")
+    win_matured_verifiable = win_verified_n + win_retry_n
+    win_excl_total = sum(excluded_counts.values())
+
+    ev_failed_data = sum(1 for ev in win_events if ev.get("outcome") in ("failed_missing_data", "stale_data", "basis_mismatch", "demo_rejected", "source_error"))
+    ev_failed_model = sum(1 for ev in win_events if ev.get("outcome") in ("failed_missing_model", "model_inactive"))
+    ev_failed_write = sum(1 for ev in win_events if ev.get("outcome") == "failed_write_error" or int(ev.get("write_failed_count") or 0) > 0)
+    ev_frozen_events = sum(1 for ev in win_events if ev.get("outcome") in ("frozen", "reused"))
+    if win_events:
+        expected_ev = len(win_events)
+        frozen_ev = ev_frozen_events
+    else:
+        # When no scheduler event rows exist (e.g. direct unit-test DB inserts), count distinct forecast events
+        distinct_ev_keys = {(r["code"], r["info_cutoff"], r["target_date"]) for r in win_eligible}
+        frozen_ev = len(distinct_ev_keys)
+        expected_ev = frozen_ev + ev_failed_data + ev_failed_model + ev_failed_write
+
+    coverage_summary = {
+        "cohort": norm_cohort,
+        "window_days": window_days,
+        "window_date_range": ([min(allowed_dates), max(allowed_dates)] if allowed_dates else ([all_cohort_dates[0], all_cohort_dates[-1]] if all_cohort_dates else [])),
+        "expected_events": expected_ev,
+        "frozen_events": frozen_ev,
+        "failed_missing_data": ev_failed_data,
+        "failed_missing_model": ev_failed_model,
+        "failed_write_error": ev_failed_write,
+        "matured_verifiable": win_matured_verifiable,
+        "verified_success": win_verified_n,
+        "suspended_count": win_susp_n,
+        "corporate_action_count": win_corp_n,
+        "missing_data_retry_count": win_retry_n,
+        "excluded_late_or_backfill": win_excl_total,
+        "freeze_rate_pct": round(100.0 * frozen_ev / expected_ev, 2) if expected_ev > 0 else None,
+        "verification_coverage_pct": round(100.0 * win_verified_n / win_matured_verifiable, 2) if win_matured_verifiable > 0 else None,
+    }
+
+    if not win_eligible:
         return {
             "protocol_version": FORWARD_PROTOCOL_VERSION,
+            "cohort": norm_cohort,
+            "cohorts_summary": cohorts_summary,
+            "coverage_summary": coverage_summary,
             "rows": [],
             "excluded_counts": excluded_counts,
             "window_days": window_days,
@@ -1763,37 +2365,34 @@ def get_daily_model_leaderboard(
             "dependency_check": dep_check,
         }
 
-    verified_dates = sorted({r["target_date"] for r in eligible_rows if r["verify_status"] == "verified"})
-    allowed_dates = set(verified_dates[-int(window_days):]) if (window_days and int(window_days) > 0) else None
-
     # Pair strictly on identical (code, info_cutoff, horizon, target_date, model_version, feature_mode)!
     base_map: dict[tuple, dict] = {}
-    for r in eligible_rows:
+    for r in win_eligible:
         if r["model_name"] == "naive_persistence" and r["verify_status"] == "verified":
-            if allowed_dates is not None and r["target_date"] not in allowed_dates:
-                continue
             k = (r["code"], r["info_cutoff"], r["horizon"], r["target_date"], r["model_version"], r.get("feature_mode") or "full_18f")
             base_map[k] = r
 
-    # P1-7: Separate groups strictly by (horizon, model_name, model_version, feature_mode)!
+    # Separate groups strictly by (horizon, model_name, model_version, feature_mode) within the EXACT SAME window!
     grouped: dict[tuple[str, str, str, str], list[dict]] = {}
-    for r in eligible_rows:
+    for r in win_eligible:
         fm = str(r.get("feature_mode") or "full_18f")
         grouped.setdefault((r["horizon"], r["model_name"], r["model_version"], fm), []).append(r)
 
     out_rows: list[dict[str, Any]] = []
     for (h_key, m_name, m_ver, f_mode), items in sorted(grouped.items()):
+        # Both numerator AND denominator come strictly from `items` (already filtered to `allowed_dates`!)
         tot_frozen = len(items)
-        unobs_n = sum(1 for x in items if x["verify_status"] == "unobservable_suspended")
+        susp_n = sum(1 for x in items if x["verify_status"] == "unobservable_suspended")
+        corp_n = sum(1 for x in items if x["verify_status"] == "unobservable_corporate_action")
+        unobs_n = susp_n + corp_n
         retry_n = sum(1 for x in items if x["verify_status"] == "missing_data_retry")
-        ver_items = [
-            x for x in items
-            if x["verify_status"] == "verified" and (allowed_dates is None or x["target_date"] in allowed_dates)
-        ]
+        ver_items = [x for x in items if x["verify_status"] == "verified"]
         ver_n = len(ver_items)
         distinct_days = len({x["target_date"] for x in ver_items})
+        matured_verifiable = ver_n + retry_n
         matured_total = ver_n + unobs_n + retry_n
         pred_cov_pct = round(100.0 * ver_n / matured_total, 2) if matured_total > 0 else None
+        verifiable_cov_pct = round(100.0 * ver_n / matured_verifiable, 2) if matured_verifiable > 0 else None
 
         paired = []
         for x in ver_items:
@@ -1830,9 +2429,39 @@ def get_daily_model_leaderboard(
             rel_050 = round(sum(1 for r in rels if r <= 0.0050) / len(rels), 4) if rels else None
             rel_100 = round(sum(1 for r in rels if r <= 0.0100) / len(rels), 4) if rels else None
             rel_200 = round(sum(1 for r in rels if r <= 0.0200) / len(rels), 4) if rels else None
+
+            # Item 4: Paired fixed conformal baseline vs online rolling conformal comparison!
+            f_widths = [
+                (float(x["fixed_high80"]) - float(x["fixed_low80"]))
+                if (x.get("fixed_high80") is not None and x.get("fixed_low80") is not None)
+                else (float(x["pred_high80"]) - float(x["pred_low80"]))
+                for x in ver_items
+            ]
+            f_in80s = [int(x["fixed_in_80"] if x.get("fixed_in_80") is not None else (x["in_80"] or 0)) for x in ver_items]
+            f_iss = [
+                float(x["fixed_interval_score_80"] if x.get("fixed_interval_score_80") is not None else x["interval_score_80"])
+                for x in ver_items
+                if (x.get("fixed_interval_score_80") is not None or x.get("interval_score_80") is not None)
+            ]
+            fixed_cov80 = round(sum(f_in80s) / ver_n, 4)
+            fixed_mean_w80 = round(sum(f_widths) / ver_n, 4)
+            fixed_is80 = round(sum(f_iss) / len(f_iss), 4) if f_iss else None
+
+            roll_items = [x for x in ver_items if x.get("band_method") == "online_causal_rolling_conformal"]
+            rolling_n = len(roll_items)
+            if rolling_n > 0:
+                rolling_cov80 = round(sum(int(x["in_80"] or 0) for x in roll_items) / rolling_n, 4)
+                rolling_mean_w80 = round(sum(float(x["pred_high80"]) - float(x["pred_low80"]) for x in roll_items) / rolling_n, 4)
+                r_iss = [float(x["interval_score_80"]) for x in roll_items if x.get("interval_score_80") is not None]
+                rolling_is80 = round(sum(r_iss) / len(r_iss), 4) if r_iss else None
+            else:
+                rolling_cov80 = rolling_mean_w80 = rolling_is80 = None
         else:
             mae = rmse = p90_e = p95_e = cov80 = cov90 = mean_w80 = is80 = dir_acc = None
             hit_1c = hit_3c = hit_5c = hit_10c = rel_025 = rel_050 = rel_100 = rel_200 = None
+            fixed_cov80 = fixed_mean_w80 = fixed_is80 = None
+            rolling_n = 0
+            rolling_cov80 = rolling_mean_w80 = rolling_is80 = None
 
         skill = None
         skill_ci95 = None
@@ -1847,7 +2476,6 @@ def get_daily_model_leaderboard(
                     skill = round(1.0 - sum_m / sum_b, 5)
                 day_totals = [(sum(a for a, _ in vs), sum(b for _, b in vs)) for vs in paired_days_map.values()]
                 skill_ci95 = _day_block_ci_paired(day_totals)
-            # P1-7: 20 trading days = preliminary watch; >= 30 paired trading days for formal candidate evaluation!
             if paired_days < 20:
                 lifecycle = "insufficient_days"
             elif paired_days < 30:
@@ -1867,10 +2495,14 @@ def get_daily_model_leaderboard(
             "feature_mode": f_mode,
             "band_methods": band_methods,
             "total_frozen": tot_frozen,
+            "matured_verifiable": matured_verifiable,
             "verified_n": ver_n,
             "unobservable_n": unobs_n,
+            "suspended_n": susp_n,
+            "corporate_action_n": corp_n,
             "missing_retry_n": retry_n,
             "prediction_coverage_pct": pred_cov_pct,
+            "verifiable_coverage_pct": verifiable_cov_pct,
             "distinct_days": distinct_days,
             "paired_n": paired_n,
             "paired_days": paired_days,
@@ -1891,6 +2523,13 @@ def get_daily_model_leaderboard(
             "cov90": cov90,
             "mean_width80": mean_w80,
             "interval_score_80": is80,
+            "fixed_cov80": fixed_cov80,
+            "fixed_mean_width80": fixed_mean_w80,
+            "fixed_interval_score_80": fixed_is80,
+            "rolling_n": rolling_n,
+            "rolling_cov80": rolling_cov80,
+            "rolling_mean_width80": rolling_mean_w80,
+            "rolling_interval_score_80": rolling_is80,
             "skill": skill,
             "skill_95ci_day_block": skill_ci95,
             "lifecycle": lifecycle,
@@ -1898,7 +2537,7 @@ def get_daily_model_leaderboard(
 
     breakdowns: dict[str, dict[str, dict]] = {}
     dims = [breakdown_by] if breakdown_by in ("price_tier", "vol_bucket", "market_regime", "sector") else ["price_tier", "vol_bucket", "market_regime", "sector"]
-    ver_all = [x for x in eligible_rows if x["verify_status"] == "verified" and (allowed_dates is None or x["target_date"] in allowed_dates)]
+    ver_all = [x for x in win_eligible if x["verify_status"] == "verified"]
     for dim in dims:
         buckets: dict[str, list[dict]] = {}
         for x in ver_all:
@@ -1917,6 +2556,9 @@ def get_daily_model_leaderboard(
 
     return {
         "protocol_version": FORWARD_PROTOCOL_VERSION,
+        "cohort": norm_cohort,
+        "cohorts_summary": cohorts_summary,
+        "coverage_summary": coverage_summary,
         "rows": out_rows,
         "excluded_counts": excluded_counts,
         "window_days": window_days,
@@ -1926,7 +2568,7 @@ def get_daily_model_leaderboard(
         "bundle": bundle_stat,
         "dependency_check": dep_check,
         "evaluation_note": (
-            "严格执行2027前向协议：按特征模式(full_18f/degraded_17f)独立分组并同口径配对现价基准；"
-            "迟到记录、历史回填与过期目标自动排除；20交易日仅作初步观察，≥30独立配对交易日才允许候选评价，绝不自动改写正式策略。"
+            "严格执行2027前向协议：独立区分2027正式前向研究与2026历史复核；窗口内分子分母同时间范围；"
+            "固定共形基线与在线滚动共形并列对比；迟到、15:05前未确认与历史回填自动排除；≥30独立配对交易日才允许候选评价。"
         ),
     }

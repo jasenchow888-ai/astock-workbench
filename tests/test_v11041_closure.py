@@ -231,11 +231,17 @@ class TestV11041DeepClosure(unittest.TestCase):
         )
         self.assertGreaterEqual(v_ok["verified"], 2)
 
-        # Simulate suspension on 2026-12-30: bar jumps directly to 2026-12-31!
-        bars_skip_30 = bars_29 + [{
-            "date": "2026-12-31", "open": 10.8, "high": 11.0, "low": 10.6, "close": 10.9,
-            "volume": 60000, "confirmed_close": True,
-        }]
+        # Simulate confirmed suspension on 2026-12-30 with explicit suspension placeholder (v1.10.4.3 Item 3)!
+        bars_skip_30 = bars_29 + [
+            {
+                "date": "2026-12-30", "open": 10.8, "high": 10.8, "low": 10.8, "close": 10.8,
+                "volume": 0, "suspended": True, "confirmed_close": True,
+            },
+            {
+                "date": "2026-12-31", "open": 10.8, "high": 11.0, "low": 10.6, "close": 10.9,
+                "volume": 60000, "confirmed_close": True,
+            },
+        ]
         v_susp = mi.verify_matured_predictions(
             "600702", bars_skip_30, now_bj=dt.datetime(2026, 12, 31, 15, 10, tzinfo=md.BJ_TZ)
         )
