@@ -1,8 +1,12 @@
-"""Automated background scheduler for v1.9.0 V0/V1/V2 generation, 10-node verification,
-real minute archiving, and incremental feature store updates (Sections 1, 4, 5).
+"""Automated background scheduler for v1.9.0~v1.10.4.1:
+- V0/V1/V2 daily trajectory generation & 10-node verification
+- Real minute archiving + 1/3/5/15/30/60m rolling forecast generation & verification
+- Daily T+1/T+2/T+3 parallel model prediction (auto-freeze) & automatic maturation verification
+  (including historical pending predictions for stocks that have been sold or un-starred!)
+- Post-close incremental feature store updates (decoupled from holdings/watchlist count)
 
 Runs in its own isolated low-priority thread so it NEVER blocks holding risk patrol.
-All operations are idempotent across restarts and brief disconnects.
+All operations are idempotent across restarts and brief disconnects, and NEVER swallow errors silently.
 """
 
 import datetime as dt
@@ -15,7 +19,7 @@ from . import (
     ledger,
     market_data as md,
     minute_archive,
-    operations,
+    model_inference,
     rolling_forecast,
     trajectory_engine as traj_mod,
 )
@@ -24,19 +28,27 @@ from .model_config import ROLLING_CONFIG, VERIFICATION_NODES
 _SCHED_THREAD = None
 _SCHED_STOP = threading.Event()
 _ACTIVE_VIEW_CODES: list[str] = []
+_RESEARCH_MINUTE_CANDIDATES: list[str] = []
 _SCHED_STATE = {
     "running": False,
+    "state_label": "idle",
     "heartbeat": None,
     "last_run": None,
+    "last_success_at": None,
+    "next_run_at": None,
     "last_summary": "待机",
     "last_error": "",
+    "last_error_at": "",
     "cycles": 0,
     "queue_status": {},
+    "pending_count": 0,
+    "verified_count": 0,
+    "unobservable_count": 0,
 }
 
 
 def register_active_view_code(code: str) -> None:
-    """Chapter 3.2 & GPT Section 3: Register any searched/viewed stock for temporary minute tracking within capacity."""
+    """Chapter 3.2: Register searched/viewed stock for temporary minute tracking within capacity."""
     c = str(code or "").strip().zfill(6)
     if len(c) == 6 and c.isdigit():
         if c in _ACTIVE_VIEW_CODES:
@@ -45,15 +57,43 @@ def register_active_view_code(code: str) -> None:
         del _ACTIVE_VIEW_CODES[5:]
 
 
+def register_research_minute_candidates(codes: list[str]) -> dict:
+    """§6.11-6.12: Enqueue pre-screened V1-research candidates into the minute observation queue.
+    Strictly prioritized BELOW real open holdings, focus watchlist, and active user-viewed stocks.
+    """
+    global _RESEARCH_MINUTE_CANDIDATES
+    cleaned = []
+    for raw in codes or []:
+        c = str(raw or "").strip().zfill(6)
+        if len(c) == 6 and c.isdigit() and c not in cleaned:
+            cleaned.append(c)
+    # Merge preserving newest pre-screened candidates first, bounded to 40
+    merged = list(dict.fromkeys(cleaned + _RESEARCH_MINUTE_CANDIDATES))[:40]
+    _RESEARCH_MINUTE_CANDIDATES = merged
+    return {"queued_research_candidates": len(_RESEARCH_MINUTE_CANDIDATES), "codes": list(_RESEARCH_MINUTE_CANDIDATES[:20])}
+
+
+def get_research_minute_candidates() -> list[str]:
+    return list(_RESEARCH_MINUTE_CANDIDATES)
+
+
 def get_scheduler_status(*, with_stats=True) -> dict:
     status = dict(_SCHED_STATE)
     if with_stats:
-        status.update(feature_store=feature_store.store_stats(), minute_archive=minute_archive.archive_stats())
+        vc = model_inference.get_verification_counts()
+        status["pending_count"] = vc.get("pending", 0)
+        status["verified_count"] = vc.get("verified", 0)
+        status["unobservable_count"] = vc.get("unobservable", 0)
+        status.update(
+            feature_store=feature_store.store_stats(),
+            minute_archive=minute_archive.archive_stats(),
+            daily_model_counts=vc,
+        )
     return status
 
 
 def collect_target_codes(trade_date: str, max_codes: int | None = None) -> list[str]:
-    """Priority order: real open holdings -> focus watchlist -> active user-viewed stock -> dynamic candidates."""
+    """Priority order: real open holdings -> focus watchlist -> active viewed -> dynamic events + pre-screened research candidates."""
     cap = int(ROLLING_CONFIG["minute_capacity_limit"] if max_codes is None else max_codes)
     holdings: list[str] = []
     stars: list[str] = []
@@ -61,10 +101,14 @@ def collect_target_codes(trade_date: str, max_codes: int | None = None) -> list[
     try:
         holdings = [str(t.get("code") or "") for t in db.list_trades("open", "real")]
         stars = [str(w.get("code") or "") for w in db.list_watchlist() if w.get("status") == "focus"]
-        dynamics = [str(ev.get("code") or "") for ev in db.list_opportunity_events(trade_date)]
-    except Exception:
-        pass
+        ev_codes = [str(ev.get("code") or "") for ev in db.list_opportunity_events(trade_date)]
+        # Pre-screened research candidates sit strictly behind holdings/stars/viewed/confirmed dynamic events!
+        dynamics = list(dict.fromkeys(ev_codes + list(_RESEARCH_MINUTE_CANDIDATES)))
+    except Exception as exc:
+        _log_sched_error("collect_targets", "", exc, md.now_beijing())
     q = minute_archive.prioritize_minute_targets(holdings, stars, list(_ACTIVE_VIEW_CODES), dynamics, capacity=cap)
+    q["research_waiting_count"] = sum(1 for c in q.get("queued_codes", []) if c in _RESEARCH_MINUTE_CANDIDATES)
+    q["research_active_count"] = sum(1 for c in q.get("active_codes", []) if c in _RESEARCH_MINUTE_CANDIDATES)
     _SCHED_STATE["queue_status"] = q
     return q["active_codes"]
 
@@ -91,17 +135,46 @@ def _past_nodes(now_bj: dt.datetime) -> list[str]:
 
 
 def _log_sched_error(source: str, code: str, err: Exception | str, now_bj: dt.datetime) -> None:
-    msg = f"{code}: {err}" if code else str(err)
+    msg = f"{source}({code}): {err}" if code else f"{source}: {err}"
     _SCHED_STATE["last_error"] = msg
+    _SCHED_STATE["last_error_at"] = now_bj.isoformat(timespec="seconds")
     errs = _SCHED_STATE.setdefault("m1_errors", [])
     errs.append({"at": now_bj.isoformat(timespec="seconds"), "source": source, "code": code, "error": str(err)})
     if len(errs) > 30:
         del errs[:-30]
     try:
         from .operations import event as op_event
-        op_event(source, "SCHEDULER_ERROR", code or None, str(err)[:160], at=now_bj)
+        # Valid job ("forecast") & valid reason ("FAILED") matching operations.event signature!
+        op_event("forecast", "FAILED", code or "", at=now_bj, correlation=msg[:160])
     except Exception:
         pass
+
+
+def _verify_all_pending_daily_models(now_bj: dt.datetime, actions: dict, extra_codes: list[str] | None = None) -> None:
+    """§3.6 & §3.9: Verify ALL pending daily model forecasts (including sold or un-starred stocks!),
+    strictly using confirmed closed daily bars (never unclosed intraday bars).
+    """
+    pending_codes = set(model_inference.list_pending_codes())
+    if extra_codes:
+        pending_codes.update(extra_codes)
+    for c in sorted(pending_codes):
+        db.yield_if_patrol_active(max_wait=0.02)
+        try:
+            bars, is_demo = md.load_stock_bars(c, limit=120)
+            if is_demo or not bars:
+                continue
+            ver = model_inference.verify_matured_predictions(c, bars, now_bj=now_bj)
+            actions["daily_model_verified"] += int(ver.get("verified", 0)) + int(ver.get("legacy_verified", 0))
+            actions["daily_model_unobservable"] += int(ver.get("unobservable", 0))
+        except Exception as exc:
+            _log_sched_error("daily_model_verify", c, exc, now_bj)
+
+
+def _refresh_verification_counts() -> None:
+    vc = model_inference.get_verification_counts()
+    _SCHED_STATE["pending_count"] = vc.get("pending", 0)
+    _SCHED_STATE["verified_count"] = vc.get("verified", 0)
+    _SCHED_STATE["unobservable_count"] = vc.get("unobservable", 0)
 
 
 def _maybe_trigger_postclose_feature_store(
@@ -168,7 +241,7 @@ def _maybe_trigger_postclose_feature_store(
 
 
 def sync_rolling_minutes(code, day, now, clock, fetcher, *, suspended=False):
-    """Archive and score on the scheduler thread without depending on daily OHLC."""
+    """Archive real 1m bars and generate/verify 1/3/5/15/30/60m rolling forecasts on the scheduler thread."""
     captured = clock()
     minute_archive.record_monitor_window(
         code, day, min("15:00", max("09:31", captured.strftime("%H:%M"))),
@@ -199,7 +272,13 @@ def sync_rolling_minutes(code, day, now, clock, fetcher, *, suspended=False):
         )["verified"]
         if (9, 31) <= (captured.hour, captured.minute) < (15, 0):
             actions["rolling_generated"] = len(rolling_forecast.generate_rolling_forecasts(
-                code, day, stored, now_bj=clock(), families=tuple(rolling_forecast.rolling_models.MODELS), clock_fn=clock,
+                code,
+                day,
+                stored,
+                now_bj=clock(),
+                horizons=rolling_forecast.HORIZONS_EXTENDED,
+                families=tuple(rolling_forecast.rolling_models.MODELS),
+                clock_fn=clock,
             ))
     return actions
 
@@ -214,7 +293,9 @@ def run_forecast_cycle(
     sync_feature_store: bool = False,
     fs_retry_backoff_sec: float = 120.0,
 ) -> dict:
-    """Execute one idempotent automation tick for V0/V1/V2, 10-node checks, minute archive, and post-close feature store."""
+    """Execute one idempotent automation tick for V0/V1/V2, 10-node checks, 1/3/5/15/30/60m rolling forecasts,
+    daily T+1/T+2/T+3 parallel model freeze & verification (without browser!), minute archive, and post-close feature store.
+    """
     clock = md.now_beijing if now_bj is None else lambda: now_bj
     now_bj = clock()
     today = str(now_bj.date())
@@ -222,25 +303,45 @@ def run_forecast_cycle(
     now_str = now_bj.isoformat(timespec="seconds")
     _SCHED_STATE["heartbeat"] = now_str
     _SCHED_STATE["cycles"] += 1
+    _SCHED_STATE["last_error"] = ""
 
-    # Non-trading days or lunch break: cleanly idle without fake errors
+    actions = {
+        "v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0,
+        "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0,
+        "rolling_generated": 0, "rolling_verified": 0,
+        "daily_model_generated": 0, "daily_model_verified": 0, "daily_model_unobservable": 0,
+    }
+
+    # Even on non-trading days or lunch breaks, verify any past-matured daily model predictions cleanly!
+    _verify_all_pending_daily_models(now_bj, actions)
+
     if not ledger.trading(today):
-        _SCHED_STATE["last_summary"] = f"{today} 非交易日，自动推演休眠"
-        return {"ok": True, "skipped": "non_trading_day", "trade_date": today}
+        _refresh_verification_counts()
+        _SCHED_STATE["state_label"] = "idle_closed"
+        _SCHED_STATE["last_run"] = now_str
+        _SCHED_STATE["last_success_at"] = now_str
+        _SCHED_STATE["last_actions"] = dict(actions)
+        _SCHED_STATE["last_summary"] = f"{today} 非交易日，自动推演休眠（已核验到期日线预测 {actions['daily_model_verified']} 条）"
+        return {"ok": True, "skipped": "non_trading_day", "trade_date": today, "actions": actions}
     if (11, 36) <= hhmm < (12, 58):
+        _refresh_verification_counts()
+        _SCHED_STATE["state_label"] = "idle_lunch"
+        _SCHED_STATE["last_run"] = now_str
+        _SCHED_STATE["last_success_at"] = now_str
+        _SCHED_STATE["last_actions"] = dict(actions)
         _SCHED_STATE["last_summary"] = "午间休市，推演与核验待机"
-        return {"ok": True, "skipped": "lunch_break", "trade_date": today}
+        return {"ok": True, "skipped": "lunch_break", "trade_date": today, "actions": actions}
 
     idx_bars: list[dict] = []
     try:
         ib, idx_demo = md.load_index_bars()
         if not idx_demo:
             idx_bars = ib
-    except Exception:
+    except Exception as exc:
+        _log_sched_error("index_bars", "sh000001", exc, now_bj)
         idx_bars = []
     fmap = md.load_fundamentals_map() or {}
     umap = md.load_universe_map() or {}
-    actions = {"v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0, "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0, "rolling_generated": 0, "rolling_verified": 0}
 
     # P0-5: Post-close automatic incremental feature-store update runs EVEN IF holdings & watchlist are empty!
     _maybe_trigger_postclose_feature_store(
@@ -251,12 +352,15 @@ def run_forecast_cycle(
 
     codes = codes_override if codes_override is not None else collect_target_codes(today)
     if not codes:
+        _refresh_verification_counts()
+        _SCHED_STATE["state_label"] = "healthy" if not _SCHED_STATE.get("last_error") else "degraded"
         _SCHED_STATE["last_actions"] = dict(actions)
         _SCHED_STATE["last_run"] = now_str
+        _SCHED_STATE["last_success_at"] = now_str
         _SCHED_STATE["last_summary"] = (
             "无持仓或重点跟踪股票（已触发收盘特征库增量更新）"
             if actions["feature_store_auto"]
-            else "无持仓或重点跟踪股票"
+            else f"无持仓或重点跟踪股票（已核验历史到期预测 {actions['daily_model_verified']} 条）"
         )
         return {"ok": True, "skipped": "no_targets", "trade_date": today, "actions": actions}
 
@@ -267,7 +371,6 @@ def run_forecast_cycle(
         mkt = {"level": "unknown"}
     mkt_level = str((mkt or {}).get("level") or "unknown")
 
-    # Fetch live quotes once for all targets if intraday
     quotes: dict[str, dict] = {}
     if quotes_override is not None:
         quotes = quotes_override
@@ -289,7 +392,6 @@ def run_forecast_cycle(
             return feature_store.sim_mod.build_historical_samples({code: bars}, as_of_day, max_per_stock=30)
         return []
 
-
     fetcher = minutes_fetcher or (
         lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
     )
@@ -304,12 +406,34 @@ def run_forecast_cycle(
             except Exception as exc:
                 _log_sched_error("forecast_m1", code, exc, now_bj)
         bars, is_demo_bars = md.load_stock_bars(code, limit=200)
-        if is_demo_bars or len(bars) < 66:
+        if is_demo_bars or len(bars) < 62:
             continue
         sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
         stock_name = (umap.get(code) or {}).get("name") or code
+
+        # 0) §3.1-3.5: Automatic Daily T+1/T+2/T+3 Model Freeze & Verification (works without browser!)
+        # Idempotent via UNIQUE(code, info_cutoff, horizon, target_date, model_name, model_version)
+        try:
+            dm_res = model_inference.predict_parallel_t1_t3(
+                code,
+                bars,
+                index_bars=idx_bars or None,
+                sector=sector,
+                now_bj=now_bj,
+                persist_frozen=True,
+            )
+            if dm_res.get("ok"):
+                actions["daily_model_generated"] += sum(len(h.get("models") or {}) for h in (dm_res.get("horizons") or {}).values())
+                if dm_res.get("runtime_errors"):
+                    _log_sched_error("daily_model_predict", code, "; ".join(dm_res["runtime_errors"]), now_bj)
+            else:
+                _log_sched_error("daily_model_predict", code, dm_res.get("reason", "unknown"), now_bj)
+        except Exception as exc:
+            _log_sched_error("daily_model_predict", code, exc, now_bj)
+
+        if len(bars) < 66:
+            continue
         versions = traj_mod.get_versions(code, today)
-        q = quotes.get(code) or {}
         q_live = bool(q.get("is_live")) and not bool(q.get("is_demo"))
         q_fresh = False
         if q_live:
@@ -394,10 +518,7 @@ def run_forecast_cycle(
                 if res:
                     actions["node_checks"] += 1
 
-        # Daily trajectories have separate requirements. Minute collection does not
-        # wait for daily history or a frozen V0/V1/V2.
         if (9, 31) <= hhmm <= (15, 20):
-            # Backfill any missed past nodes from verified complete local minute_bars
             if versions:
                 stored_m1 = {b["time"]: b for b in minute_archive.get_bars(code, today, "minute_ohlc") if b["complete"]}
                 for past_node in _past_nodes(now_bj):
@@ -427,11 +548,16 @@ def run_forecast_cycle(
                     except Exception as exc:
                         _log_sched_error("forecast_daily_eval", code, exc, now_bj)
 
+    _refresh_verification_counts()
+    _SCHED_STATE["state_label"] = "degraded" if _SCHED_STATE.get("last_error") else "healthy"
     _SCHED_STATE["last_actions"] = dict(actions)
     _SCHED_STATE["last_run"] = now_str
+    _SCHED_STATE["last_success_at"] = now_str
     _SCHED_STATE["last_summary"] = (
         f"{today} 目标 {len(codes)} 股：V0+{actions['v0']} V1+{actions['v1']} V2+{actions['v2']} "
-        f"节点+{actions['node_checks']}(补录{actions['m1_backfilled']}) 分钟+{actions['m1_archived']}"
+        f"节点+{actions['node_checks']}(补录{actions['m1_backfilled']}) 分钟+{actions['m1_archived']} "
+        f"滚动(1~60m)+{actions['rolling_generated']}/核{actions['rolling_verified']} "
+        f"日线模型+{actions['daily_model_generated']}/核{actions['daily_model_verified']}"
     )
     return {"ok": True, "trade_date": today, "targets": len(codes), "actions": actions}
 
@@ -448,9 +574,13 @@ def start_forecast_scheduler(poll_sec: float = 45.0):
             try:
                 run_forecast_cycle()
             except Exception as exc:
-                _SCHED_STATE["last_error"] = str(exc)
+                _log_sched_error("scheduler_loop", "", exc, md.now_beijing())
+                _SCHED_STATE["state_label"] = "degraded"
+            nxt = md.now_beijing() + dt.timedelta(seconds=poll_sec)
+            _SCHED_STATE["next_run_at"] = nxt.isoformat(timespec="seconds")
             _SCHED_STOP.wait(poll_sec)
         _SCHED_STATE["running"] = False
+        _SCHED_STATE["state_label"] = "paused"
 
     _SCHED_THREAD = threading.Thread(target=_loop, name="v19-forecast-scheduler", daemon=True)
     _SCHED_THREAD.start()
@@ -462,3 +592,4 @@ def stop_forecast_scheduler():
     if t is not None and t.is_alive() and t is not threading.current_thread():
         t.join(timeout=2.0)
     _SCHED_STATE["running"] = False
+    _SCHED_STATE["state_label"] = "paused"

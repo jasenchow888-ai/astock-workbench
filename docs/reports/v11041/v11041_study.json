@@ -1,0 +1,3508 @@
+{
+  "version": "v1.10.4.1",
+  "generated_at": "2027-01-01 07:30:37",
+  "elapsed_sec": 182.6,
+  "panel_meta": {
+    "cohort_id": "cn-mainboard-expanded-leakfree-v11041",
+    "panel_symbols": 471,
+    "panel_rows": 654019,
+    "date_range": [
+      "2020-12-31",
+      "2026-12-31"
+    ],
+    "data_sha256": "f49d06fd85381175ec008e4f736ebba9d0cbd92de46052c1daa4cade3bbbfe36"
+  },
+  "models_and_calibration": {
+    "splits": {
+      "train": "signal >= 2021-01-04 & target <= 2024-12-26",
+      "val": "signal >= 2025-01-02 & target <= 2025-09-25",
+      "cal": "signal >= 2025-10-09 & target <= 2025-12-26",
+      "review_2026": "signal >= 2026-01-05 & target <= 2026-12-31（复核测试，非首次未揭封）"
+    },
+    "vol_tercile_cutoffs_atr14_pct": [
+      0.027236,
+      0.04033
+    ],
+    "horizons_18f": {
+      "T+1_open": [
+        {
+          "model": "Persistence",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1095,
+          "rmse_yuan": 0.336,
+          "p90_err_yuan": 0.24,
+          "p95_err_yuan": 0.43,
+          "hit_1c": 0.2728,
+          "hit_3c": 0.4839,
+          "hit_5c": 0.6181,
+          "hit_10c": 0.7718,
+          "dir_acc": 0.3005,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7159,
+            "width80_yuan": 0.2067,
+            "width80_pct": 1.677,
+            "is80": 0.7052,
+            "cov90": 0.8626,
+            "width90_yuan": 0.3585,
+            "is90": 0.9765
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7703,
+            "width80_yuan": 0.2769,
+            "width80_pct": 2.053,
+            "is80": 0.6123,
+            "cov90": 0.889,
+            "width90_yuan": 0.4276,
+            "is90": 0.8155
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7975,
+            "width80_yuan": 0.3043,
+            "width80_pct": 2.262,
+            "is80": 0.6082,
+            "cov90": 0.8971,
+            "width90_yuan": 0.4463,
+            "is90": 0.8136
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.113,
+          "rmse_yuan": 0.3352,
+          "p90_err_yuan": 0.2466,
+          "p95_err_yuan": 0.4422,
+          "hit_1c": 0.2092,
+          "hit_3c": 0.4651,
+          "hit_5c": 0.601,
+          "hit_10c": 0.7618,
+          "dir_acc": 0.4392,
+          "skill": -0.03179,
+          "skill_95ci_day_block": [
+            -0.05285,
+            -0.01307
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7275,
+            "width80_yuan": 0.2169,
+            "width80_pct": 1.759,
+            "is80": 0.7056,
+            "cov90": 0.8658,
+            "width90_yuan": 0.3719,
+            "is90": 0.9711
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7843,
+            "width80_yuan": 0.2999,
+            "width80_pct": 2.223,
+            "is80": 0.6109,
+            "cov90": 0.8951,
+            "width90_yuan": 0.4523,
+            "is90": 0.8027
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.799,
+            "width80_yuan": 0.3169,
+            "width80_pct": 2.353,
+            "is80": 0.6093,
+            "cov90": 0.8981,
+            "width90_yuan": 0.4609,
+            "is90": 0.8038
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1065,
+          "rmse_yuan": 0.3251,
+          "p90_err_yuan": 0.2348,
+          "p95_err_yuan": 0.4175,
+          "hit_1c": 0.2523,
+          "hit_3c": 0.4871,
+          "hit_5c": 0.6198,
+          "hit_10c": 0.7741,
+          "dir_acc": 0.4174,
+          "skill": 0.0268,
+          "skill_95ci_day_block": [
+            0.0177,
+            0.03596
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7186,
+            "width80_yuan": 0.2006,
+            "width80_pct": 1.627,
+            "is80": 0.6751,
+            "cov90": 0.8613,
+            "width90_yuan": 0.3438,
+            "is90": 0.9313
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7714,
+            "width80_yuan": 0.2711,
+            "width80_pct": 2.011,
+            "is80": 0.5842,
+            "cov90": 0.8903,
+            "width90_yuan": 0.4168,
+            "is90": 0.7717
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7975,
+            "width80_yuan": 0.2962,
+            "width80_pct": 2.203,
+            "is80": 0.5806,
+            "cov90": 0.8976,
+            "width90_yuan": 0.4309,
+            "is90": 0.7721
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1074,
+          "rmse_yuan": 0.3261,
+          "p90_err_yuan": 0.2389,
+          "p95_err_yuan": 0.4237,
+          "hit_1c": 0.2623,
+          "hit_3c": 0.4883,
+          "hit_5c": 0.6181,
+          "hit_10c": 0.7721,
+          "dir_acc": 0.3833,
+          "skill": 0.0187,
+          "skill_95ci_day_block": [
+            0.0145,
+            0.023
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7175,
+            "width80_yuan": 0.2055,
+            "width80_pct": 1.667,
+            "is80": 0.6826,
+            "cov90": 0.8638,
+            "width90_yuan": 0.3551,
+            "is90": 0.9378
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7707,
+            "width80_yuan": 0.2753,
+            "width80_pct": 2.042,
+            "is80": 0.592,
+            "cov90": 0.8894,
+            "width90_yuan": 0.4233,
+            "is90": 0.7836
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7975,
+            "width80_yuan": 0.3019,
+            "width80_pct": 2.244,
+            "is80": 0.5883,
+            "cov90": 0.8973,
+            "width90_yuan": 0.4404,
+            "is90": 0.7825
+          }
+        }
+      ],
+      "T+1_close": [
+        {
+          "model": "Persistence",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.289,
+          "rmse_yuan": 0.7184,
+          "p90_err_yuan": 0.64,
+          "p95_err_yuan": 1.08,
+          "hit_1c": 0.0699,
+          "hit_3c": 0.1755,
+          "hit_5c": 0.2824,
+          "hit_10c": 0.4669,
+          "dir_acc": 0.0762,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7169,
+            "width80_yuan": 0.6225,
+            "width80_pct": 5.049,
+            "is80": 1.5966,
+            "cov90": 0.8472,
+            "width90_yuan": 0.9339,
+            "is90": 2.0969
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7736,
+            "width80_yuan": 0.8441,
+            "width80_pct": 6.266,
+            "is80": 1.3673,
+            "cov90": 0.8925,
+            "width90_yuan": 1.1914,
+            "is90": 1.6796
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.802,
+            "width80_yuan": 0.9132,
+            "width80_pct": 6.761,
+            "is80": 1.3642,
+            "cov90": 0.9023,
+            "width90_yuan": 1.2451,
+            "is90": 1.6777
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.2893,
+          "rmse_yuan": 0.7181,
+          "p90_err_yuan": 0.6377,
+          "p95_err_yuan": 1.0797,
+          "hit_1c": 0.0617,
+          "hit_3c": 0.1784,
+          "hit_5c": 0.2766,
+          "hit_10c": 0.4648,
+          "dir_acc": 0.4932,
+          "skill": -0.00122,
+          "skill_95ci_day_block": [
+            -0.00548,
+            0.0029
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7168,
+            "width80_yuan": 0.6252,
+            "width80_pct": 5.072,
+            "is80": 1.5927,
+            "cov90": 0.8465,
+            "width90_yuan": 0.933,
+            "is90": 2.0901
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7741,
+            "width80_yuan": 0.8468,
+            "width80_pct": 6.288,
+            "is80": 1.364,
+            "cov90": 0.8943,
+            "width90_yuan": 1.1965,
+            "is90": 1.6714
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.8018,
+            "width80_yuan": 0.9143,
+            "width80_pct": 6.771,
+            "is80": 1.3602,
+            "cov90": 0.9024,
+            "width90_yuan": 1.2412,
+            "is90": 1.6701
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.2875,
+          "rmse_yuan": 0.714,
+          "p90_err_yuan": 0.636,
+          "p95_err_yuan": 1.0781,
+          "hit_1c": 0.0639,
+          "hit_3c": 0.1814,
+          "hit_5c": 0.2814,
+          "hit_10c": 0.4672,
+          "dir_acc": 0.5082,
+          "skill": 0.00516,
+          "skill_95ci_day_block": [
+            -0.00177,
+            0.01292
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7215,
+            "width80_yuan": 0.626,
+            "width80_pct": 5.078,
+            "is80": 1.5843,
+            "cov90": 0.8488,
+            "width90_yuan": 0.9348,
+            "is90": 2.0806
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7828,
+            "width80_yuan": 0.8622,
+            "width80_pct": 6.402,
+            "is80": 1.367,
+            "cov90": 0.895,
+            "width90_yuan": 1.2102,
+            "is90": 1.6854
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.8028,
+            "width80_yuan": 0.9189,
+            "width80_pct": 6.796,
+            "is80": 1.367,
+            "cov90": 0.9024,
+            "width90_yuan": 1.2552,
+            "is90": 1.6849
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.2884,
+          "rmse_yuan": 0.7178,
+          "p90_err_yuan": 0.6375,
+          "p95_err_yuan": 1.079,
+          "hit_1c": 0.0628,
+          "hit_3c": 0.1804,
+          "hit_5c": 0.2799,
+          "hit_10c": 0.4665,
+          "dir_acc": 0.524,
+          "skill": 0.00196,
+          "skill_95ci_day_block": [
+            -0.00108,
+            0.00515
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7195,
+            "width80_yuan": 0.6248,
+            "width80_pct": 5.068,
+            "is80": 1.5935,
+            "cov90": 0.8482,
+            "width90_yuan": 0.9352,
+            "is90": 2.0959
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7769,
+            "width80_yuan": 0.8473,
+            "width80_pct": 6.29,
+            "is80": 1.3679,
+            "cov90": 0.894,
+            "width90_yuan": 1.1984,
+            "is90": 1.6829
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.8028,
+            "width80_yuan": 0.9133,
+            "width80_pct": 6.759,
+            "is80": 1.3658,
+            "cov90": 0.9023,
+            "width90_yuan": 1.2455,
+            "is90": 1.682
+          }
+        }
+      ],
+      "T+2_close": [
+        {
+          "model": "Persistence",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.4081,
+          "rmse_yuan": 1.0355,
+          "p90_err_yuan": 0.9,
+          "p95_err_yuan": 1.51,
+          "hit_1c": 0.0519,
+          "hit_3c": 0.1316,
+          "hit_5c": 0.2155,
+          "hit_10c": 0.3731,
+          "dir_acc": 0.0563,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7211,
+            "width80_yuan": 0.8885,
+            "width80_pct": 7.2,
+            "is80": 2.2691,
+            "cov90": 0.8478,
+            "width90_yuan": 1.3186,
+            "is90": 3.0076
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7825,
+            "width80_yuan": 1.23,
+            "width80_pct": 9.13,
+            "is80": 1.9677,
+            "cov90": 0.8949,
+            "width90_yuan": 1.7246,
+            "is90": 2.4403
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8009,
+            "width80_yuan": 1.3046,
+            "width80_pct": 9.672,
+            "is80": 1.9689,
+            "cov90": 0.9021,
+            "width90_yuan": 1.7927,
+            "is90": 2.445
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.4087,
+          "rmse_yuan": 1.0364,
+          "p90_err_yuan": 0.8986,
+          "p95_err_yuan": 1.5096,
+          "hit_1c": 0.0468,
+          "hit_3c": 0.1344,
+          "hit_5c": 0.2124,
+          "hit_10c": 0.3704,
+          "dir_acc": 0.5036,
+          "skill": -0.00139,
+          "skill_95ci_day_block": [
+            -0.00678,
+            0.00417
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7227,
+            "width80_yuan": 0.896,
+            "width80_pct": 7.262,
+            "is80": 2.2653,
+            "cov90": 0.8476,
+            "width90_yuan": 1.3257,
+            "is90": 2.9987
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.783,
+            "width80_yuan": 1.2394,
+            "width80_pct": 9.207,
+            "is80": 1.9678,
+            "cov90": 0.8939,
+            "width90_yuan": 1.7284,
+            "is90": 2.4379
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8005,
+            "width80_yuan": 1.3121,
+            "width80_pct": 9.734,
+            "is80": 1.969,
+            "cov90": 0.9018,
+            "width90_yuan": 1.7985,
+            "is90": 2.4415
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.406,
+          "rmse_yuan": 1.0339,
+          "p90_err_yuan": 0.8903,
+          "p95_err_yuan": 1.5125,
+          "hit_1c": 0.0473,
+          "hit_3c": 0.1346,
+          "hit_5c": 0.2146,
+          "hit_10c": 0.3743,
+          "dir_acc": 0.5337,
+          "skill": 0.0052,
+          "skill_95ci_day_block": [
+            -0.00149,
+            0.01177
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7291,
+            "width80_yuan": 0.8987,
+            "width80_pct": 7.285,
+            "is80": 2.249,
+            "cov90": 0.8529,
+            "width90_yuan": 1.3276,
+            "is90": 2.9797
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7905,
+            "width80_yuan": 1.2456,
+            "width80_pct": 9.249,
+            "is80": 1.9624,
+            "cov90": 0.8999,
+            "width90_yuan": 1.7487,
+            "is90": 2.4403
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.803,
+            "width80_yuan": 1.3005,
+            "width80_pct": 9.628,
+            "is80": 1.965,
+            "cov90": 0.9027,
+            "width90_yuan": 1.7896,
+            "is90": 2.4454
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.4061,
+          "rmse_yuan": 1.0322,
+          "p90_err_yuan": 0.8924,
+          "p95_err_yuan": 1.5063,
+          "hit_1c": 0.0475,
+          "hit_3c": 0.1344,
+          "hit_5c": 0.2145,
+          "hit_10c": 0.3743,
+          "dir_acc": 0.5248,
+          "skill": 0.00508,
+          "skill_95ci_day_block": [
+            -0.00206,
+            0.01203
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7248,
+            "width80_yuan": 0.8897,
+            "width80_pct": 7.211,
+            "is80": 2.2546,
+            "cov90": 0.8501,
+            "width90_yuan": 1.3175,
+            "is90": 2.9914
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7869,
+            "width80_yuan": 1.2351,
+            "width80_pct": 9.17,
+            "is80": 1.9616,
+            "cov90": 0.8967,
+            "width90_yuan": 1.7228,
+            "is90": 2.4378
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8022,
+            "width80_yuan": 1.2983,
+            "width80_pct": 9.617,
+            "is80": 1.9633,
+            "cov90": 0.9021,
+            "width90_yuan": 1.7815,
+            "is90": 2.4422
+          }
+        }
+      ],
+      "T+3_close": [
+        {
+          "model": "Persistence",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.5061,
+          "rmse_yuan": 1.2761,
+          "p90_err_yuan": 1.11,
+          "p95_err_yuan": 1.86,
+          "hit_1c": 0.0412,
+          "hit_3c": 0.1057,
+          "hit_5c": 0.1762,
+          "hit_10c": 0.3135,
+          "dir_acc": 0.0449,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7123,
+            "width80_yuan": 1.0769,
+            "width80_pct": 8.719,
+            "is80": 2.8026,
+            "cov90": 0.8486,
+            "width90_yuan": 1.6265,
+            "is90": 3.683
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7812,
+            "width80_yuan": 1.5141,
+            "width80_pct": 11.24,
+            "is80": 2.4198,
+            "cov90": 0.8922,
+            "width90_yuan": 2.1054,
+            "is90": 2.9981
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8011,
+            "width80_yuan": 1.62,
+            "width80_pct": 12.02,
+            "is80": 2.4248,
+            "cov90": 0.9009,
+            "width90_yuan": 2.2078,
+            "is90": 3.0078
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.5063,
+          "rmse_yuan": 1.2798,
+          "p90_err_yuan": 1.1077,
+          "p95_err_yuan": 1.8482,
+          "hit_1c": 0.0365,
+          "hit_3c": 0.1083,
+          "hit_5c": 0.1731,
+          "hit_10c": 0.313,
+          "dir_acc": 0.5167,
+          "skill": -0.00038,
+          "skill_95ci_day_block": [
+            -0.00588,
+            0.00519
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7139,
+            "width80_yuan": 1.0808,
+            "width80_pct": 8.753,
+            "is80": 2.801,
+            "cov90": 0.8463,
+            "width90_yuan": 1.6147,
+            "is90": 3.6939
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7839,
+            "width80_yuan": 1.5278,
+            "width80_pct": 11.359,
+            "is80": 2.4205,
+            "cov90": 0.8929,
+            "width90_yuan": 2.1135,
+            "is90": 3.0014
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8013,
+            "width80_yuan": 1.6205,
+            "width80_pct": 12.041,
+            "is80": 2.4258,
+            "cov90": 0.9013,
+            "width90_yuan": 2.2111,
+            "is90": 3.0114
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.502,
+          "rmse_yuan": 1.27,
+          "p90_err_yuan": 1.0998,
+          "p95_err_yuan": 1.8416,
+          "hit_1c": 0.0368,
+          "hit_3c": 0.1101,
+          "hit_5c": 0.1753,
+          "hit_10c": 0.3168,
+          "dir_acc": 0.5376,
+          "skill": 0.00824,
+          "skill_95ci_day_block": [
+            0.00082,
+            0.01549
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7194,
+            "width80_yuan": 1.0815,
+            "width80_pct": 8.76,
+            "is80": 2.7712,
+            "cov90": 0.8503,
+            "width90_yuan": 1.6134,
+            "is90": 3.6588
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7896,
+            "width80_yuan": 1.5297,
+            "width80_pct": 11.362,
+            "is80": 2.4066,
+            "cov90": 0.8956,
+            "width90_yuan": 2.1214,
+            "is90": 2.995
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8032,
+            "width80_yuan": 1.6062,
+            "width80_pct": 11.91,
+            "is80": 2.4133,
+            "cov90": 0.9018,
+            "width90_yuan": 2.1966,
+            "is90": 3.0056
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.5017,
+          "rmse_yuan": 1.2696,
+          "p90_err_yuan": 1.0998,
+          "p95_err_yuan": 1.8345,
+          "hit_1c": 0.0378,
+          "hit_3c": 0.1096,
+          "hit_5c": 0.1766,
+          "hit_10c": 0.3169,
+          "dir_acc": 0.5437,
+          "skill": 0.00881,
+          "skill_95ci_day_block": [
+            0.00127,
+            0.01594
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7207,
+            "width80_yuan": 1.0845,
+            "width80_pct": 8.784,
+            "is80": 2.7659,
+            "cov90": 0.8519,
+            "width90_yuan": 1.6209,
+            "is90": 3.646
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7876,
+            "width80_yuan": 1.525,
+            "width80_pct": 11.328,
+            "is80": 2.4064,
+            "cov90": 0.896,
+            "width90_yuan": 2.1286,
+            "is90": 2.9938
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.803,
+            "width80_yuan": 1.6071,
+            "width80_pct": 11.918,
+            "is80": 2.4142,
+            "cov90": 0.9014,
+            "width90_yuan": 2.2,
+            "is90": 3.0055
+          }
+        }
+      ]
+    },
+    "horizons_17f_degraded": {
+      "T+1_open": [
+        {
+          "model": "Persistence",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1095,
+          "rmse_yuan": 0.336,
+          "p90_err_yuan": 0.24,
+          "p95_err_yuan": 0.43,
+          "hit_1c": 0.2728,
+          "hit_3c": 0.4839,
+          "hit_5c": 0.6181,
+          "hit_10c": 0.7718,
+          "dir_acc": 0.3005,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7159,
+            "width80_yuan": 0.2067,
+            "width80_pct": 1.677,
+            "is80": 0.7052,
+            "cov90": 0.8626,
+            "width90_yuan": 0.3585,
+            "is90": 0.9765
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7703,
+            "width80_yuan": 0.2769,
+            "width80_pct": 2.053,
+            "is80": 0.6123,
+            "cov90": 0.889,
+            "width90_yuan": 0.4276,
+            "is90": 0.8155
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7975,
+            "width80_yuan": 0.3043,
+            "width80_pct": 2.262,
+            "is80": 0.6082,
+            "cov90": 0.8971,
+            "width90_yuan": 0.4463,
+            "is90": 0.8136
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1129,
+          "rmse_yuan": 0.3355,
+          "p90_err_yuan": 0.2465,
+          "p95_err_yuan": 0.4411,
+          "hit_1c": 0.2078,
+          "hit_3c": 0.4657,
+          "hit_5c": 0.6016,
+          "hit_10c": 0.762,
+          "dir_acc": 0.438,
+          "skill": -0.0316,
+          "skill_95ci_day_block": [
+            -0.05223,
+            -0.01253
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7261,
+            "width80_yuan": 0.2163,
+            "width80_pct": 1.754,
+            "is80": 0.706,
+            "cov90": 0.866,
+            "width90_yuan": 0.3724,
+            "is90": 0.9707
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7829,
+            "width80_yuan": 0.2988,
+            "width80_pct": 2.215,
+            "is80": 0.611,
+            "cov90": 0.8947,
+            "width90_yuan": 0.4505,
+            "is90": 0.8032
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7991,
+            "width80_yuan": 0.3165,
+            "width80_pct": 2.35,
+            "is80": 0.6093,
+            "cov90": 0.898,
+            "width90_yuan": 0.4602,
+            "is90": 0.8044
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1062,
+          "rmse_yuan": 0.3241,
+          "p90_err_yuan": 0.2333,
+          "p95_err_yuan": 0.4157,
+          "hit_1c": 0.2538,
+          "hit_3c": 0.4873,
+          "hit_5c": 0.6194,
+          "hit_10c": 0.7747,
+          "dir_acc": 0.4138,
+          "skill": 0.03004,
+          "skill_95ci_day_block": [
+            0.02132,
+            0.03938
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7197,
+            "width80_yuan": 0.2014,
+            "width80_pct": 1.634,
+            "is80": 0.6716,
+            "cov90": 0.8617,
+            "width90_yuan": 0.3446,
+            "is90": 0.925
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.772,
+            "width80_yuan": 0.2713,
+            "width80_pct": 2.012,
+            "is80": 0.5817,
+            "cov90": 0.8906,
+            "width90_yuan": 0.4165,
+            "is90": 0.7679
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7974,
+            "width80_yuan": 0.2962,
+            "width80_pct": 2.204,
+            "is80": 0.5783,
+            "cov90": 0.8972,
+            "width90_yuan": 0.4302,
+            "is90": 0.7685
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.1061,
+          "rmse_yuan": 0.3226,
+          "p90_err_yuan": 0.2334,
+          "p95_err_yuan": 0.4172,
+          "hit_1c": 0.2424,
+          "hit_3c": 0.4912,
+          "hit_5c": 0.6199,
+          "hit_10c": 0.7743,
+          "dir_acc": 0.4928,
+          "skill": 0.03071,
+          "skill_95ci_day_block": [
+            0.01999,
+            0.04123
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7197,
+            "width80_yuan": 0.2024,
+            "width80_pct": 1.642,
+            "is80": 0.6691,
+            "cov90": 0.862,
+            "width90_yuan": 0.3445,
+            "is90": 0.9205
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.774,
+            "width80_yuan": 0.2738,
+            "width80_pct": 2.031,
+            "is80": 0.5796,
+            "cov90": 0.8915,
+            "width90_yuan": 0.4194,
+            "is90": 0.7643
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.7979,
+            "width80_yuan": 0.2969,
+            "width80_pct": 2.21,
+            "is80": 0.5765,
+            "cov90": 0.8976,
+            "width90_yuan": 0.4315,
+            "is90": 0.7653
+          }
+        }
+      ],
+      "T+1_close": [
+        {
+          "model": "Persistence",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.289,
+          "rmse_yuan": 0.7184,
+          "p90_err_yuan": 0.64,
+          "p95_err_yuan": 1.08,
+          "hit_1c": 0.0699,
+          "hit_3c": 0.1755,
+          "hit_5c": 0.2824,
+          "hit_10c": 0.4669,
+          "dir_acc": 0.0762,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7169,
+            "width80_yuan": 0.6225,
+            "width80_pct": 5.049,
+            "is80": 1.5966,
+            "cov90": 0.8472,
+            "width90_yuan": 0.9339,
+            "is90": 2.0969
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7736,
+            "width80_yuan": 0.8441,
+            "width80_pct": 6.266,
+            "is80": 1.3673,
+            "cov90": 0.8925,
+            "width90_yuan": 1.1914,
+            "is90": 1.6796
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.802,
+            "width80_yuan": 0.9132,
+            "width80_pct": 6.761,
+            "is80": 1.3642,
+            "cov90": 0.9023,
+            "width90_yuan": 1.2451,
+            "is90": 1.6777
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.2893,
+          "rmse_yuan": 0.7177,
+          "p90_err_yuan": 0.6378,
+          "p95_err_yuan": 1.0774,
+          "hit_1c": 0.0616,
+          "hit_3c": 0.1776,
+          "hit_5c": 0.277,
+          "hit_10c": 0.4647,
+          "dir_acc": 0.4899,
+          "skill": -0.00124,
+          "skill_95ci_day_block": [
+            -0.00492,
+            0.00207
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7168,
+            "width80_yuan": 0.6252,
+            "width80_pct": 5.072,
+            "is80": 1.5926,
+            "cov90": 0.8467,
+            "width90_yuan": 0.9335,
+            "is90": 2.0891
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7734,
+            "width80_yuan": 0.8458,
+            "width80_pct": 6.281,
+            "is80": 1.3648,
+            "cov90": 0.893,
+            "width90_yuan": 1.1934,
+            "is90": 1.6729
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.8015,
+            "width80_yuan": 0.9146,
+            "width80_pct": 6.774,
+            "is80": 1.3608,
+            "cov90": 0.9022,
+            "width90_yuan": 1.2437,
+            "is90": 1.6716
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.2868,
+          "rmse_yuan": 0.7133,
+          "p90_err_yuan": 0.6339,
+          "p95_err_yuan": 1.0708,
+          "hit_1c": 0.064,
+          "hit_3c": 0.18,
+          "hit_5c": 0.2811,
+          "hit_10c": 0.4681,
+          "dir_acc": 0.5171,
+          "skill": 0.00734,
+          "skill_95ci_day_block": [
+            0.0015,
+            0.01374
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7196,
+            "width80_yuan": 0.6217,
+            "width80_pct": 5.043,
+            "is80": 1.5806,
+            "cov90": 0.8484,
+            "width90_yuan": 0.9284,
+            "is90": 2.077
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7786,
+            "width80_yuan": 0.8521,
+            "width80_pct": 6.327,
+            "is80": 1.3621,
+            "cov90": 0.8941,
+            "width90_yuan": 1.2018,
+            "is90": 1.6779
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.8032,
+            "width80_yuan": 0.9163,
+            "width80_pct": 6.779,
+            "is80": 1.3614,
+            "cov90": 0.9025,
+            "width90_yuan": 1.2492,
+            "is90": 1.6775
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 104506,
+          "trading_days": 241,
+          "mae_yuan": 0.2881,
+          "rmse_yuan": 0.7168,
+          "p90_err_yuan": 0.6375,
+          "p95_err_yuan": 1.0781,
+          "hit_1c": 0.0626,
+          "hit_3c": 0.1793,
+          "hit_5c": 0.2795,
+          "hit_10c": 0.4661,
+          "dir_acc": 0.5155,
+          "skill": 0.00283,
+          "skill_95ci_day_block": [
+            -0.00048,
+            0.00639
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104506,
+            "cov80": 0.7205,
+            "width80_yuan": 0.6244,
+            "width80_pct": 5.065,
+            "is80": 1.5908,
+            "cov90": 0.8483,
+            "width90_yuan": 0.9341,
+            "is90": 2.0928
+          },
+          "band_vol_normalized": {
+            "n": 104506,
+            "cov80": 0.7763,
+            "width80_yuan": 0.8472,
+            "width80_pct": 6.289,
+            "is80": 1.3672,
+            "cov90": 0.8937,
+            "width90_yuan": 1.1981,
+            "is90": 1.6826
+          },
+          "band_rolling_conformal": {
+            "n": 104506,
+            "cov80": 0.8031,
+            "width80_yuan": 0.9132,
+            "width80_pct": 6.756,
+            "is80": 1.3652,
+            "cov90": 0.9027,
+            "width90_yuan": 1.2457,
+            "is90": 1.6811
+          }
+        }
+      ],
+      "T+2_close": [
+        {
+          "model": "Persistence",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.4081,
+          "rmse_yuan": 1.0355,
+          "p90_err_yuan": 0.9,
+          "p95_err_yuan": 1.51,
+          "hit_1c": 0.0519,
+          "hit_3c": 0.1316,
+          "hit_5c": 0.2155,
+          "hit_10c": 0.3731,
+          "dir_acc": 0.0563,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7211,
+            "width80_yuan": 0.8885,
+            "width80_pct": 7.2,
+            "is80": 2.2691,
+            "cov90": 0.8478,
+            "width90_yuan": 1.3186,
+            "is90": 3.0076
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7825,
+            "width80_yuan": 1.23,
+            "width80_pct": 9.13,
+            "is80": 1.9677,
+            "cov90": 0.8949,
+            "width90_yuan": 1.7246,
+            "is90": 2.4403
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8009,
+            "width80_yuan": 1.3046,
+            "width80_pct": 9.672,
+            "is80": 1.9689,
+            "cov90": 0.9021,
+            "width90_yuan": 1.7927,
+            "is90": 2.445
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.409,
+          "rmse_yuan": 1.0366,
+          "p90_err_yuan": 0.8994,
+          "p95_err_yuan": 1.514,
+          "hit_1c": 0.0463,
+          "hit_3c": 0.1349,
+          "hit_5c": 0.2127,
+          "hit_10c": 0.3706,
+          "dir_acc": 0.4943,
+          "skill": -0.00211,
+          "skill_95ci_day_block": [
+            -0.00681,
+            0.00253
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7219,
+            "width80_yuan": 0.896,
+            "width80_pct": 7.262,
+            "is80": 2.268,
+            "cov90": 0.8473,
+            "width90_yuan": 1.3277,
+            "is90": 2.9988
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7805,
+            "width80_yuan": 1.2326,
+            "width80_pct": 9.157,
+            "is80": 1.971,
+            "cov90": 0.893,
+            "width90_yuan": 1.7259,
+            "is90": 2.4416
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8005,
+            "width80_yuan": 1.3145,
+            "width80_pct": 9.752,
+            "is80": 1.9722,
+            "cov90": 0.9019,
+            "width90_yuan": 1.802,
+            "is90": 2.4456
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.4051,
+          "rmse_yuan": 1.0336,
+          "p90_err_yuan": 0.8888,
+          "p95_err_yuan": 1.5116,
+          "hit_1c": 0.0464,
+          "hit_3c": 0.1336,
+          "hit_5c": 0.2146,
+          "hit_10c": 0.3755,
+          "dir_acc": 0.5314,
+          "skill": 0.00748,
+          "skill_95ci_day_block": [
+            -0.0003,
+            0.01487
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.727,
+            "width80_yuan": 0.8895,
+            "width80_pct": 7.21,
+            "is80": 2.2492,
+            "cov90": 0.8517,
+            "width90_yuan": 1.3175,
+            "is90": 2.9837
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7875,
+            "width80_yuan": 1.2292,
+            "width80_pct": 9.126,
+            "is80": 1.9602,
+            "cov90": 0.8983,
+            "width90_yuan": 1.7266,
+            "is90": 2.4369
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8036,
+            "width80_yuan": 1.2936,
+            "width80_pct": 9.582,
+            "is80": 1.9627,
+            "cov90": 0.9024,
+            "width90_yuan": 1.7777,
+            "is90": 2.4422
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 104054,
+          "trading_days": 240,
+          "mae_yuan": 0.4065,
+          "rmse_yuan": 1.0325,
+          "p90_err_yuan": 0.8929,
+          "p95_err_yuan": 1.5075,
+          "hit_1c": 0.0476,
+          "hit_3c": 0.1339,
+          "hit_5c": 0.2138,
+          "hit_10c": 0.3737,
+          "dir_acc": 0.5153,
+          "skill": 0.00412,
+          "skill_95ci_day_block": [
+            -0.00052,
+            0.00894
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 104054,
+            "cov80": 0.7239,
+            "width80_yuan": 0.8883,
+            "width80_pct": 7.199,
+            "is80": 2.2583,
+            "cov90": 0.8497,
+            "width90_yuan": 1.317,
+            "is90": 2.9954
+          },
+          "band_vol_normalized": {
+            "n": 104054,
+            "cov80": 0.7846,
+            "width80_yuan": 1.2297,
+            "width80_pct": 9.129,
+            "is80": 1.9631,
+            "cov90": 0.8956,
+            "width90_yuan": 1.7176,
+            "is90": 2.4387
+          },
+          "band_rolling_conformal": {
+            "n": 104054,
+            "cov80": 0.8016,
+            "width80_yuan": 1.2997,
+            "width80_pct": 9.628,
+            "is80": 1.9643,
+            "cov90": 0.9019,
+            "width90_yuan": 1.7821,
+            "is90": 2.4431
+          }
+        }
+      ],
+      "T+3_close": [
+        {
+          "model": "Persistence",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.5061,
+          "rmse_yuan": 1.2761,
+          "p90_err_yuan": 1.11,
+          "p95_err_yuan": 1.86,
+          "hit_1c": 0.0412,
+          "hit_3c": 0.1057,
+          "hit_5c": 0.1762,
+          "hit_10c": 0.3135,
+          "dir_acc": 0.0449,
+          "skill": 0.0,
+          "skill_95ci_day_block": [
+            0.0,
+            0.0
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7123,
+            "width80_yuan": 1.0769,
+            "width80_pct": 8.719,
+            "is80": 2.8026,
+            "cov90": 0.8486,
+            "width90_yuan": 1.6265,
+            "is90": 3.683
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7812,
+            "width80_yuan": 1.5141,
+            "width80_pct": 11.24,
+            "is80": 2.4198,
+            "cov90": 0.8922,
+            "width90_yuan": 2.1054,
+            "is90": 2.9981
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8011,
+            "width80_yuan": 1.62,
+            "width80_pct": 12.02,
+            "is80": 2.4248,
+            "cov90": 0.9009,
+            "width90_yuan": 2.2078,
+            "is90": 3.0078
+          }
+        },
+        {
+          "model": "Ridge",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.5065,
+          "rmse_yuan": 1.2785,
+          "p90_err_yuan": 1.1102,
+          "p95_err_yuan": 1.8567,
+          "hit_1c": 0.0375,
+          "hit_3c": 0.1083,
+          "hit_5c": 0.1738,
+          "hit_10c": 0.3126,
+          "dir_acc": 0.5024,
+          "skill": -0.00062,
+          "skill_95ci_day_block": [
+            -0.00466,
+            0.00348
+          ],
+          "beats_baseline_ci95": false,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7129,
+            "width80_yuan": 1.0806,
+            "width80_pct": 8.751,
+            "is80": 2.8015,
+            "cov90": 0.8459,
+            "width90_yuan": 1.6139,
+            "is90": 3.6923
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.781,
+            "width80_yuan": 1.5179,
+            "width80_pct": 11.285,
+            "is80": 2.422,
+            "cov90": 0.8918,
+            "width90_yuan": 2.1079,
+            "is90": 3.0016
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8018,
+            "width80_yuan": 1.6225,
+            "width80_pct": 12.059,
+            "is80": 2.427,
+            "cov90": 0.901,
+            "width90_yuan": 2.2131,
+            "is90": 3.0113
+          }
+        },
+        {
+          "model": "GBR_L1",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.502,
+          "rmse_yuan": 1.2698,
+          "p90_err_yuan": 1.0983,
+          "p95_err_yuan": 1.8431,
+          "hit_1c": 0.0371,
+          "hit_3c": 0.1101,
+          "hit_5c": 0.1742,
+          "hit_10c": 0.3154,
+          "dir_acc": 0.5438,
+          "skill": 0.0081,
+          "skill_95ci_day_block": [
+            0.00042,
+            0.01528
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7155,
+            "width80_yuan": 1.0706,
+            "width80_pct": 8.671,
+            "is80": 2.7763,
+            "cov90": 0.8503,
+            "width90_yuan": 1.6138,
+            "is90": 3.6548
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7873,
+            "width80_yuan": 1.5211,
+            "width80_pct": 11.298,
+            "is80": 2.4047,
+            "cov90": 0.8951,
+            "width90_yuan": 2.1116,
+            "is90": 2.9911
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8033,
+            "width80_yuan": 1.6052,
+            "width80_pct": 11.902,
+            "is80": 2.4119,
+            "cov90": 0.9016,
+            "width90_yuan": 2.1917,
+            "is90": 3.0013
+          }
+        },
+        {
+          "model": "LightGBM_L1",
+          "samples": 103603,
+          "trading_days": 239,
+          "mae_yuan": 0.5029,
+          "rmse_yuan": 1.2714,
+          "p90_err_yuan": 1.1018,
+          "p95_err_yuan": 1.8481,
+          "hit_1c": 0.0377,
+          "hit_3c": 0.1097,
+          "hit_5c": 0.1747,
+          "hit_10c": 0.3154,
+          "dir_acc": 0.5519,
+          "skill": 0.00645,
+          "skill_95ci_day_block": [
+            0.00177,
+            0.01099
+          ],
+          "beats_baseline_ci95": true,
+          "band_global": {
+            "n": 103603,
+            "cov80": 0.7157,
+            "width80_yuan": 1.072,
+            "width80_pct": 8.68,
+            "is80": 2.7856,
+            "cov90": 0.8493,
+            "width90_yuan": 1.6131,
+            "is90": 3.6711
+          },
+          "band_vol_normalized": {
+            "n": 103603,
+            "cov80": 0.7854,
+            "width80_yuan": 1.5135,
+            "width80_pct": 11.237,
+            "is80": 2.4092,
+            "cov90": 0.893,
+            "width90_yuan": 2.1005,
+            "is90": 2.9917
+          },
+          "band_rolling_conformal": {
+            "n": 103603,
+            "cov80": 0.8021,
+            "width80_yuan": 1.6051,
+            "width80_pct": 11.901,
+            "is80": 2.4151,
+            "cov90": 0.9014,
+            "width90_yuan": 2.195,
+            "is90": 3.0014
+          }
+        }
+      ]
+    },
+    "calibration_comparison_2026": {
+      "T+1_open": {
+        "global_split_conformal": {
+          "n": 104506,
+          "cov80": 0.7175,
+          "width80_yuan": 0.2055,
+          "width80_pct": 1.667,
+          "is80": 0.6826,
+          "cov90": 0.8638,
+          "width90_yuan": 0.3551,
+          "is90": 0.9378
+        },
+        "vol_mondrian_conformal": {
+          "n": 104506,
+          "cov80": 0.7639,
+          "width80_yuan": 0.2709,
+          "width80_pct": 2.04,
+          "is80": 0.6075,
+          "cov90": 0.8873,
+          "width90_yuan": 0.4289,
+          "is90": 0.8084
+        },
+        "vol_normalized_conformal": {
+          "n": 104506,
+          "cov80": 0.7707,
+          "width80_yuan": 0.2753,
+          "width80_pct": 2.042,
+          "is80": 0.592,
+          "cov90": 0.8894,
+          "width90_yuan": 0.4233,
+          "is90": 0.7836
+        },
+        "rolling_conformal_causal": {
+          "n": 104506,
+          "cov80": 0.7975,
+          "width80_yuan": 0.3019,
+          "width80_pct": 2.244,
+          "is80": 0.5883,
+          "cov90": 0.8973,
+          "width90_yuan": 0.4404,
+          "is90": 0.7825
+        },
+        "by_volatility": {
+          "low_vol": {
+            "global": {
+              "n": 27685,
+              "cov80": 0.8986,
+              "width80_yuan": 0.1718,
+              "width80_pct": 1.667,
+              "is80": 0.2434,
+              "cov90": 0.9707,
+              "width90_yuan": 0.297,
+              "is90": 0.367
+            },
+            "vol_normalized": {
+              "n": 27685,
+              "cov80": 0.7848,
+              "width80_yuan": 0.1095,
+              "width80_pct": 1.073,
+              "is80": 0.2256,
+              "cov90": 0.9011,
+              "width90_yuan": 0.1683,
+              "is90": 0.3076
+            },
+            "rolling_conformal": {
+              "n": 27685,
+              "cov80": 0.8075,
+              "width80_yuan": 0.1203,
+              "width80_pct": 1.173,
+              "is80": 0.2262,
+              "cov90": 0.9066,
+              "width90_yuan": 0.1755,
+              "is90": 0.3086
+            }
+          },
+          "mid_vol": {
+            "global": {
+              "n": 34248,
+              "cov80": 0.7683,
+              "width80_yuan": 0.1757,
+              "width80_pct": 1.667,
+              "is80": 0.387,
+              "cov90": 0.9096,
+              "width90_yuan": 0.3037,
+              "is90": 0.5213
+            },
+            "vol_normalized": {
+              "n": 34248,
+              "cov80": 0.7718,
+              "width80_yuan": 0.1785,
+              "width80_pct": 1.687,
+              "is80": 0.384,
+              "cov90": 0.8901,
+              "width90_yuan": 0.2744,
+              "is90": 0.5193
+            },
+            "rolling_conformal": {
+              "n": 34248,
+              "cov80": 0.801,
+              "width80_yuan": 0.2002,
+              "width80_pct": 1.874,
+              "is80": 0.3811,
+              "cov90": 0.8994,
+              "width90_yuan": 0.2909,
+              "is90": 0.5161
+            }
+          },
+          "high_vol": {
+            "global": {
+              "n": 42573,
+              "cov80": 0.5589,
+              "width80_yuan": 0.2513,
+              "width80_pct": 1.667,
+              "is80": 1.2061,
+              "cov90": 0.7574,
+              "width90_yuan": 0.4343,
+              "is90": 1.6441
+            },
+            "vol_normalized": {
+              "n": 42573,
+              "cov80": 0.7607,
+              "width80_yuan": 0.4611,
+              "width80_pct": 2.958,
+              "is80": 0.9975,
+              "cov90": 0.8811,
+              "width90_yuan": 0.7088,
+              "is90": 1.3057
+            },
+            "rolling_conformal": {
+              "n": 42573,
+              "cov80": 0.7882,
+              "width80_yuan": 0.5019,
+              "width80_pct": 3.239,
+              "is80": 0.9904,
+              "cov90": 0.8895,
+              "width90_yuan": 0.733,
+              "is90": 1.305
+            }
+          }
+        },
+        "by_price_tier": {
+          "<10元": {
+            "global": {
+              "n": 64842,
+              "cov80": 0.7528,
+              "width80_yuan": 0.0955,
+              "width80_pct": 1.667,
+              "is80": 0.2381,
+              "cov90": 0.8887,
+              "width90_yuan": 0.165,
+              "is90": 0.3333
+            },
+            "vol_normalized": {
+              "n": 64842,
+              "cov80": 0.7881,
+              "width80_yuan": 0.1106,
+              "width80_pct": 1.95,
+              "is80": 0.2207,
+              "cov90": 0.8994,
+              "width90_yuan": 0.1701,
+              "is90": 0.303
+            }
+          },
+          "10~20元": {
+            "global": {
+              "n": 24038,
+              "cov80": 0.6856,
+              "width80_yuan": 0.2285,
+              "width80_pct": 1.667,
+              "is80": 0.6968,
+              "cov90": 0.8427,
+              "width90_yuan": 0.3948,
+              "is90": 0.9592
+            },
+            "vol_normalized": {
+              "n": 24038,
+              "cov80": 0.7529,
+              "width80_yuan": 0.2892,
+              "width80_pct": 2.098,
+              "is80": 0.6231,
+              "cov90": 0.8778,
+              "width90_yuan": 0.4445,
+              "is90": 0.8366
+            }
+          },
+          "20~50元": {
+            "global": {
+              "n": 13186,
+              "cov80": 0.6474,
+              "width80_yuan": 0.4988,
+              "width80_pct": 1.667,
+              "is80": 1.6699,
+              "cov90": 0.815,
+              "width90_yuan": 0.862,
+              "is90": 2.2653
+            },
+            "vol_normalized": {
+              "n": 13186,
+              "cov80": 0.7342,
+              "width80_yuan": 0.6667,
+              "width80_pct": 2.212,
+              "is80": 1.433,
+              "cov90": 0.8705,
+              "width90_yuan": 1.0248,
+              "is90": 1.8668
+            }
+          },
+          ">=50元": {
+            "global": {
+              "n": 2440,
+              "cov80": 0.4725,
+              "width80_yuan": 1.318,
+              "width80_pct": 1.666,
+              "is80": 7.0222,
+              "cov90": 0.673,
+              "width90_yuan": 2.2776,
+              "is90": 9.6178
+            },
+            "vol_normalized": {
+              "n": 2440,
+              "cov80": 0.6803,
+              "width80_yuan": 2.4016,
+              "width80_pct": 3.016,
+              "is80": 5.6054,
+              "cov90": 0.8393,
+              "width90_yuan": 3.6917,
+              "is90": 7.1769
+            }
+          }
+        },
+        "by_market_regime": {
+          "idx_above_ma20": {
+            "global": {
+              "n": 50312,
+              "cov80": 0.7649,
+              "width80_yuan": 0.2137,
+              "width80_pct": 1.667,
+              "is80": 0.6331,
+              "cov90": 0.8933,
+              "width90_yuan": 0.3692,
+              "is90": 0.8824
+            },
+            "vol_normalized": {
+              "n": 50312,
+              "cov80": 0.7994,
+              "width80_yuan": 0.2653,
+              "width80_pct": 1.903,
+              "is80": 0.564,
+              "cov90": 0.9062,
+              "width90_yuan": 0.4079,
+              "is90": 0.7656
+            },
+            "rolling_conformal": {
+              "n": 50312,
+              "cov80": 0.8286,
+              "width80_yuan": 0.2976,
+              "width80_pct": 2.141,
+              "is80": 0.5666,
+              "cov90": 0.9115,
+              "width90_yuan": 0.4328,
+              "is90": 0.7718
+            }
+          },
+          "idx_below_ma20": {
+            "global": {
+              "n": 54194,
+              "cov80": 0.6734,
+              "width80_yuan": 0.1979,
+              "width80_pct": 1.667,
+              "is80": 0.7286,
+              "cov90": 0.8364,
+              "width90_yuan": 0.342,
+              "is90": 0.9892
+            },
+            "vol_normalized": {
+              "n": 54194,
+              "cov80": 0.7441,
+              "width80_yuan": 0.2846,
+              "width80_pct": 2.171,
+              "is80": 0.618,
+              "cov90": 0.8738,
+              "width90_yuan": 0.4375,
+              "is90": 0.8002
+            },
+            "rolling_conformal": {
+              "n": 54194,
+              "cov80": 0.7687,
+              "width80_yuan": 0.3059,
+              "width80_pct": 2.34,
+              "is80": 0.6084,
+              "cov90": 0.8841,
+              "width90_yuan": 0.4475,
+              "is90": 0.7924
+            }
+          }
+        }
+      },
+      "T+1_close": {
+        "global_split_conformal": {
+          "n": 104506,
+          "cov80": 0.7195,
+          "width80_yuan": 0.6248,
+          "width80_pct": 5.068,
+          "is80": 1.5935,
+          "cov90": 0.8482,
+          "width90_yuan": 0.9352,
+          "is90": 2.0959
+        },
+        "vol_mondrian_conformal": {
+          "n": 104506,
+          "cov80": 0.7567,
+          "width80_yuan": 0.7555,
+          "width80_pct": 5.787,
+          "is80": 1.4316,
+          "cov90": 0.8776,
+          "width90_yuan": 1.0691,
+          "is90": 1.7886
+        },
+        "vol_normalized_conformal": {
+          "n": 104506,
+          "cov80": 0.7769,
+          "width80_yuan": 0.8473,
+          "width80_pct": 6.29,
+          "is80": 1.3679,
+          "cov90": 0.894,
+          "width90_yuan": 1.1984,
+          "is90": 1.6829
+        },
+        "rolling_conformal_causal": {
+          "n": 104506,
+          "cov80": 0.8028,
+          "width80_yuan": 0.9133,
+          "width80_pct": 6.759,
+          "is80": 1.3658,
+          "cov90": 0.9023,
+          "width90_yuan": 1.2455,
+          "is90": 1.682
+        },
+        "by_volatility": {
+          "low_vol": {
+            "global": {
+              "n": 27685,
+              "cov80": 0.9021,
+              "width80_yuan": 0.5223,
+              "width80_pct": 5.067,
+              "is80": 0.6582,
+              "cov90": 0.9675,
+              "width90_yuan": 0.7819,
+              "is90": 0.8985
+            },
+            "vol_normalized": {
+              "n": 27685,
+              "cov80": 0.7563,
+              "width80_yuan": 0.3366,
+              "width80_pct": 3.301,
+              "is80": 0.6148,
+              "cov90": 0.8816,
+              "width90_yuan": 0.476,
+              "is90": 0.7864
+            },
+            "rolling_conformal": {
+              "n": 27685,
+              "cov80": 0.7811,
+              "width80_yuan": 0.3587,
+              "width80_pct": 3.506,
+              "is80": 0.6123,
+              "cov90": 0.8899,
+              "width90_yuan": 0.4949,
+              "is90": 0.7867
+            }
+          },
+          "mid_vol": {
+            "global": {
+              "n": 34248,
+              "cov80": 0.7659,
+              "width80_yuan": 0.5341,
+              "width80_pct": 5.068,
+              "is80": 0.97,
+              "cov90": 0.8989,
+              "width90_yuan": 0.7995,
+              "is90": 1.2316
+            },
+            "vol_normalized": {
+              "n": 34248,
+              "cov80": 0.7747,
+              "width80_yuan": 0.5489,
+              "width80_pct": 5.187,
+              "is80": 0.9609,
+              "cov90": 0.8914,
+              "width90_yuan": 0.7761,
+              "is90": 1.2209
+            },
+            "rolling_conformal": {
+              "n": 34248,
+              "cov80": 0.8001,
+              "width80_yuan": 0.59,
+              "width80_pct": 5.556,
+              "is80": 0.9584,
+              "cov90": 0.8997,
+              "width90_yuan": 0.8098,
+              "is90": 1.2194
+            }
+          },
+          "high_vol": {
+            "global": {
+              "n": 42573,
+              "cov80": 0.5633,
+              "width80_yuan": 0.7643,
+              "width80_pct": 5.068,
+              "is80": 2.7032,
+              "cov90": 0.7298,
+              "width90_yuan": 1.1441,
+              "is90": 3.5698
+            },
+            "vol_normalized": {
+              "n": 42573,
+              "cov80": 0.792,
+              "width80_yuan": 1.4195,
+              "width80_pct": 9.122,
+              "is80": 2.1849,
+              "cov90": 0.9042,
+              "width90_yuan": 2.0079,
+              "is90": 2.6374
+            },
+            "rolling_conformal": {
+              "n": 42573,
+              "cov80": 0.8191,
+              "width80_yuan": 1.534,
+              "width80_pct": 9.841,
+              "is80": 2.1835,
+              "cov90": 0.9124,
+              "width90_yuan": 2.0842,
+              "is90": 2.6363
+            }
+          }
+        },
+        "by_price_tier": {
+          "<10元": {
+            "global": {
+              "n": 64842,
+              "cov80": 0.7447,
+              "width80_yuan": 0.2902,
+              "width80_pct": 5.068,
+              "is80": 0.5871,
+              "cov90": 0.8688,
+              "width90_yuan": 0.4345,
+              "is90": 0.7623
+            },
+            "vol_normalized": {
+              "n": 64842,
+              "cov80": 0.7843,
+              "width80_yuan": 0.3404,
+              "width80_pct": 6.011,
+              "is80": 0.5405,
+              "cov90": 0.9006,
+              "width90_yuan": 0.4814,
+              "is90": 0.6819
+            }
+          },
+          "10~20元": {
+            "global": {
+              "n": 24038,
+              "cov80": 0.6951,
+              "width80_yuan": 0.6946,
+              "width80_pct": 5.068,
+              "is80": 1.665,
+              "cov90": 0.8321,
+              "width90_yuan": 1.0397,
+              "is90": 2.1921
+            },
+            "vol_normalized": {
+              "n": 24038,
+              "cov80": 0.7668,
+              "width80_yuan": 0.8897,
+              "width80_pct": 6.456,
+              "is80": 1.4747,
+              "cov90": 0.8829,
+              "width90_yuan": 1.2583,
+              "is90": 1.8377
+            }
+          },
+          "20~50元": {
+            "global": {
+              "n": 13186,
+              "cov80": 0.6803,
+              "width80_yuan": 1.5166,
+              "width80_pct": 5.068,
+              "is80": 3.8391,
+              "cov90": 0.8111,
+              "width90_yuan": 2.2702,
+              "is90": 5.0349
+            },
+            "vol_normalized": {
+              "n": 13186,
+              "cov80": 0.7658,
+              "width80_yuan": 2.0515,
+              "width80_pct": 6.808,
+              "is80": 3.2789,
+              "cov90": 0.8863,
+              "width90_yuan": 2.9015,
+              "is90": 4.0229
+            }
+          },
+          ">=50元": {
+            "global": {
+              "n": 2440,
+              "cov80": 0.502,
+              "width80_yuan": 4.0081,
+              "width80_pct": 5.068,
+              "is80": 15.4971,
+              "cov90": 0.6602,
+              "width90_yuan": 5.9998,
+              "is90": 20.7043
+            },
+            "vol_normalized": {
+              "n": 2440,
+              "cov80": 0.7373,
+              "width80_yuan": 7.3935,
+              "width80_pct": 9.284,
+              "is80": 11.9758,
+              "cov90": 0.8701,
+              "width90_yuan": 10.4584,
+              "is90": 14.1114
+            }
+          }
+        },
+        "by_market_regime": {
+          "idx_above_ma20": {
+            "global": {
+              "n": 50312,
+              "cov80": 0.7552,
+              "width80_yuan": 0.6493,
+              "width80_pct": 5.066,
+              "is80": 1.5487,
+              "cov90": 0.8697,
+              "width90_yuan": 0.972,
+              "is90": 2.0582
+            },
+            "vol_normalized": {
+              "n": 50312,
+              "cov80": 0.7852,
+              "width80_yuan": 0.816,
+              "width80_pct": 5.86,
+              "is80": 1.382,
+              "cov90": 0.8926,
+              "width90_yuan": 1.154,
+              "is90": 1.7247
+            },
+            "rolling_conformal": {
+              "n": 50312,
+              "cov80": 0.8127,
+              "width80_yuan": 0.8859,
+              "width80_pct": 6.349,
+              "is80": 1.3765,
+              "cov90": 0.9047,
+              "width90_yuan": 1.2161,
+              "is90": 1.7183
+            }
+          },
+          "idx_below_ma20": {
+            "global": {
+              "n": 54194,
+              "cov80": 0.6863,
+              "width80_yuan": 0.602,
+              "width80_pct": 5.069,
+              "is80": 1.6351,
+              "cov90": 0.8282,
+              "width90_yuan": 0.9011,
+              "is90": 2.1309
+            },
+            "vol_normalized": {
+              "n": 54194,
+              "cov80": 0.7691,
+              "width80_yuan": 0.8764,
+              "width80_pct": 6.689,
+              "is80": 1.3547,
+              "cov90": 0.8953,
+              "width90_yuan": 1.2396,
+              "is90": 1.644
+            },
+            "rolling_conformal": {
+              "n": 54194,
+              "cov80": 0.7936,
+              "width80_yuan": 0.9387,
+              "width80_pct": 7.139,
+              "is80": 1.3558,
+              "cov90": 0.9001,
+              "width90_yuan": 1.2728,
+              "is90": 1.6482
+            }
+          }
+        }
+      },
+      "T+2_close": {
+        "global_split_conformal": {
+          "n": 104054,
+          "cov80": 0.7248,
+          "width80_yuan": 0.8897,
+          "width80_pct": 7.211,
+          "is80": 2.2546,
+          "cov90": 0.8501,
+          "width90_yuan": 1.3175,
+          "is90": 2.9914
+        },
+        "vol_mondrian_conformal": {
+          "n": 104054,
+          "cov80": 0.7657,
+          "width80_yuan": 1.0811,
+          "width80_pct": 8.292,
+          "is80": 2.0375,
+          "cov90": 0.8823,
+          "width90_yuan": 1.5528,
+          "is90": 2.5548
+        },
+        "vol_normalized_conformal": {
+          "n": 104054,
+          "cov80": 0.7869,
+          "width80_yuan": 1.2351,
+          "width80_pct": 9.17,
+          "is80": 1.9616,
+          "cov90": 0.8967,
+          "width90_yuan": 1.7228,
+          "is90": 2.4378
+        },
+        "rolling_conformal_causal": {
+          "n": 104054,
+          "cov80": 0.8022,
+          "width80_yuan": 1.2983,
+          "width80_pct": 9.617,
+          "is80": 1.9633,
+          "cov90": 0.9021,
+          "width90_yuan": 1.7815,
+          "is90": 2.4422
+        },
+        "by_volatility": {
+          "low_vol": {
+            "global": {
+              "n": 27540,
+              "cov80": 0.8986,
+              "width80_yuan": 0.7434,
+              "width80_pct": 7.211,
+              "is80": 0.9318,
+              "cov90": 0.9662,
+              "width90_yuan": 1.1008,
+              "is90": 1.2576
+            },
+            "vol_normalized": {
+              "n": 27540,
+              "cov80": 0.7606,
+              "width80_yuan": 0.49,
+              "width80_pct": 4.805,
+              "is80": 0.873,
+              "cov90": 0.8793,
+              "width90_yuan": 0.6831,
+              "is90": 1.1102
+            },
+            "rolling_conformal": {
+              "n": 27540,
+              "cov80": 0.7716,
+              "width80_yuan": 0.5081,
+              "width80_pct": 4.963,
+              "is80": 0.8724,
+              "cov90": 0.8845,
+              "width90_yuan": 0.7035,
+              "is90": 1.1088
+            }
+          },
+          "mid_vol": {
+            "global": {
+              "n": 34113,
+              "cov80": 0.7682,
+              "width80_yuan": 0.7601,
+              "width80_pct": 7.211,
+              "is80": 1.3605,
+              "cov90": 0.8977,
+              "width90_yuan": 1.1257,
+              "is90": 1.7213
+            },
+            "vol_normalized": {
+              "n": 34113,
+              "cov80": 0.7841,
+              "width80_yuan": 0.799,
+              "width80_pct": 7.55,
+              "is80": 1.3468,
+              "cov90": 0.8954,
+              "width90_yuan": 1.1139,
+              "is90": 1.7091
+            },
+            "rolling_conformal": {
+              "n": 34113,
+              "cov80": 0.7999,
+              "width80_yuan": 0.8385,
+              "width80_pct": 7.892,
+              "is80": 1.3468,
+              "cov90": 0.9007,
+              "width90_yuan": 1.1565,
+              "is90": 1.7137
+            }
+          },
+          "high_vol": {
+            "global": {
+              "n": 42401,
+              "cov80": 0.577,
+              "width80_yuan": 1.0889,
+              "width80_pct": 7.211,
+              "is80": 3.833,
+              "cov90": 0.7365,
+              "width90_yuan": 1.6126,
+              "is90": 5.1395
+            },
+            "vol_normalized": {
+              "n": 42401,
+              "cov80": 0.8063,
+              "width80_yuan": 2.0699,
+              "width80_pct": 13.308,
+              "is80": 3.1632,
+              "cov90": 0.909,
+              "width90_yuan": 2.888,
+              "is90": 3.8863
+            },
+            "rolling_conformal": {
+              "n": 42401,
+              "cov80": 0.824,
+              "width80_yuan": 2.1814,
+              "width80_pct": 14.027,
+              "is80": 3.1678,
+              "cov90": 0.9145,
+              "width90_yuan": 2.9844,
+              "is90": 3.8944
+            }
+          }
+        },
+        "by_price_tier": {
+          "<10元": {
+            "global": {
+              "n": 64515,
+              "cov80": 0.7493,
+              "width80_yuan": 0.4132,
+              "width80_pct": 7.212,
+              "is80": 0.8338,
+              "cov90": 0.871,
+              "width90_yuan": 0.612,
+              "is90": 1.0907
+            },
+            "vol_normalized": {
+              "n": 64515,
+              "cov80": 0.7944,
+              "width80_yuan": 0.4959,
+              "width80_pct": 8.769,
+              "is80": 0.7772,
+              "cov90": 0.9019,
+              "width90_yuan": 0.6917,
+              "is90": 0.9893
+            }
+          },
+          "10~20元": {
+            "global": {
+              "n": 23968,
+              "cov80": 0.7029,
+              "width80_yuan": 0.9882,
+              "width80_pct": 7.21,
+              "is80": 2.3462,
+              "cov90": 0.8317,
+              "width90_yuan": 1.4634,
+              "is90": 3.0968
+            },
+            "vol_normalized": {
+              "n": 23968,
+              "cov80": 0.7767,
+              "width80_yuan": 1.2954,
+              "width80_pct": 9.4,
+              "is80": 2.0961,
+              "cov90": 0.888,
+              "width90_yuan": 1.8067,
+              "is90": 2.6351
+            }
+          },
+          "20~50元": {
+            "global": {
+              "n": 13135,
+              "cov80": 0.6833,
+              "width80_yuan": 2.1578,
+              "width80_pct": 7.21,
+              "is80": 5.4292,
+              "cov90": 0.8149,
+              "width90_yuan": 3.1955,
+              "is90": 7.1731
+            },
+            "vol_normalized": {
+              "n": 13135,
+              "cov80": 0.7763,
+              "width80_yuan": 2.9879,
+              "width80_pct": 9.913,
+              "is80": 4.7035,
+              "cov90": 0.8905,
+              "width90_yuan": 4.1677,
+              "is90": 5.8154
+            }
+          },
+          ">=50元": {
+            "global": {
+              "n": 2436,
+              "cov80": 0.5164,
+              "width80_yuan": 5.7007,
+              "width80_pct": 7.206,
+              "is80": 21.8626,
+              "cov90": 0.6683,
+              "width90_yuan": 8.4422,
+              "is90": 29.7456
+            },
+            "vol_normalized": {
+              "n": 2436,
+              "cov80": 0.7459,
+              "width80_yuan": 10.7665,
+              "width80_pct": 13.517,
+              "is80": 17.222,
+              "cov90": 0.8756,
+              "width90_yuan": 15.0219,
+              "is90": 20.6464
+            }
+          }
+        },
+        "by_market_regime": {
+          "idx_above_ma20": {
+            "global": {
+              "n": 50299,
+              "cov80": 0.7526,
+              "width80_yuan": 0.9231,
+              "width80_pct": 7.203,
+              "is80": 2.2034,
+              "cov90": 0.8659,
+              "width90_yuan": 1.367,
+              "is90": 2.9305
+            },
+            "vol_normalized": {
+              "n": 50299,
+              "cov80": 0.7888,
+              "width80_yuan": 1.1867,
+              "width80_pct": 8.536,
+              "is80": 1.962,
+              "cov90": 0.8932,
+              "width90_yuan": 1.6551,
+              "is90": 2.463
+            },
+            "rolling_conformal": {
+              "n": 50299,
+              "cov80": 0.8075,
+              "width80_yuan": 1.2584,
+              "width80_pct": 9.046,
+              "is80": 1.961,
+              "cov90": 0.9028,
+              "width90_yuan": 1.7418,
+              "is90": 2.4652
+            }
+          },
+          "idx_below_ma20": {
+            "global": {
+              "n": 53755,
+              "cov80": 0.6988,
+              "width80_yuan": 0.8584,
+              "width80_pct": 7.218,
+              "is80": 2.3024,
+              "cov90": 0.8354,
+              "width90_yuan": 1.2712,
+              "is90": 3.0485
+            },
+            "vol_normalized": {
+              "n": 53755,
+              "cov80": 0.7852,
+              "width80_yuan": 1.2804,
+              "width80_pct": 9.763,
+              "is80": 1.9612,
+              "cov90": 0.8999,
+              "width90_yuan": 1.7862,
+              "is90": 2.4142
+            },
+            "rolling_conformal": {
+              "n": 53755,
+              "cov80": 0.7973,
+              "width80_yuan": 1.3356,
+              "width80_pct": 10.151,
+              "is80": 1.9654,
+              "cov90": 0.9013,
+              "width90_yuan": 1.8185,
+              "is90": 2.4207
+            }
+          }
+        }
+      },
+      "T+3_close": {
+        "global_split_conformal": {
+          "n": 103603,
+          "cov80": 0.7207,
+          "width80_yuan": 1.0845,
+          "width80_pct": 8.784,
+          "is80": 2.7659,
+          "cov90": 0.8519,
+          "width90_yuan": 1.6209,
+          "is90": 3.646
+        },
+        "vol_mondrian_conformal": {
+          "n": 103603,
+          "cov80": 0.7624,
+          "width80_yuan": 1.3169,
+          "width80_pct": 10.105,
+          "is80": 2.4989,
+          "cov90": 0.8786,
+          "width90_yuan": 1.8568,
+          "is90": 3.151
+        },
+        "vol_normalized_conformal": {
+          "n": 103603,
+          "cov80": 0.7876,
+          "width80_yuan": 1.525,
+          "width80_pct": 11.328,
+          "is80": 2.4064,
+          "cov90": 0.896,
+          "width90_yuan": 2.1286,
+          "is90": 2.9938
+        },
+        "rolling_conformal_causal": {
+          "n": 103603,
+          "cov80": 0.803,
+          "width80_yuan": 1.6071,
+          "width80_pct": 11.918,
+          "is80": 2.4142,
+          "cov90": 0.9014,
+          "width90_yuan": 2.2,
+          "is90": 3.0055
+        },
+        "by_volatility": {
+          "low_vol": {
+            "global": {
+              "n": 27388,
+              "cov80": 0.8901,
+              "width80_yuan": 0.9062,
+              "width80_pct": 8.789,
+              "is80": 1.1436,
+              "cov90": 0.9652,
+              "width90_yuan": 1.3544,
+              "is90": 1.5398
+            },
+            "vol_normalized": {
+              "n": 27388,
+              "cov80": 0.7484,
+              "width80_yuan": 0.6047,
+              "width80_pct": 5.928,
+              "is80": 1.0913,
+              "cov90": 0.8708,
+              "width90_yuan": 0.8432,
+              "is90": 1.3746
+            },
+            "rolling_conformal": {
+              "n": 27388,
+              "cov80": 0.7611,
+              "width80_yuan": 0.6278,
+              "width80_pct": 6.13,
+              "is80": 1.0921,
+              "cov90": 0.8745,
+              "width90_yuan": 0.8652,
+              "is90": 1.3776
+            }
+          },
+          "mid_vol": {
+            "global": {
+              "n": 33975,
+              "cov80": 0.7652,
+              "width80_yuan": 0.9267,
+              "width80_pct": 8.785,
+              "is80": 1.6676,
+              "cov90": 0.8995,
+              "width90_yuan": 1.385,
+              "is90": 2.1057
+            },
+            "vol_normalized": {
+              "n": 33975,
+              "cov80": 0.7879,
+              "width80_yuan": 0.9861,
+              "width80_pct": 9.312,
+              "is80": 1.6484,
+              "cov90": 0.8961,
+              "width90_yuan": 1.3752,
+              "is90": 2.0877
+            },
+            "rolling_conformal": {
+              "n": 33975,
+              "cov80": 0.8026,
+              "width80_yuan": 1.0346,
+              "width80_pct": 9.738,
+              "is80": 1.6515,
+              "cov90": 0.9011,
+              "width90_yuan": 1.422,
+              "is90": 2.0969
+            }
+          },
+          "high_vol": {
+            "global": {
+              "n": 42240,
+              "cov80": 0.575,
+              "width80_yuan": 1.327,
+              "width80_pct": 8.781,
+              "is80": 4.7011,
+              "cov90": 0.7401,
+              "width90_yuan": 1.9834,
+              "is90": 6.2506
+            },
+            "vol_normalized": {
+              "n": 42240,
+              "cov80": 0.8129,
+              "width80_yuan": 2.5552,
+              "width80_pct": 16.45,
+              "is80": 3.8687,
+              "cov90": 0.9122,
+              "width90_yuan": 3.5679,
+              "is90": 4.7725
+            },
+            "rolling_conformal": {
+              "n": 42240,
+              "cov80": 0.8304,
+              "width80_yuan": 2.7026,
+              "width80_pct": 17.423,
+              "is80": 3.8849,
+              "cov90": 0.919,
+              "width90_yuan": 3.6912,
+              "is90": 4.7918
+            }
+          }
+        },
+        "by_price_tier": {
+          "<10元": {
+            "global": {
+              "n": 64189,
+              "cov80": 0.7465,
+              "width80_yuan": 0.5037,
+              "width80_pct": 8.787,
+              "is80": 1.0107,
+              "cov90": 0.8736,
+              "width90_yuan": 0.7529,
+              "is90": 1.3154
+            },
+            "vol_normalized": {
+              "n": 64189,
+              "cov80": 0.7964,
+              "width80_yuan": 0.6122,
+              "width80_pct": 10.843,
+              "is80": 0.9468,
+              "cov90": 0.9014,
+              "width90_yuan": 0.8545,
+              "is90": 1.2039
+            }
+          },
+          "10~20元": {
+            "global": {
+              "n": 23898,
+              "cov80": 0.698,
+              "width80_yuan": 1.2036,
+              "width80_pct": 8.782,
+              "is80": 2.8657,
+              "cov90": 0.8332,
+              "width90_yuan": 1.7988,
+              "is90": 3.7699
+            },
+            "vol_normalized": {
+              "n": 23898,
+              "cov80": 0.7761,
+              "width80_yuan": 1.5978,
+              "width80_pct": 11.595,
+              "is80": 2.5646,
+              "cov90": 0.8867,
+              "width90_yuan": 2.2297,
+              "is90": 3.2197
+            }
+          },
+          "20~50元": {
+            "global": {
+              "n": 13084,
+              "cov80": 0.6762,
+              "width80_yuan": 2.6283,
+              "width80_pct": 8.78,
+              "is80": 6.6904,
+              "cov90": 0.8157,
+              "width90_yuan": 3.9282,
+              "is90": 8.7943
+            },
+            "vol_normalized": {
+              "n": 13084,
+              "cov80": 0.773,
+              "width80_yuan": 3.6864,
+              "width80_pct": 12.227,
+              "is80": 5.7909,
+              "cov90": 0.891,
+              "width90_yuan": 5.145,
+              "is90": 7.1241
+            }
+          },
+          ">=50元": {
+            "global": {
+              "n": 2432,
+              "cov80": 0.4996,
+              "width80_yuan": 6.937,
+              "width80_pct": 8.767,
+              "is80": 26.9948,
+              "cov90": 0.6575,
+              "width90_yuan": 10.3678,
+              "is90": 36.245
+            },
+            "vol_normalized": {
+              "n": 2432,
+              "cov80": 0.7496,
+              "width80_yuan": 13.2736,
+              "width80_pct": 16.663,
+              "is80": 21.1658,
+              "cov90": 0.8692,
+              "width90_yuan": 18.5333,
+              "is90": 25.7977
+            }
+          }
+        },
+        "by_market_regime": {
+          "idx_above_ma20": {
+            "global": {
+              "n": 50288,
+              "cov80": 0.746,
+              "width80_yuan": 1.1233,
+              "width80_pct": 8.767,
+              "is80": 2.7049,
+              "cov90": 0.8671,
+              "width90_yuan": 1.6789,
+              "is90": 3.5553
+            },
+            "vol_normalized": {
+              "n": 50288,
+              "cov80": 0.7834,
+              "width80_yuan": 1.4614,
+              "width80_pct": 10.526,
+              "is80": 2.4091,
+              "cov90": 0.8907,
+              "width90_yuan": 2.0393,
+              "is90": 3.0196
+            },
+            "rolling_conformal": {
+              "n": 50288,
+              "cov80": 0.8023,
+              "width80_yuan": 1.5535,
+              "width80_pct": 11.185,
+              "is80": 2.4103,
+              "cov90": 0.9009,
+              "width90_yuan": 2.1416,
+              "is90": 3.0253
+            }
+          },
+          "idx_below_ma20": {
+            "global": {
+              "n": 53315,
+              "cov80": 0.6968,
+              "width80_yuan": 1.0479,
+              "width80_pct": 8.8,
+              "is80": 2.8233,
+              "cov90": 0.8375,
+              "width90_yuan": 1.5661,
+              "is90": 3.7316
+            },
+            "vol_normalized": {
+              "n": 53315,
+              "cov80": 0.7917,
+              "width80_yuan": 1.585,
+              "width80_pct": 12.085,
+              "is80": 2.4037,
+              "cov90": 0.9009,
+              "width90_yuan": 2.2127,
+              "is90": 2.9696
+            },
+            "rolling_conformal": {
+              "n": 53315,
+              "cov80": 0.8037,
+              "width80_yuan": 1.6577,
+              "width80_pct": 12.609,
+              "is80": 2.4179,
+              "cov90": 0.9018,
+              "width90_yuan": 2.2551,
+              "is90": 2.9868
+            }
+          }
+        }
+      }
+    },
+    "manifest": {
+      "model_bundle_version": "v1.10.4.1-leakfree-calibrated-1",
+      "trained_at": "2027-01-01 07:29:58",
+      "feature_version": "v11041-causal-daily-18f",
+      "feature_version_degraded": "v11041-causal-daily-17f-nobreadth",
+      "feature_cols_18": [
+        "ret_1d",
+        "ret_3d",
+        "ret_5d",
+        "ret_10d",
+        "ret_20d",
+        "ma5_gap",
+        "ma10_gap",
+        "ma20_gap",
+        "ma60_gap",
+        "atr14_pct",
+        "vol_ratio_5_20",
+        "body_pct",
+        "range_pct",
+        "pos_20d",
+        "idx_ret_1d",
+        "idx_ret_5d",
+        "idx_ma20_gap",
+        "mkt_up_ratio"
+      ],
+      "feature_cols_17": [
+        "ret_1d",
+        "ret_3d",
+        "ret_5d",
+        "ret_10d",
+        "ret_20d",
+        "ma5_gap",
+        "ma10_gap",
+        "ma20_gap",
+        "ma60_gap",
+        "atr14_pct",
+        "vol_ratio_5_20",
+        "body_pct",
+        "range_pct",
+        "pos_20d",
+        "idx_ret_1d",
+        "idx_ret_5d",
+        "idx_ma20_gap"
+      ],
+      "data_sha256": "f49d06fd85381175ec008e4f736ebba9d0cbd92de46052c1daa4cade3bbbfe36",
+      "calibration_method": "vol_normalized_conformal",
+      "dependencies": {
+        "python": "3.12.16",
+        "numpy": "2.3.5",
+        "pandas": "2.2.3",
+        "scikit_learn": "1.8.0",
+        "lightgbm": "4.7.0"
+      },
+      "artifacts": {
+        "json_weights": "v11041_ridge_and_bands.json",
+        "json_sha256": "125cea8e37d3ddce6adab3d273c22848f3f2ecf6c4a7ceaa2ea9b7f1767ab230",
+        "pkl_models": "v11041_daily_models.pkl",
+        "pkl_sha256": "d55c3615cdbc3fdd389e4ee3525fc296bd378196e7bb555318806187a3e9ee60"
+      },
+      "model_type_scope": "daily_close_only",
+      "disclaimer": "本模型包仅针对日线收盘后特征训练与校准（支持18特征完整版与17特征无广度降级版），绝不作为盘中实时模型，绝不自动交易或放宽硬止损。"
+    }
+  },
+  "executable_v1_study": {
+    "execution_audit_note": "本回测严格以信号日15:00已知特征为边界，最早成交价为T+1开盘价（剔除停牌及涨停一字开盘），合法最早卖出日为T+2（严格遵守A股T+1），费用按0.025%佣金(最低5元)+万0.1过户费双边+0.05%印花税+0.01元滑点精确计算，跌停封死延续未成交至次日，同根K线同时触及上下障碍记为unknown绝不择优。",
+    "minute_dependent_items_status": {
+      "vwap_slope_and_reclaim": "需真实历史1分钟数据库，当前日线研究不可验证（待分钟归档≥30交易日后实证）",
+      "intraday_first_wave_high": "需真实历史1分钟数据库，当前日线研究不可验证",
+      "low_open_10am_rebound": "需真实历史1分钟数据库，当前日线研究不可验证"
+    },
+    "matched_same_day_significance": {
+      "entry_assumption": "T+1开盘买入（跳过停牌及涨停一字开盘），T+2~T+4合法可卖，100股精确费用反推保本价",
+      "v1_combo_n": 21762,
+      "all_market_n": 103786,
+      "paired_trading_days": 239,
+      "v1_touch_be_rate_pooled": 0.5098,
+      "all_market_touch_be_rate_pooled": 0.5798,
+      "v1_day_mean_rate": 0.5207,
+      "all_market_day_mean_rate": 0.5792,
+      "paired_day_diff": -0.0585,
+      "paired_day_diff_95ci": [
+        -0.0752,
+        -0.0421
+      ],
+      "two_sided_perm_p_value": 0.0,
+      "statistically_significant_95": false,
+      "conclusion": "同日配对检验未达到 95% 统计显著优势，不能将历史组合触及率认定为稳定超额优势"
+    },
+    "daily_feature_ablation_executable": [
+      {
+        "filter": "全市场可执行对照（T+1开盘买）",
+        "samples": 103786,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.5798,
+        "t2_close_mean_net_pct_100sh": -1.859,
+        "t2_close_win_rate_100sh": 0.2695
+      },
+      {
+        "filter": "距L5 0~3%",
+        "samples": 52174,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.5432,
+        "t2_close_mean_net_pct_100sh": -1.934,
+        "t2_close_win_rate_100sh": 0.2464
+      },
+      {
+        "filter": "距L5 <= 1.0 ATR",
+        "samples": 59384,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.569,
+        "t2_close_mean_net_pct_100sh": -1.924,
+        "t2_close_win_rate_100sh": 0.2644
+      },
+      {
+        "filter": "MA5/10/20任一斜率向上",
+        "samples": 66137,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.5823,
+        "t2_close_mean_net_pct_100sh": -1.795,
+        "t2_close_win_rate_100sh": 0.2716
+      },
+      {
+        "filter": "MA60向上",
+        "samples": 34432,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.6098,
+        "t2_close_mean_net_pct_100sh": -1.677,
+        "t2_close_win_rate_100sh": 0.2924
+      },
+      {
+        "filter": "低波 ATRP<=4.5%",
+        "samples": 70709,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.5414,
+        "t2_close_mean_net_pct_100sh": -1.892,
+        "t2_close_win_rate_100sh": 0.2396
+      },
+      {
+        "filter": "缩量 vol_ratio<=0.85",
+        "samples": 48070,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.5646,
+        "t2_close_mean_net_pct_100sh": -1.929,
+        "t2_close_win_rate_100sh": 0.2544
+      },
+      {
+        "filter": "上方60日空间>=8%",
+        "samples": 84968,
+        "trading_days": 240,
+        "touch_be_t2_t4_rate": 0.5829,
+        "t2_close_mean_net_pct_100sh": -1.894,
+        "t2_close_win_rate_100sh": 0.2719
+      },
+      {
+        "filter": "V1核心组合（距L5 0~3% + 均线向上 + ATRP<=4.5%）",
+        "samples": 21762,
+        "trading_days": 239,
+        "touch_be_t2_t4_rate": 0.5098,
+        "t2_close_mean_net_pct_100sh": -1.903,
+        "t2_close_win_rate_100sh": 0.2183
+      },
+      {
+        "filter": "V1核心组合 + 缩量<=0.85",
+        "samples": 11662,
+        "trading_days": 237,
+        "touch_be_t2_t4_rate": 0.4985,
+        "t2_close_mean_net_pct_100sh": -1.977,
+        "t2_close_win_rate_100sh": 0.2077
+      }
+    ],
+    "exit_rules_by_sizing": {
+      "100_shares": [
+        {
+          "rule": "fixed_T2_close",
+          "sizing_mode": "fixed_shares(100sh)",
+          "filled_trades": 21762,
+          "unfilled_limit_down": 0,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 1.0,
+          "mean_net_pct": -1.905,
+          "win_rate": 0.2183,
+          "payoff_ratio": 0.683,
+          "p10_net_pct": -5.416,
+          "p90_net_pct": 1.496,
+          "worst_net_pct": -25.236,
+          "mean_fee_drag_pct": 1.818
+        },
+        {
+          "rule": "fixed_T3_close",
+          "sizing_mode": "fixed_shares(100sh)",
+          "filled_trades": 21690,
+          "unfilled_limit_down": 72,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 5,
+          "executable_fill_ratio": 0.9967,
+          "mean_net_pct": -1.978,
+          "win_rate": 0.2484,
+          "payoff_ratio": 0.736,
+          "p10_net_pct": -6.225,
+          "p90_net_pct": 2.117,
+          "worst_net_pct": -25.236,
+          "mean_fee_drag_pct": 1.818
+        },
+        {
+          "rule": "fixed_T4_close",
+          "sizing_mode": "fixed_shares(100sh)",
+          "filled_trades": 21571,
+          "unfilled_limit_down": 191,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 6,
+          "executable_fill_ratio": 0.9912,
+          "mean_net_pct": -2.015,
+          "win_rate": 0.2684,
+          "payoff_ratio": 0.783,
+          "p10_net_pct": -6.923,
+          "p90_net_pct": 2.706,
+          "worst_net_pct": -28.124,
+          "mean_fee_drag_pct": 1.819
+        },
+        {
+          "rule": "target_3pct_or_stop_5pct",
+          "sizing_mode": "fixed_shares(100sh)",
+          "filled_trades": 21616,
+          "unfilled_limit_down": 127,
+          "same_bar_unknown": 19,
+          "limit_down_carry_events": 13,
+          "executable_fill_ratio": 0.9933,
+          "mean_net_pct": -1.956,
+          "win_rate": 0.343,
+          "payoff_ratio": 0.464,
+          "p10_net_pct": -6.569,
+          "p90_net_pct": 2.155,
+          "worst_net_pct": -29.202,
+          "mean_fee_drag_pct": 1.766
+        },
+        {
+          "rule": "breakeven_or_stop_5pct",
+          "sizing_mode": "fixed_shares(100sh)",
+          "filled_trades": 21648,
+          "unfilled_limit_down": 70,
+          "same_bar_unknown": 44,
+          "limit_down_carry_events": 12,
+          "executable_fill_ratio": 0.9948,
+          "mean_net_pct": -1.928,
+          "win_rate": 0.5036,
+          "payoff_ratio": 0.153,
+          "p10_net_pct": -6.573,
+          "p90_net_pct": 0.843,
+          "worst_net_pct": -29.202,
+          "mean_fee_drag_pct": 1.756
+        }
+      ],
+      "200_shares": [
+        {
+          "rule": "fixed_T2_close",
+          "sizing_mode": "fixed_shares(200sh)",
+          "filled_trades": 21762,
+          "unfilled_limit_down": 0,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 1.0,
+          "mean_net_pct": -1.109,
+          "win_rate": 0.2977,
+          "payoff_ratio": 0.83,
+          "p10_net_pct": -4.344,
+          "p90_net_pct": 2.055,
+          "worst_net_pct": -24.367,
+          "mean_fee_drag_pct": 1.021
+        },
+        {
+          "rule": "fixed_T3_close",
+          "sizing_mode": "fixed_shares(200sh)",
+          "filled_trades": 21690,
+          "unfilled_limit_down": 72,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 5,
+          "executable_fill_ratio": 0.9967,
+          "mean_net_pct": -1.182,
+          "win_rate": 0.32,
+          "payoff_ratio": 0.866,
+          "p10_net_pct": -5.168,
+          "p90_net_pct": 2.719,
+          "worst_net_pct": -24.367,
+          "mean_fee_drag_pct": 1.022
+        },
+        {
+          "rule": "fixed_T4_close",
+          "sizing_mode": "fixed_shares(200sh)",
+          "filled_trades": 21571,
+          "unfilled_limit_down": 191,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 6,
+          "executable_fill_ratio": 0.9912,
+          "mean_net_pct": -1.219,
+          "win_rate": 0.3346,
+          "payoff_ratio": 0.901,
+          "p10_net_pct": -5.891,
+          "p90_net_pct": 3.363,
+          "worst_net_pct": -27.849,
+          "mean_fee_drag_pct": 1.022
+        },
+        {
+          "rule": "target_3pct_or_stop_5pct",
+          "sizing_mode": "fixed_shares(200sh)",
+          "filled_trades": 21616,
+          "unfilled_limit_down": 127,
+          "same_bar_unknown": 19,
+          "limit_down_carry_events": 13,
+          "executable_fill_ratio": 0.9933,
+          "mean_net_pct": -1.16,
+          "win_rate": 0.4044,
+          "payoff_ratio": 0.635,
+          "p10_net_pct": -5.801,
+          "p90_net_pct": 2.576,
+          "worst_net_pct": -28.353,
+          "mean_fee_drag_pct": 0.969
+        },
+        {
+          "rule": "breakeven_or_stop_5pct",
+          "sizing_mode": "fixed_shares(200sh)",
+          "filled_trades": 21662,
+          "unfilled_limit_down": 43,
+          "same_bar_unknown": 57,
+          "limit_down_carry_events": 12,
+          "executable_fill_ratio": 0.9954,
+          "mean_net_pct": -1.105,
+          "win_rate": 0.6146,
+          "payoff_ratio": 0.194,
+          "p10_net_pct": -5.734,
+          "p90_net_pct": 1.352,
+          "worst_net_pct": -28.353,
+          "mean_fee_drag_pct": 0.937
+        },
+        {
+          "rule": "split_50_50_be_and_T4",
+          "sizing_mode": "fixed_shares(200sh)",
+          "filled_trades": 21524,
+          "unfilled_limit_down": 187,
+          "same_bar_unknown": 51,
+          "limit_down_carry_events": 0,
+          "executable_fill_ratio": 0.9891,
+          "mean_net_pct": -1.338,
+          "win_rate": 0.3531,
+          "payoff_ratio": 0.585,
+          "p10_net_pct": -5.778,
+          "p90_net_pct": 2.043,
+          "worst_net_pct": -28.353,
+          "mean_fee_drag_pct": 0.0
+        }
+      ],
+      "300_shares": [
+        {
+          "rule": "fixed_T2_close",
+          "sizing_mode": "fixed_shares(300sh)",
+          "filled_trades": 21762,
+          "unfilled_limit_down": 0,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 1.0,
+          "mean_net_pct": -0.841,
+          "win_rate": 0.3381,
+          "payoff_ratio": 0.87,
+          "p10_net_pct": -3.987,
+          "p90_net_pct": 2.268,
+          "worst_net_pct": -24.074,
+          "mean_fee_drag_pct": 0.754
+        },
+        {
+          "rule": "fixed_T3_close",
+          "sizing_mode": "fixed_shares(300sh)",
+          "filled_trades": 21690,
+          "unfilled_limit_down": 72,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 5,
+          "executable_fill_ratio": 0.9967,
+          "mean_net_pct": -0.915,
+          "win_rate": 0.3559,
+          "payoff_ratio": 0.893,
+          "p10_net_pct": -4.836,
+          "p90_net_pct": 2.928,
+          "worst_net_pct": -24.074,
+          "mean_fee_drag_pct": 0.754
+        },
+        {
+          "rule": "fixed_T4_close",
+          "sizing_mode": "fixed_shares(300sh)",
+          "filled_trades": 21571,
+          "unfilled_limit_down": 191,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 6,
+          "executable_fill_ratio": 0.9912,
+          "mean_net_pct": -0.952,
+          "win_rate": 0.3674,
+          "payoff_ratio": 0.92,
+          "p10_net_pct": -5.579,
+          "p90_net_pct": 3.592,
+          "worst_net_pct": -27.757,
+          "mean_fee_drag_pct": 0.754
+        },
+        {
+          "rule": "target_3pct_or_stop_5pct",
+          "sizing_mode": "fixed_shares(300sh)",
+          "filled_trades": 21616,
+          "unfilled_limit_down": 127,
+          "same_bar_unknown": 19,
+          "limit_down_carry_events": 13,
+          "executable_fill_ratio": 0.9933,
+          "mean_net_pct": -0.892,
+          "win_rate": 0.4313,
+          "payoff_ratio": 0.691,
+          "p10_net_pct": -5.571,
+          "p90_net_pct": 2.709,
+          "worst_net_pct": -28.066,
+          "mean_fee_drag_pct": 0.701
+        },
+        {
+          "rule": "breakeven_or_stop_5pct",
+          "sizing_mode": "fixed_shares(300sh)",
+          "filled_trades": 21663,
+          "unfilled_limit_down": 30,
+          "same_bar_unknown": 69,
+          "limit_down_carry_events": 11,
+          "executable_fill_ratio": 0.9955,
+          "mean_net_pct": -0.812,
+          "win_rate": 0.6658,
+          "payoff_ratio": 0.202,
+          "p10_net_pct": -5.491,
+          "p90_net_pct": 1.546,
+          "worst_net_pct": -28.066,
+          "mean_fee_drag_pct": 0.657
+        },
+        {
+          "rule": "split_50_50_be_and_T4",
+          "sizing_mode": "fixed_shares(300sh)",
+          "filled_trades": 21524,
+          "unfilled_limit_down": 187,
+          "same_bar_unknown": 51,
+          "limit_down_carry_events": 0,
+          "executable_fill_ratio": 0.9891,
+          "mean_net_pct": -1.026,
+          "win_rate": 0.3795,
+          "payoff_ratio": 0.733,
+          "p10_net_pct": -5.555,
+          "p90_net_pct": 2.686,
+          "worst_net_pct": -28.066,
+          "mean_fee_drag_pct": 0.0
+        }
+      ],
+      "equal_capital_10k": [
+        {
+          "rule": "fixed_T2_close",
+          "sizing_mode": "equal_capital_10k",
+          "filled_trades": 21756,
+          "unfilled_limit_down": 0,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 1.0,
+          "mean_net_pct": -0.409,
+          "win_rate": 0.4041,
+          "payoff_ratio": 0.981,
+          "p10_net_pct": -3.456,
+          "p90_net_pct": 2.642,
+          "worst_net_pct": -23.575,
+          "mean_fee_drag_pct": 0.321
+        },
+        {
+          "rule": "fixed_T3_close",
+          "sizing_mode": "equal_capital_10k",
+          "filled_trades": 21684,
+          "unfilled_limit_down": 72,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 5,
+          "executable_fill_ratio": 0.9967,
+          "mean_net_pct": -0.483,
+          "win_rate": 0.4106,
+          "payoff_ratio": 0.98,
+          "p10_net_pct": -4.334,
+          "p90_net_pct": 3.327,
+          "worst_net_pct": -23.575,
+          "mean_fee_drag_pct": 0.321
+        },
+        {
+          "rule": "fixed_T4_close",
+          "sizing_mode": "equal_capital_10k",
+          "filled_trades": 21565,
+          "unfilled_limit_down": 191,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 6,
+          "executable_fill_ratio": 0.9912,
+          "mean_net_pct": -0.519,
+          "win_rate": 0.4144,
+          "payoff_ratio": 0.998,
+          "p10_net_pct": -5.137,
+          "p90_net_pct": 3.975,
+          "worst_net_pct": -27.665,
+          "mean_fee_drag_pct": 0.321
+        },
+        {
+          "rule": "target_3pct_or_stop_5pct",
+          "sizing_mode": "equal_capital_10k",
+          "filled_trades": 21610,
+          "unfilled_limit_down": 127,
+          "same_bar_unknown": 19,
+          "limit_down_carry_events": 13,
+          "executable_fill_ratio": 0.9933,
+          "mean_net_pct": -0.46,
+          "win_rate": 0.464,
+          "payoff_ratio": 0.829,
+          "p10_net_pct": -5.269,
+          "p90_net_pct": 2.885,
+          "worst_net_pct": -27.579,
+          "mean_fee_drag_pct": 0.267
+        },
+        {
+          "rule": "breakeven_or_stop_5pct",
+          "sizing_mode": "equal_capital_10k",
+          "filled_trades": 21654,
+          "unfilled_limit_down": 18,
+          "same_bar_unknown": 84,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 0.9953,
+          "mean_net_pct": -0.353,
+          "win_rate": 0.7361,
+          "payoff_ratio": 0.237,
+          "p10_net_pct": -5.233,
+          "p90_net_pct": 1.916,
+          "worst_net_pct": -27.579,
+          "mean_fee_drag_pct": 0.205
+        },
+        {
+          "rule": "split_50_50_be_and_T4",
+          "sizing_mode": "equal_capital_10k",
+          "filled_trades": 21379,
+          "unfilled_limit_down": 184,
+          "same_bar_unknown": 96,
+          "limit_down_carry_events": 0,
+          "executable_fill_ratio": 0.9871,
+          "mean_net_pct": -0.465,
+          "win_rate": 0.4548,
+          "payoff_ratio": 0.782,
+          "p10_net_pct": -5.232,
+          "p90_net_pct": 2.733,
+          "worst_net_pct": -27.579,
+          "mean_fee_drag_pct": 0.0
+        }
+      ],
+      "equal_risk_500": [
+        {
+          "rule": "fixed_T2_close",
+          "sizing_mode": "equal_risk_500",
+          "filled_trades": 21756,
+          "unfilled_limit_down": 0,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 1.0,
+          "mean_net_pct": -0.409,
+          "win_rate": 0.4041,
+          "payoff_ratio": 0.981,
+          "p10_net_pct": -3.456,
+          "p90_net_pct": 2.642,
+          "worst_net_pct": -23.575,
+          "mean_fee_drag_pct": 0.321
+        },
+        {
+          "rule": "fixed_T3_close",
+          "sizing_mode": "equal_risk_500",
+          "filled_trades": 21684,
+          "unfilled_limit_down": 72,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 5,
+          "executable_fill_ratio": 0.9967,
+          "mean_net_pct": -0.483,
+          "win_rate": 0.4106,
+          "payoff_ratio": 0.98,
+          "p10_net_pct": -4.334,
+          "p90_net_pct": 3.327,
+          "worst_net_pct": -23.575,
+          "mean_fee_drag_pct": 0.321
+        },
+        {
+          "rule": "fixed_T4_close",
+          "sizing_mode": "equal_risk_500",
+          "filled_trades": 21565,
+          "unfilled_limit_down": 191,
+          "same_bar_unknown": 0,
+          "limit_down_carry_events": 6,
+          "executable_fill_ratio": 0.9912,
+          "mean_net_pct": -0.519,
+          "win_rate": 0.4144,
+          "payoff_ratio": 0.998,
+          "p10_net_pct": -5.137,
+          "p90_net_pct": 3.975,
+          "worst_net_pct": -27.665,
+          "mean_fee_drag_pct": 0.321
+        },
+        {
+          "rule": "target_3pct_or_stop_5pct",
+          "sizing_mode": "equal_risk_500",
+          "filled_trades": 21610,
+          "unfilled_limit_down": 127,
+          "same_bar_unknown": 19,
+          "limit_down_carry_events": 13,
+          "executable_fill_ratio": 0.9933,
+          "mean_net_pct": -0.46,
+          "win_rate": 0.464,
+          "payoff_ratio": 0.829,
+          "p10_net_pct": -5.269,
+          "p90_net_pct": 2.885,
+          "worst_net_pct": -27.579,
+          "mean_fee_drag_pct": 0.267
+        },
+        {
+          "rule": "breakeven_or_stop_5pct",
+          "sizing_mode": "equal_risk_500",
+          "filled_trades": 21654,
+          "unfilled_limit_down": 18,
+          "same_bar_unknown": 84,
+          "limit_down_carry_events": 9,
+          "executable_fill_ratio": 0.9953,
+          "mean_net_pct": -0.353,
+          "win_rate": 0.7361,
+          "payoff_ratio": 0.237,
+          "p10_net_pct": -5.233,
+          "p90_net_pct": 1.916,
+          "worst_net_pct": -27.579,
+          "mean_fee_drag_pct": 0.205
+        },
+        {
+          "rule": "split_50_50_be_and_T4",
+          "sizing_mode": "equal_risk_500",
+          "filled_trades": 21379,
+          "unfilled_limit_down": 184,
+          "same_bar_unknown": 96,
+          "limit_down_carry_events": 0,
+          "executable_fill_ratio": 0.9871,
+          "mean_net_pct": -0.465,
+          "win_rate": 0.4548,
+          "payoff_ratio": 0.782,
+          "p10_net_pct": -5.232,
+          "p90_net_pct": 2.733,
+          "worst_net_pct": -27.579,
+          "mean_fee_drag_pct": 0.0
+        }
+      ]
+    },
+    "averaging_down_comparison": [
+      {
+        "scenario": "no_addon_100",
+        "triggered_trades": 2383,
+        "mean_net_pct": -4.732,
+        "mean_net_yuan": -43.45,
+        "win_rate": 0.0969,
+        "p10_net_yuan": -100.83,
+        "worst_loss_yuan": -840.04
+      },
+      {
+        "scenario": "addon_plus_100",
+        "triggered_trades": 2383,
+        "mean_net_pct": -2.941,
+        "mean_net_yuan": -50.7,
+        "win_rate": 0.193,
+        "p10_net_yuan": -151.91,
+        "worst_loss_yuan": -1500.08
+      },
+      {
+        "scenario": "addon_plus_200",
+        "triggered_trades": 2383,
+        "mean_net_pct": -2.076,
+        "mean_net_yuan": -52.95,
+        "win_rate": 0.2652,
+        "p10_net_yuan": -197.16,
+        "worst_loss_yuan": -2155.11
+      }
+    ]
+  }
+}

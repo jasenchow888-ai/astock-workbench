@@ -1,0 +1,62 @@
+{
+  "model_bundle_version": "v1.10.4.1-leakfree-calibrated-1",
+  "trained_at": "2027-01-01 07:29:58",
+  "feature_version": "v11041-causal-daily-18f",
+  "feature_version_degraded": "v11041-causal-daily-17f-nobreadth",
+  "feature_cols_18": [
+    "ret_1d",
+    "ret_3d",
+    "ret_5d",
+    "ret_10d",
+    "ret_20d",
+    "ma5_gap",
+    "ma10_gap",
+    "ma20_gap",
+    "ma60_gap",
+    "atr14_pct",
+    "vol_ratio_5_20",
+    "body_pct",
+    "range_pct",
+    "pos_20d",
+    "idx_ret_1d",
+    "idx_ret_5d",
+    "idx_ma20_gap",
+    "mkt_up_ratio"
+  ],
+  "feature_cols_17": [
+    "ret_1d",
+    "ret_3d",
+    "ret_5d",
+    "ret_10d",
+    "ret_20d",
+    "ma5_gap",
+    "ma10_gap",
+    "ma20_gap",
+    "ma60_gap",
+    "atr14_pct",
+    "vol_ratio_5_20",
+    "body_pct",
+    "range_pct",
+    "pos_20d",
+    "idx_ret_1d",
+    "idx_ret_5d",
+    "idx_ma20_gap"
+  ],
+  "data_sha256": "f49d06fd85381175ec008e4f736ebba9d0cbd92de46052c1daa4cade3bbbfe36",
+  "calibration_method": "vol_normalized_conformal",
+  "dependencies": {
+    "python": "3.12.16",
+    "numpy": "2.3.5",
+    "pandas": "2.2.3",
+    "scikit_learn": "1.8.0",
+    "lightgbm": "4.7.0"
+  },
+  "artifacts": {
+    "json_weights": "v11041_ridge_and_bands.json",
+    "json_sha256": "125cea8e37d3ddce6adab3d273c22848f3f2ecf6c4a7ceaa2ea9b7f1767ab230",
+    "pkl_models": "v11041_daily_models.pkl",
+    "pkl_sha256": "d55c3615cdbc3fdd389e4ee3525fc296bd378196e7bb555318806187a3e9ee60"
+  },
+  "model_type_scope": "daily_close_only",
+  "disclaimer": "本模型包仅针对日线收盘后特征训练与校准（支持18特征完整版与17特征无广度降级版），绝不作为盘中实时模型，绝不自动交易或放宽硬止损。"
+}

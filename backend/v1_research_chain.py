@@ -1067,14 +1067,35 @@ def process_and_dispatch_v1_research_signal(
     alert_row = db.add_alert(code, name, alert_type, title, msg, float(sig["price"] or 0.0))
     alert_id = int(alert_row["id"]) if isinstance(alert_row, dict) and alert_row.get("id") else None
 
-    # Dispatch external push (DingTalk/Feishu/Email) respecting user's channel switches.
-    # Default production path uses non-blocking async per-channel worker pools so slow/timeout
-    # webhooks NEVER block holding risk patrol or full-market scanning!
-    ext_res: dict[str, Any] = {"ok": False, "outcome": "local_only", "skipped": True}
+    # §6.1-§6.2: Respect independent V1-research external push switch AND global dynamic `push_live_enabled` switch!
+    # Never push externally when dynamic mobile push is turned OFF!
+    ext_res: dict[str, Any] = {"ok": False, "outcome": "local_only", "skipped": True, "reason": ""}
     try:
         if dispatch_fn is None:
-            from . import monitor as _mon
-            ext_res = _mon.enqueue_external_alert(alert_id, title, msg, sig_id=sig_id, is_red=is_red)
+            settings_now = db.get_settings()
+            disc_cfg = settings_now.get("discovery") or {}
+            v1r_ext_on = bool(disc_cfg.get("v1_research_external_push", False))
+            dyn_live_on = bool(disc_cfg.get("push_live_enabled", False))
+            if source == "dynamic" and not dyn_live_on:
+                ext_res = {
+                    "ok": False,
+                    "outcome": "local_only",
+                    "skipped": True,
+                    "reason": "动态手机推送总开关(push_live_enabled)已关闭，新研究链路严禁越权外发",
+                }
+            elif not v1r_ext_on:
+                ext_res = {
+                    "ok": False,
+                    "outcome": "local_only",
+                    "skipped": True,
+                    "reason": "五日低点研究独立外部推送开关(v1_research_external_push)未开启，仅本地提醒",
+                }
+            else:
+                from . import monitor as _mon
+                enq = _mon.enqueue_external_alert(
+                    alert_id, title, msg, sig_id=sig_id, is_red=is_red, priority="research",
+                )
+                ext_res = {k: v for k, v in enq.items() if k != "futures"}
         else:
             raw_res = dispatch_fn(title, msg, return_detail=True)
             if isinstance(raw_res, dict):

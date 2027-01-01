@@ -2160,26 +2160,33 @@ def run_discovery_round(
                          "formal_allowed": False, "observation_window": obs_bucket}
                     )
 
-        # P0-1 & P0-2 (v1.10.4): Independent full-market rotated discovery pool for V1 5-day-low research!
-        # - NEVER restricted to old V1 stage2_slice[:8]; scans independent rotated batches across the ENTIRE reachable universe.
-        # - Runs in red/yellow/green & auction/early/formal/tail windows (never emits fake signals during lunch break).
-        # - Strictly observation-only: zero formal cash/quota, async non-blocking push, ZERO silent exception swallowing!
+        # P0-1, P0-2 & v1.10.4.1 §6: Independent full-market rotated discovery pool for V1 5-day-low research!
+        # - Independent enable & external-push switches (respecting push_live_enabled).
+        # - Rotation offset advances ONLY by the number of `rot_batch` stocks ACTUALLY checked before deadline!
+        # - Effective coverage counts ONLY stocks whose bars+quote+state-machine actually completed (`r_sig.ok`).
+        # - Breaks minute-collection circular dependency: pre-screened candidates lacking 3 completed 1m bars
+        #   are automatically registered into `forecast_scheduler`'s minute observation queue (below holdings/stars).
         global _V1_RESEARCH_ROTATION_OFFSET, _V1_RESEARCH_SEEN_DATE, _V1_RESEARCH_SEEN_CODES
         if _V1_RESEARCH_SEEN_DATE != today_str:
             _V1_RESEARCH_SEEN_DATE = today_str
             _V1_RESEARCH_SEEN_CODES = set()
             _V1_RESEARCH_ROTATION_OFFSET = 0
 
+        v1r_enabled = bool(disc_cfg.get("v1_research_enabled", True))
+        v1r_ext_push = bool(disc_cfg.get("v1_research_external_push", False))
         v1r_pool_all = sorted(rmap.keys())
         v1r_pool_total = len(v1r_pool_all)
         v1r_scanned = 0
         v1r_dispatched = 0
         v1r_active_cands: list[dict] = []
+        v1r_need_m1_codes: list[str] = []
         v1r_err = ""
         v1r_err_at = ""
         v1r_is_lunch = (11 * 60 + 30) < mins_now < (13 * 60)
 
-        if v1r_is_lunch:
+        if not v1r_enabled:
+            v1r_status = "disabled"
+        elif v1r_is_lunch:
             v1r_status = "idle_lunch"
         elif not session.get("is_open"):
             v1r_status = "idle_closed"
@@ -2194,23 +2201,25 @@ def run_discovery_round(
         else:
             v1r_status = "healthy"
             try:
-                from . import market_data as _md, minute_archive as _ma, v1_research_chain as _v1r
-                # Prioritize stage1/stage2 symbols first, then rotate an independent batch of up to 60 stocks across full universe
+                from . import forecast_scheduler as _fsched, market_data as _md, minute_archive as _ma, v1_research_chain as _v1r
                 batch_limit = 60
                 priority_codes = [x["code"] for x in stage2_slice if x.get("code") in rmap]
                 rot_batch = []
+                start_idx = _V1_RESEARCH_ROTATION_OFFSET % v1r_pool_total if v1r_pool_total > 0 else 0
                 if v1r_pool_total > 0:
-                    start_idx = _V1_RESEARCH_ROTATION_OFFSET % v1r_pool_total
                     for step in range(min(batch_limit, v1r_pool_total)):
                         rot_batch.append(v1r_pool_all[(start_idx + step) % v1r_pool_total])
-                    _V1_RESEARCH_ROTATION_OFFSET = (start_idx + len(rot_batch)) % v1r_pool_total
+                rot_set = set(rot_batch)
                 ordered_batch = list(dict.fromkeys(priority_codes + rot_batch))
+                rot_advanced = 0
 
                 for cc in ordered_batch:
                     if time.monotonic() > _ROUND_CONTEXT.deadline or (
                         threading.current_thread() is _SCANNER_THREAD and _SCANNER_STOP_EVENT.is_set()
                     ):
                         break
+                    if cc in rot_set:
+                        rot_advanced += 1
                     q_c = quotes.get(cc)
                     if not q_c or q_c.get("is_demo"):
                         continue
@@ -2219,8 +2228,6 @@ def run_discovery_round(
                         d_bars, is_demo_b = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
                         if is_demo_b or not d_bars or len(d_bars) < 23:
                             continue
-                        v1r_scanned += 1
-                        _V1_RESEARCH_SEEN_CODES.add(cc)
                         meta_c = rmap.get(cc) or {}
                         c_name = str(meta_c.get("name") or q_c.get("name") or cc)
                         _m1_c = _ma.get_bars(cc, today_str)
@@ -2230,11 +2237,18 @@ def run_discovery_round(
                             market_level=str(mkt_live.get("level") or "unknown"),
                             market_light=str(mkt_live.get("light") or ""),
                             now_bj=now_dt,
-                            dispatch_fn=None,  # Async non-blocking monitor pool (never blocks patrol/scanner!)
+                            dispatch_fn=None,  # Async isolated research pool & switch-gated!
                         )
+                        if r_sig.get("ok"):
+                            v1r_scanned += 1
+                            _V1_RESEARCH_SEEN_CODES.add(cc)
                         sig_st = r_sig.get("signal_state") or {}
                         st_name = sig_st.get("stage")
                         if st_name and st_name != "voided" and r_sig.get("reason") != "outside_watch_zone":
+                            completed_m1_n = sum(1 for b in _m1_c if b.get("complete") in (1, True))
+                            needs_m1 = completed_m1_n < 3
+                            if needs_m1 and cc not in v1r_need_m1_codes:
+                                v1r_need_m1_codes.append(cc)
                             v1r_active_cands.append({
                                 "code": cc,
                                 "name": c_name,
@@ -2243,6 +2257,7 @@ def run_discovery_round(
                                 "price": sig_st.get("price"),
                                 "formal_allowed": bool(sig_st.get("formal_allowed")),
                                 "red_countertrend": bool(sig_st.get("red_countertrend")),
+                                "waiting_minute_data": needs_m1,
                             })
                         if r_sig.get("dispatched"):
                             v1r_dispatched += 1
@@ -2260,6 +2275,13 @@ def run_discovery_round(
                         v1r_err_at = now_dt.strftime("%H:%M:%S")
                         round_source_errors["v1_research_stock_exception"] = round_source_errors.get("v1_research_stock_exception", 0) + 1
                         event("scanner", "FAILED", cc, at=now_dt, correlation=v1r_err[:120])
+
+                # Advance rotation cursor strictly by stocks actually reached before deadline!
+                if v1r_pool_total > 0 and rot_advanced > 0:
+                    _V1_RESEARCH_ROTATION_OFFSET = (start_idx + rot_advanced) % v1r_pool_total
+                # Feed pre-screened candidates lacking 1m bars into minute observation queue (below holdings/stars)
+                if v1r_need_m1_codes:
+                    _fsched.register_research_minute_candidates(v1r_need_m1_codes)
             except Exception as pool_exc:
                 v1r_status = "error"
                 v1r_err = f"{type(pool_exc).__name__}: {pool_exc}"
@@ -2270,13 +2292,25 @@ def run_discovery_round(
         if v1r_err and v1r_status == "healthy":
             v1r_status = "degraded"
         cum_cov = round(len(_V1_RESEARCH_SEEN_CODES) / v1r_pool_total * 100.0, 1) if v1r_pool_total > 0 else 0.0
+        try:
+            from . import forecast_scheduler as _fsched_q
+            _qs = _fsched_q.get_scheduler_status(with_stats=False).get("queue_status") or {}
+        except Exception:
+            _qs = {}
         SCANNER_STATE["v1_research_pool"] = {
+            "enabled": v1r_enabled,
+            "external_push_enabled": v1r_ext_push,
+            "push_live_enabled": bool(disc_cfg.get("push_live_enabled", False)),
             "pool_total": v1r_pool_total,
             "scanned_this_round": v1r_scanned,
             "cumulative_scanned_today": len(_V1_RESEARCH_SEEN_CODES),
             "cumulative_coverage_pct": cum_cov,
             "rotation_offset": _V1_RESEARCH_ROTATION_OFFSET,
             "candidate_count": len(v1r_active_cands),
+            "waiting_minute_count": len(v1r_need_m1_codes),
+            "minute_queue_capacity": int(_qs.get("capacity") or 25),
+            "minute_queue_active": len(_qs.get("active_codes") or []),
+            "minute_queue_queued": int(_qs.get("queued_count") or 0),
             "dispatched_this_round": v1r_dispatched,
             "last_success_at": now_dt.strftime("%H:%M:%S") if v1r_status in ("healthy", "degraded") and v1r_scanned > 0 else SCANNER_STATE.get("v1_research_pool", {}).get("last_success_at", ""),
             "last_error": v1r_err,

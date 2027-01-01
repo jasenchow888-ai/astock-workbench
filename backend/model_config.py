@@ -12,7 +12,8 @@ MODEL_CONFIG_VERSION = "v1.9.4-quant-1"
 # Chapter 4 & 5: Rolling intraday forecast & minute archive capacity parameters
 ROLLING_CONFIG = {
     "horizons_min": (1, 3, 5, 15, 30),
-    "intraday_rolling_horizons": (5, 15, 30),
+    "horizons_min_extended": (1, 3, 5, 15, 30, 60),
+    "intraday_rolling_horizons": (5, 15, 30, 60),
     "experimental_horizons": (1, 3),
     "ewma_lambda": 0.94,
     "minute_close_buffer_sec": 3,

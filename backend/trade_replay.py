@@ -612,7 +612,7 @@ def review(*, limit=100, account_type="real", now=None):
     complete = [r for r in out if r["status"] == "complete"]
     touched = sum(r["all_three_touch"] is True for r in complete)
     assumed_stop_count = sum(1 for r in out if r.get("hard_stop_assumed"))
-    personal_summary = build_personal_diagnostics(out)
+    personal_summary = build_personal_diagnostics(out, cfg=cfg)
     return dict(
         account_type=account_type,
         allocation_count=len(out),
@@ -630,14 +630,50 @@ def review(*, limit=100, account_type="real", now=None):
     )
 
 
-def build_personal_diagnostics(rows: list[dict]) -> dict:
-    """Item #16: Summarize personal trading patterns strictly from real/imported local FIFO rows (never fabricates trades)."""
-    complete = [r for r in rows if r.get("status") == "complete"]
+def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, since_date: str = "2026-12-15") -> dict:
+    """§8: Summarize personal real-trade patterns strictly from local/imported FIFO rows (since 2026-12-15 or all).
+    NEVER fabricates trades when local records or minute history are missing.
+    """
+    scoped = [r for r in rows if not since_date or str(r.get("buy_day") or r.get("buy_date") or "") >= since_date]
+    complete = [r for r in scoped if r.get("status") == "complete"]
+    max_risk_budget = float((cfg or {}).get("max_risk_yuan") or 500.0)
+
+    # Even if minute archive is incomplete, summarize fee drag & risk budget across all closed allocations!
+    all_n = len(scoped)
+    all_net = round(sum(float(r.get("realized_net") or 0.0) for r in scoped), 2) if scoped else 0.0
+    assumed_stops = sum(1 for r in scoped if r.get("hard_stop_assumed"))
+    frozen_plan_matched = sum(1 for r in scoped if not r.get("hard_stop_assumed"))
+    risk_over_budget = 0
+    est_fees_total = 0.0
+    for r in scoped:
+        qty = int(r.get("shares") or 0)
+        bpx = float(r.get("buy_price") or 0.0)
+        spx = float(r.get("sell_price") or 0.0)
+        stp = float(r.get("hard_stop_ref") or 0.0)
+        if qty > 0 and bpx > 0:
+            gross_b = qty * bpx
+            gross_s = qty * spx
+            est_fees_total += max(5.0, gross_b * 0.00025) + max(5.0, gross_s * 0.00025) + gross_s * 0.0005 + (gross_b + gross_s) * 0.00001
+            if stp > 0 and (bpx - stp) * qty > max_risk_budget + 1e-6:
+                risk_over_budget += 1
+
     if not complete:
         return {
             "status": "data_insufficient",
+            "since_date": since_date,
+            "total_allocations_in_window": all_n,
             "complete_allocations": 0,
-            "note": "当前账本尚无满足完整三日分钟归档的已平仓交割记录；请在本机导入交割单或积累完整分钟数据后再分析个人交易规律，绝不编造历史数据。",
+            "actual_realized_net_sum": all_net,
+            "estimated_fee_drag_yuan": round(est_fees_total, 2),
+            "frozen_plan_matched_count": frozen_plan_matched,
+            "missing_stop_record_count": assumed_stops,
+            "risk_budget_exceeded_count": risk_over_budget,
+            "note": (
+                f"自 {since_date} 起检测到 {all_n} 笔已平仓分配，但尚无满足完整三日分钟归档的记录；"
+                "已如实标注历史分钟缺失，绝不编造交割单或盘中路径。请在本机导入脱敏交割单并持续归档真实分钟后复盘。"
+                if all_n > 0
+                else f"当前账本自 {since_date} 起尚无已平仓真实交割记录；请在本机导入申万宏源脱敏交割单后再进行个人交易规律诊断，绝不虚构数据。"
+            ),
             "improvement_directions": [],
         }
     n = len(complete)
@@ -646,6 +682,9 @@ def build_personal_diagnostics(rows: list[dict]) -> dict:
     mfe_vals = [float(r["mfe_pct"]) for r in complete if r.get("mfe_pct") is not None]
     mae_vals = [float(r["mae_pct"]) for r in complete if r.get("mae_pct") is not None]
     touch_be = sum(1 for r in complete if r.get("all_three_touch") is True)
+    rebound_after_exit = sum(
+        1 for r in complete if r.get("after_sell_touch") or r.get("same_day_after_sell_touch")
+    )
     premature_exits = sum(
         1
         for r in complete
@@ -662,21 +701,31 @@ def build_personal_diagnostics(rows: list[dict]) -> dict:
         if (r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("triggered")
         and (r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("vs_no_addon_t3") is not None
     ]
+    wrong_addon_cnt = sum(1 for d in addon_diffs if d < 0)
     dirs = []
     if premature_exits > 0:
         dirs.append(f"存在 {premature_exits}/{n} 笔亏损卖出后先触保本（未先破硬止损）的过早卖出样本，可结合因果保本/利润保护规则复核。")
     if be_rule_sum > actual_net + 1.0:
         dirs.append(f"预设因果保本/止损规则合计 {be_rule_sum:.2f} 元优于实际 {actual_net:.2f} 元，说明退出纪律比主观盘中情绪更稳。")
+    if risk_over_budget > 0:
+        dirs.append(f"有 {risk_over_budget}/{all_n} 笔初始硬止损敞口超过账户单笔风险预算({max_risk_budget:.0f}元)，需先收紧仓位再谈补仓。")
     if addon_diffs and sum(addon_diffs) < 0:
-        dirs.append(f"有限补仓情景较不补仓合计 {sum(addon_diffs):+.2f} 元，暂未见补仓净改善，严禁因下跌摊薄盲目补仓。")
+        dirs.append(f"有限补仓情景较不补仓合计 {sum(addon_diffs):+.2f} 元（{wrong_addon_cnt}/{len(addon_diffs)} 笔恶化），严禁因下跌摊薄盲目补仓。")
     if not dirs:
         dirs.append("当前样本量较小，建议继续按统一策略记录实盘与模拟盘交割单并保持分钟归档完整。")
     return {
         "status": "ok",
+        "since_date": since_date,
+        "total_allocations_in_window": all_n,
         "complete_allocations": n,
         "actual_realized_net_sum": actual_net,
+        "estimated_fee_drag_yuan": round(est_fees_total, 2),
         "actual_win_rate": round(wins / n, 4),
         "selection_quality_touch_be_rate": round(touch_be / n, 4),
+        "rebound_after_exit_count": rebound_after_exit,
+        "frozen_plan_matched_count": frozen_plan_matched,
+        "missing_stop_record_count": assumed_stops,
+        "risk_budget_exceeded_count": risk_over_budget,
         "mean_mfe_pct": round(sum(mfe_vals) / len(mfe_vals), 3) if mfe_vals else None,
         "mean_mae_pct": round(sum(mae_vals) / len(mae_vals), 3) if mae_vals else None,
         "premature_exit_count": premature_exits,
@@ -688,5 +737,6 @@ def build_personal_diagnostics(rows: list[dict]) -> dict:
         },
         "addon_vs_no_addon_sum": round(sum(addon_diffs), 2) if addon_diffs else None,
         "addon_triggered_count": len(addon_diffs),
+        "wrong_addon_count": wrong_addon_cnt,
         "improvement_directions": dirs,
     }

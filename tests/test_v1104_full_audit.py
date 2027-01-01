@@ -92,6 +92,8 @@ class V1104FullAuditTests(unittest.TestCase):
         ]
         market_red = {"level": "red", "light": "红灯", "v1_eligible": False, "entry_blocked": True, "index_fresh": True, "quote_time": "2026-12-30 10:14:50"}
 
+        db.save_settings({"discovery": {"push_live_enabled": True, "v1_research_external_push": True}})
+
         def _fake_bars(c):
             if c == codes[0]:
                 raise RuntimeError("injected_disk_error_for_audit")
@@ -129,6 +131,7 @@ class V1104FullAuditTests(unittest.TestCase):
         day = "2026-12-30"
         bars = _make_daily_bars(75, 10.0)
         l5 = min(b["low"] for b in bars[-5:])
+        db.save_settings({"discovery": {"push_live_enabled": True, "v1_research_external_push": True}})
         db.upsert_watchlist({
             "code": "600888", "name": "星标五日低点股", "status": "focus",
             "strategy_id": "v1_5d_low_research", "buy_plan_price": 0.0,
@@ -231,21 +234,25 @@ class V1104FullAuditTests(unittest.TestCase):
         self.assertEqual(f3["horizons"]["T+1"]["target_date"], "2026-12-31")
         self.assertGreater(f3["horizons"]["T+1"]["target_date"], "2026-12-30")
 
-        # Online trained model bundle integration
+        # Online trained model bundle integration (strictly anchored on completed close signal_date=2026-12-29!)
         tmp = out["trained_model_parallel"]
         self.assertTrue(tmp["ok"])
-        self.assertEqual(tmp["bundle_version"], "v1.10.4")
-        self.assertEqual(tmp["horizons"]["T+1_close"]["target_date"], "2026-12-31")
+        self.assertTrue(str(tmp["bundle_version"]).startswith("v1.10.4"))
+        self.assertEqual(tmp["signal_date"], "2026-12-29")
+        self.assertEqual(tmp["horizons"]["T+1_close"]["target_date"], "2026-12-30")
+        self.assertEqual(tmp["horizons"]["T+2_close"]["target_date"], "2026-12-31")
         self.assertIn("naive_persistence", tmp["horizons"]["T+3_close"]["models"])
         self.assertIn("ridge", tmp["horizons"]["T+3_close"]["models"])
 
-        # Verify matured prediction once 2026-12-31 bar arrives (and confirm frozen row was NOT overwritten!)
+        # Verify matured predictions once 2026-12-30 & 2026-12-31 confirmed bars arrive!
         bars_with_31 = bars + [
             {"date": "2026-12-30", "open": px, "high": px + 0.1, "low": px - 0.1, "close": px + 0.05, "volume": 50000},
             {"date": "2026-12-31", "open": px + 0.06, "high": px + 0.15, "low": px - 0.05, "close": px + 0.10, "volume": 50000},
         ]
-        ver = mi.verify_matured_predictions("600701", bars_with_31)
-        self.assertGreaterEqual(ver["verified"], 4)  # T+1_open & T+1_close across >= 2 models
+        ver = mi.verify_matured_predictions(
+            "600701", bars_with_31, now_bj=dt.datetime(2026, 12, 31, 15, 10, tzinfo=md.BJ_TZ)
+        )
+        self.assertGreaterEqual(ver["verified"], 4)  # T+1_open/close + T+2_close across >= 2 models
         lb = mi.get_daily_model_leaderboard()
         self.assertTrue(any(r["verified_n"] >= 1 for r in lb["rows"]))
 

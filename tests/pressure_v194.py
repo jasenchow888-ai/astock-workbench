@@ -62,7 +62,7 @@ def run():
             quotes_override=quotes,
             minutes_fetcher=lambda code: next_bars,
         )
-        assert first["actions"]["rolling_generated"] == 375, first
+        assert first["actions"]["rolling_generated"] == 450, first  # 25 stocks * 3 families * 6 horizons (1/3/5/15/30/60m)
         assert second["actions"]["rolling_verified"] == 225, second
         return first["actions"], second["actions"]
 

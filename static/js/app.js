@@ -2754,12 +2754,19 @@ function bindEvents() {
         const tmp = d.trained_model_parallel || {};
         let mLines = "";
         if (tmp.ok && tmp.horizons) {
-          const t3m = tmp.horizons["T+3_close"]?.models || {};
-          const items = Object.values(t3m).map(m => `${esc(m.model_name)}: ${f(m.pred_price)}(${m.pred_chg_pct >= 0 ? "+" : ""}${m.pred_chg_pct}%, 80% ${f(m.low80)}~${f(m.high80)})`).join(" ｜ ");
-          if (items) mLines = `<br><b>在线并行研究模型（${esc(tmp.bundle_version || "v1.10.4")} · T+3收盘 ${esc(tmp.horizons["T+3_close"]?.target_date || "--")}）</b>：<br>${items}`;
+          const t3h = tmp.horizons["T+3_close"] || {};
+          const t3m = t3h.models || {};
+          const items = Object.values(t3m).map(m => `${esc(m.model_name)}: ${f(m.pred_price)}(${m.pred_chg_pct >= 0 ? "+" : ""}${m.pred_chg_pct}%, 80% ${f(m.low80)}~${f(m.high80)}${m.frozen_from_db ? "·已冻结" : ""})`).join(" ｜ ");
+          const unavail = Object.entries(tmp.per_model_status || {}).filter(([, v]) => !v.active).map(([k, v]) => `${k}未激活(${v.reason})`).join("；");
+          const degNote = tmp.degradation_note ? `<br><span class="muted">特征降级说明：${esc(tmp.degradation_note)}</span>` : "";
+          const unavailNote = unavail ? `<br><span class="muted" style="color:#b45309">模型状态：${esc(unavail)}</span>` : "";
+          if (items) mLines = `<br><b>在线并行日线收盘模型（${esc(tmp.bundle_version || "v1.10.4.1")} · 信息截止 ${esc(tmp.info_cutoff || "--")} → T+3收盘 ${esc(t3h.target_date || "--")} · 口径 ${esc(tmp.feature_mode || "--")}）</b>：<br>${items}${degNote}${unavailNote}<br><span class="muted">${esc(tmp.intraday_model_scope_note || "")}</span>`;
+        } else if (tmp.reason) {
+          mLines = `<br><span class="muted" style="color:#b45309">在线并行日线模型未激活：${esc(tmp.reason)}</span>`;
         }
+        const staleWarn = d.quote && d.quote.fresh === false ? `<span style="color:#b91c1c;font-weight:600"> ⚠️ 实时报价已过期或非交易时段（${esc(d.quote.source_time || "未知")}）</span>` : "";
         out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">
-          <b>持仓条件风险观察 · ${esc(d.code)}（${d.account_type === "paper" ? "模拟盘" : "实盘"}）</b>（仅观察，不放宽硬保护）<br>
+          <b>持仓条件风险观察 · ${esc(d.code)}（${d.account_type === "paper" ? "模拟盘" : "实盘"}）</b>（仅观察，不放宽硬保护）${staleWarn}<br>
           总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）· 保本 ${f(a.breakeven)} · 最严硬止损 ${f(a.strictest_hard_stop)}<br>
           参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)} · 今日(${esc(trs.trade_date || "--")})高 ${f(trs.day_high)} / 低 ${f(trs.day_low)}<br>
           结构：前5日低 ${f(st.prior_l5)} · 日K黄线MA20 ${f(st.daily_ma20)} · 分时VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>

@@ -226,16 +226,31 @@ def serve_index():
 
 @app.get(READ_ONLY_RESEARCH_PREFIX + "v1104-summary")
 def api_quant_research_v1104_summary():
-    """Return latest v1.10.4 leak-free expanded study + historical comparison (never mutates old reports)."""
+    """Return latest v1.10.4.1 & v1.10.4 leak-free expanded studies + historical comparison (never mutates old reports)."""
+    v11041_path = Path(BASE_DIR) / "docs" / "reports" / "v11041" / "v11041_study.json"
     v1104_path = Path(BASE_DIR) / "docs" / "reports" / "v1104" / "v1104_leakfree_study.json"
     v1103_path = Path(BASE_DIR) / "docs" / "reports" / "v1103" / "expanded_2021_2026_benchmark.json"
     out = {
+        "has_v11041": v11041_path.is_file(),
         "has_v1104": v1104_path.is_file(),
         "has_v1103": v1103_path.is_file(),
         "has_v1100": (RESEARCH_REPORT_DIR / "development.json").is_file(),
+        "v11041": None,
         "v1104": None,
         "history_comparison": [],
     }
+    if v11041_path.is_file():
+        data41 = json.loads(v11041_path.read_text(encoding="utf-8"))
+        out["v11041"] = data41
+        pm41 = data41.get("panel_meta") or {}
+        out["history_comparison"].append({
+            "version": "v1.10.4.1",
+            "label": "可执行T+1开盘回测 + 分波动率共形校准 + 18f/17f双模型复核",
+            "symbols": pm41.get("panel_symbols"),
+            "rows": pm41.get("panel_rows"),
+            "test_window": "2026-01-05..2026-12-31 (2026复核测试，非首次未揭封)",
+            "leak_free": True,
+        })
     if v1104_path.is_file():
         data4 = json.loads(v1104_path.read_text(encoding="utf-8"))
         out["v1104"] = data4
@@ -282,9 +297,29 @@ def api_quant_research(artifact: str):
 
 
 @app.get("/api/models/leaderboard")
-def api_models_leaderboard(horizon: str = ""):
+def api_models_leaderboard(horizon: str = "", window_days: int | None = None, breakdown_by: str = ""):
     from backend import model_inference
-    return model_inference.get_daily_model_leaderboard(horizon=horizon.strip() or None)
+    return model_inference.get_daily_model_leaderboard(
+        horizon=horizon.strip() or None,
+        window_days=window_days,
+        breakdown_by=breakdown_by.strip() or None,
+    )
+
+
+@app.get("/api/models/self-check")
+def api_models_self_check():
+    from backend import model_inference
+    return model_inference.dependency_self_check()
+
+
+@app.get("/api/forecast/status")
+def api_forecast_status():
+    from backend import forecast_scheduler, model_inference
+    return {
+        "scheduler": forecast_scheduler.get_scheduler_status(with_stats=True),
+        "daily_models": model_inference.get_bundle_status(),
+        "verification_counts": model_inference.get_verification_counts(),
+    }
 
 
 def _clean_code6(code: str) -> str:
@@ -299,22 +334,25 @@ def api_models_predict(code: str):
     from backend import market_data, model_inference
     c6 = _clean_code6(code)
     now_bj = now_beijing()
-    day = now_bj.date().isoformat()
     raw_b = market_data.load_stock_bars(c6)
     bars, is_demo = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
     if is_demo or not bars:
         return {"ok": False, "code": c6, "reason": "缺少真实历史日线，拒绝预测"}
-    ver = model_inference.verify_matured_predictions(c6, bars)
-    raw_idx = market_data.load_index_bars("sh000001")
-    idx_b, idx_demo = (raw_idx[0], bool(raw_idx[1])) if isinstance(raw_idx, tuple) else (raw_idx, False)
-    as_of = None
-    if (now_bj.hour, now_bj.minute) < (15, 5):
-        as_of = max((b["date"] for b in bars if str(b.get("date") or "")[:10] < day), default=None)
+    ver = model_inference.verify_matured_predictions(c6, bars, now_bj=now_bj)
+    idx_b, idx_demo = market_data.load_index_bars()
+    fmap = market_data.load_fundamentals_map() or {}
+    umap = market_data.load_universe_map() or {}
+    sec = (fmap.get(c6) or {}).get("sector") or (umap.get(c6) or {}).get("sector") or ""
     res = model_inference.predict_parallel_t1_t3(
-        c6, bars, index_bars=None if idx_demo else idx_b,
-        as_of_date=as_of, anchor_trading_day=day, persist_frozen=True,
+        c6,
+        bars,
+        index_bars=None if idx_demo else idx_b,
+        sector=sec,
+        now_bj=now_bj,
+        persist_frozen=True,
     )
     res["matured_verified_now"] = ver.get("verified", 0)
+    res["unobservable_marked_now"] = ver.get("unobservable", 0)
     return res
 
 
@@ -1617,10 +1655,20 @@ def api_discovery_status():
 
 @app.post("/api/discovery/toggle")
 def api_discovery_toggle(payload: dict):
-    """独立切换全市场盘中发现开关与动态发现正式手机推送开关（绝不按日期自动解锁，关闭发现时保留作废/额度与实盘持仓风控）"""
+    """独立切换全市场盘中发现开关、五日低点研究开关与外部手机推送开关（绝不按日期自动解锁）"""
     patch_disc = {}
     if "enabled" in payload:
         patch_disc["enabled"] = bool(payload["enabled"])
+    if "v1_research_enabled" in payload:
+        patch_disc["v1_research_enabled"] = bool(payload["v1_research_enabled"])
+    if "v1_research_external_push" in payload:
+        want_v1r_push = bool(payload["v1_research_external_push"])
+        if want_v1r_push and not _enabled_external_channels():
+            raise HTTPException(
+                status_code=400,
+                detail="尚未启用任何手机通知通道（钉钉/飞书/QQ邮箱），禁止开启五日低点研究外部推送。",
+            )
+        patch_disc["v1_research_external_push"] = want_v1r_push
     if "push_live_enabled" in payload:
         want_live = bool(payload["push_live_enabled"])
         if want_live and not _enabled_external_channels():
