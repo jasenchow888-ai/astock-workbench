@@ -107,7 +107,7 @@ class TestV11041DeepClosure(unittest.TestCase):
 
         with patch.object(md, "load_stock_bars", return_value=(bars, False)), \
              patch.object(md, "load_index_bars", side_effect=_strict_zero_arg_index), \
-             patch.object(main_app, "now_beijing", return_value=dt.datetime(2026, 12, 30, 10, 15, 0, tzinfo=md.BJ_TZ)):
+             patch.object(main_app, "now_beijing", return_value=dt.datetime(2026, 12, 30, 9, 15, 0, tzinfo=md.BJ_TZ)):
             st_pred, pred_body = _asgi_request(main_app.app, "GET", "/api/models/predict/600701")
             self.assertEqual(st_pred, 200)
             self.assertTrue(pred_body["ok"], pred_body)
@@ -266,13 +266,17 @@ class TestV11041DeepClosure(unittest.TestCase):
              patch.object(md, "load_index_bars", return_value=(idx_bars, False)), \
              patch.object(md, "load_fundamentals_map", return_value={}), \
              patch.object(md, "load_universe_map", return_value={"600703": {"name": "调度测试股", "sector": "电子"}}):
+            res0 = fsched.run_forecast_cycle(
+                now_bj=dt.datetime(2026, 12, 30, 9, 15, 0, tzinfo=md.BJ_TZ),
+            )
             res1 = fsched.run_forecast_cycle(
                 now_bj=dt.datetime(2026, 12, 30, 9, 41, 10, tzinfo=md.BJ_TZ),
                 quotes_override={"600703": {"is_live": True, "is_demo": False, "price": 13.03, "open": 13.0, "time": "20261230094105"}},
                 minutes_fetcher=lambda _c: {"is_live": True, "bars": m1_sample},
             )
+        self.assertTrue(res0["ok"])
+        self.assertGreater(res0["actions"]["daily_model_new_frozen"], 0)
         self.assertTrue(res1["ok"])
-        self.assertGreater(res1["actions"]["daily_model_generated"], 0)
         self.assertGreater(res1["actions"]["rolling_generated"], 0)
         # Confirm 60m rolling forecast was generated!
         with db.get_conn() as c:
@@ -412,7 +416,7 @@ class TestV11041DeepClosure(unittest.TestCase):
         """§10.1-§10.2: Verify storage.VERSION=='1.8.0' and new tables included in upgrade_inplace.HASHED_TABLES."""
         self.assertEqual(storage.VERSION, "1.8.0")
         hashed_names = {t for t, _ in upgrade_inplace.HASHED_TABLES}
-        for req in ("daily_model_predictions", "daily_model_forecasts", "v1_research_signal_state"):
+        for req in ("daily_model_predictions", "daily_model_forecasts", "v1_research_signal_states", "daily_forecast_audit"):
             self.assertIn(req, hashed_names)
         self.assertIn("docs/reports/v11041", upgrade_inplace.PROGRAM_ITEMS)
         self.assertIn("安装量化依赖.bat", upgrade_inplace.PROGRAM_ITEMS)

@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.10.4.1</title>
+  <title>A股一体化选股与盯盘工作台 v1.10.4.2</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.10.4.1" />
-  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.4.1" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.10.4.2" />
+  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.4.2" />
 </head>
 <body>
   <div class="app-shell">
@@ -17,7 +17,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">v1.10.4.1 · 智能预测与监控闭环修正版</div>
+        <div class="brand-sub">v1.10.4.2 · 智能预测与监控闭环修正版</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -889,7 +889,7 @@
             </div>
           </div>
           <div id="v1104ResearchCard" class="card">
-            <p class="muted">正在加载 v1.10.4.1 无泄漏扩展复核与在线并行模型排行榜…</p>
+            <p class="muted">正在加载 v1.10.4.2 无泄漏扩展复核与在线并行模型排行榜…</p>
           </div>
           <div class="card">
             <div class="card-head research-toolbar">
@@ -1124,9 +1124,16 @@
                     </div>
                   </div>
                 </div>
-                <div style="display:grid;gap:6px;margin-bottom:10px">
-                  <label><input id="s_holding_exit_observation" type="checkbox"> 持仓回本与冲高回落观察（每日每批次各一次）</label>
-                  <label><input id="s_holding_add_observation" type="checkbox"> 持仓企稳复核提醒（每股每日一次，100股风险试算，不是加仓指令）</label>
+                <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:10px;background:#fafcff">
+                  <div style="font-weight:600;font-size:12.5px;margin-bottom:6px">研究观察与持仓辅助提醒独立开关（与持仓硬止损严格隔离，绝不擅自外发）</div>
+                  <div style="display:grid;gap:6px;font-size:12.5px">
+                    <label><input id="s_v1_research_enabled" type="checkbox"> 1. 五日低点动态研究监控（全市场轮转观察，红/黄/绿灯均报告，不占正式额度与资金）</label>
+                    <label><input id="s_v1_research_signal_watch" type="checkbox"> 2. 五日低点重点星标研究监控（对全部重点星标同步运行六阶段状态机观察）</label>
+                    <label><input id="s_v1_research_external_push" type="checkbox"> 3. 五日低点研究手机提醒（默认关闭；动态外发同时受「动态正式推手机」总开关与已启用通道约束）</label>
+                    <label><input id="s_holding_exit_observation" type="checkbox"> 4. 持仓回本及冲高回落观察（每日每批次各一次，仅客观提示）</label>
+                    <label><input id="s_holding_add_observation" type="checkbox"> 5. 持仓企稳及补仓条件复核提醒（每股每日一次，100股风险试算，绝非加仓指令且不放宽硬止损）</label>
+                  </div>
+                  <div id="researchSwitchSummaryBox" class="muted" style="margin-top:8px;padding:7px 9px;background:#fff;border:1px dashed var(--border-strong);border-radius:6px;font-size:11.5px;line-height:1.55"></div>
                 </div>
                 <label class="checkbox-row" style="padding-top:4px;margin-bottom:8px">
                   <input id="s_auto_start_monitor" type="checkbox" />
@@ -1360,13 +1367,13 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.10.4.1"></script>
-  <script src="/static/js/forecast_chart.js?v=1.10.4.1"></script>
-  <script src="/static/js/operations.js?v=1.10.4.1"></script>
-  <script src="/static/js/coach.js?v=1.10.4.1"></script>
-  <script src="/static/js/trajectory.js?v=1.10.4.1"></script>
-  <script src="/static/js/ledger.js?v=1.10.4.1"></script>
-  <script src="/static/js/quant_research.js?v=1.10.4.1"></script>
-  <script src="/static/js/app.js?v=1.10.4.1"></script>
-<script src="/static/js/storage.js?v=1.10.4.1"></script></body>
+  <script src="/static/js/chart.js?v=1.10.4.2"></script>
+  <script src="/static/js/forecast_chart.js?v=1.10.4.2"></script>
+  <script src="/static/js/operations.js?v=1.10.4.2"></script>
+  <script src="/static/js/coach.js?v=1.10.4.2"></script>
+  <script src="/static/js/trajectory.js?v=1.10.4.2"></script>
+  <script src="/static/js/ledger.js?v=1.10.4.2"></script>
+  <script src="/static/js/quant_research.js?v=1.10.4.2"></script>
+  <script src="/static/js/app.js?v=1.10.4.2"></script>
+<script src="/static/js/storage.js?v=1.10.4.2"></script></body>
 </html>

@@ -767,6 +767,130 @@ def stream_partitioned_study(
     return out
 
 
+PERSONAL_PLAYBOOK_HYPOTHESES_PROTOCOL = {
+    "protocol_version": "minute-playbook-hypotheses-v1.10.4.2",
+    "min_complete_trading_days_required": MIN_TRAIN + MIN_CAL + MIN_TEST,
+    "min_exploratory_days_required": 30,
+    "evidence_separation_rules": {
+        "real_trade_sample": "仅来自用户实盘账本或经脱敏核验的真实交割单，独立统计真实费后净收益。",
+        "strategy_backtest": "严格因果执行规则仿真（含 T+1、跌停不可成交、滑点与精确税费），严禁事后最高价成交。",
+        "historical_price_touch_stats": "纯历史价格触达频次统计（未含成交冲击），不可直接等同于可实现盈利。",
+    },
+    "hypotheses": [
+        {
+            "id": "H1_near_l5_real_stabilization",
+            "name": "接近前五日低点后的真实企稳",
+            "causal_definition": "价格位于前5个完整交易日最低价 L5 附近且连续 ≥3 根已完成 1m K 线抬高并收稳。",
+            "primary_metrics": ["t1_t3_net_return", "breakeven_touch_rate", "hit_stop_first_rate"],
+        },
+        {
+            "id": "H2_daily_ma20_rising",
+            "name": "日线 MA20 向上过滤",
+            "causal_definition": "截至信号前一日收盘 MA20(t-1) > MA20(t-6) 且斜率为正。",
+            "primary_metrics": ["same_day_paired_diff", "max_drawdown"],
+        },
+        {
+            "id": "H3_intraday_vwap_rising",
+            "name": "分时 VWAP 向上与站稳",
+            "causal_definition": "单位校验通过后的真实累计成交额/成交股数 VWAP 向上，且最新已完成 1m 收盘站上 VWAP。",
+            "primary_metrics": ["post_signal_mfe", "post_signal_mae", "net_payoff_ratio"],
+        },
+        {
+            "id": "H4_shrink_pullback_expand_rebound",
+            "name": "缩量回踩与放量反弹",
+            "causal_definition": "回踩段相对同时间段均量萎缩，企稳阳线放量恢复。",
+            "primary_metrics": ["same_day_paired_diff_95ci", "win_rate"],
+        },
+        {
+            "id": "H5_high_open_first_wave_causal_peak",
+            "name": "高开首波因果局部高峰",
+            "causal_definition": "09:31–10:30 区间内 bar[i] 高点高于前后两根且 bar[i+1] 收盘回落，严格在 bar[i+1] 收盘后确认。",
+            "primary_metrics": ["causal_exit_vs_t1_close_net", "post_peak_drawdown"],
+        },
+        {
+            "id": "H6_low_open_ten_oclock_stabilization",
+            "name": "低开 10 点前后企稳反弹",
+            "causal_definition": "低开（开盘<昨收-0.5%）后在 09:50–10:30 区间形成抬高低点并重新站上 VWAP。",
+            "primary_metrics": ["rebound_to_breakeven_rate", "stop_hit_rate"],
+        },
+        {
+            "id": "H7_breakeven_vs_stop_first_hit_order",
+            "name": "回本与硬止损首次触达顺序",
+            "causal_definition": "按 1m 顺序逐根扫描先触保本还是先触硬止损；同根同时触及强制标为 same_bar_unknown，绝不择优。",
+            "primary_metrics": ["hit_breakeven_first_pct", "hit_stop_first_pct", "same_bar_unknown_pct"],
+        },
+        {
+            "id": "H8_post_breakeven_hold_and_profit_protection",
+            "name": "盘中首次回本后的继续持有与利润保护",
+            "causal_definition": "首次触及扣费保本后，比较立即保本离场、移动利润保护回撤退出与持有至收盘的费后净收益。",
+            "primary_metrics": ["net_return_diff", "p10_tail_loss", "fee_drag_pct"],
+        },
+    ],
+}
+
+
+def get_minute_playbook_protocol(db_path=None):
+    """P2-13: Return pre-registered minute playbook verification protocol and honest data readiness status."""
+    distinct_days = 0
+    complete_stock_days = 0
+    distinct_codes = 0
+    date_range = [None, None]
+    db_checked = False
+    if db_path is not None and Path(db_path).is_file():
+        db_checked = True
+        try:
+            with sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only=ON")
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='minute_bars'"
+                ).fetchone()
+                if has_tbl:
+                    rows = conn.execute(
+                        """SELECT trade_date, code, COUNT(*) AS n
+                           FROM minute_bars
+                           WHERE bar_kind='minute_ohlc' AND source=? AND complete=1
+                           GROUP BY trade_date, code
+                           HAVING COUNT(*) >= 240""",
+                        (SOURCE,),
+                    ).fetchall()
+                    days_set = sorted({str(r["trade_date"]) for r in rows})
+                    codes_set = {str(r["code"]) for r in rows}
+                    distinct_days = len(days_set)
+                    complete_stock_days = len(rows)
+                    distinct_codes = len(codes_set)
+                    if days_set:
+                        date_range = [days_set[0], days_set[-1]]
+        except Exception:
+            pass
+
+    min_req = PERSONAL_PLAYBOOK_HYPOTHESES_PROTOCOL["min_complete_trading_days_required"]
+    min_exp = PERSONAL_PLAYBOOK_HYPOTHESES_PROTOCOL["min_exploratory_days_required"]
+    if distinct_days >= min_req:
+        readiness = "ready_for_holdout_study"
+        readiness_label = f"已满足正式分钟留出研究门槛（{distinct_days} >= {min_req} 个完整交易日）"
+    elif distinct_days >= min_exp:
+        readiness = "exploratory_only"
+        readiness_label = f"仅满足探索性统计（{distinct_days}/{min_req} 个完整交易日），尚未达正式训练+校准+测试门槛"
+    else:
+        readiness = "pending_real_minute_data"
+        readiness_label = f"待真实分钟数据积累（当前 {distinct_days} 个完整交易日，探索至少需 {min_exp} 天，正式留出需 {min_req} 天；绝不伪造分钟研究通过结果）"
+
+    return {
+        **PERSONAL_PLAYBOOK_HYPOTHESES_PROTOCOL,
+        "readiness_status": readiness,
+        "readiness_label": readiness_label,
+        "db_checked": db_checked,
+        "observed_archive": {
+            "distinct_complete_trading_days": distinct_days,
+            "complete_stock_days": complete_stock_days,
+            "distinct_codes": distinct_codes,
+            "date_range": date_range,
+        },
+        "note": "所有 8 项分钟级打法假说已预先固化检验口径；区分实盘成交样本、因果策略回测与纯历史触达统计，缺真实分钟数据时如实标注待积累。",
+    }
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database",required=True,type=Path,help="本机量化分钟库或经授权的只读账本备份")

@@ -224,6 +224,13 @@ def serve_index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html" if store.active else "recovery.html"))
 
 
+@app.get(READ_ONLY_RESEARCH_PREFIX + "minute-protocol")
+def api_quant_research_minute_protocol():
+    """P2-13: Return pre-registered minute playbook verification protocol & honest archive readiness."""
+    from backend import minute_study
+    return minute_study.get_minute_playbook_protocol(db.DB_PATH)
+
+
 @app.get(READ_ONLY_RESEARCH_PREFIX + "v1104-summary")
 def api_quant_research_v1104_summary():
     """Return latest v1.10.4.1 & v1.10.4 leak-free expanded studies + historical comparison (never mutates old reports)."""
@@ -297,19 +304,20 @@ def api_quant_research(artifact: str):
 
 
 @app.get("/api/models/leaderboard")
-def api_models_leaderboard(horizon: str = "", window_days: int | None = None, breakdown_by: str = ""):
+def api_models_leaderboard(horizon: str = "", window_days: int | None = None, breakdown_by: str = "", feature_mode: str = ""):
     from backend import model_inference
     return model_inference.get_daily_model_leaderboard(
         horizon=horizon.strip() or None,
         window_days=window_days,
         breakdown_by=breakdown_by.strip() or None,
+        feature_mode=feature_mode.strip() or None,
     )
 
 
 @app.get("/api/models/self-check")
-def api_models_self_check():
+def api_models_self_check(smoke: bool = True):
     from backend import model_inference
-    return model_inference.dependency_self_check()
+    return model_inference.dependency_self_check(run_smoke_predict=smoke)
 
 
 @app.get("/api/forecast/status")
@@ -334,23 +342,40 @@ def api_models_predict(code: str):
     from backend import market_data, model_inference
     c6 = _clean_code6(code)
     now_bj = now_beijing()
-    raw_b = market_data.load_stock_bars(c6)
-    bars, is_demo = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
-    if is_demo or not bars:
-        return {"ok": False, "code": c6, "reason": "缺少真实历史日线，拒绝预测"}
-    ver = model_inference.verify_matured_predictions(c6, bars, now_bj=now_bj)
+    fresh_res = market_data.load_stock_bars_for_forecast(c6, now_bj=now_bj)
+    if fresh_res.get("is_demo") or not fresh_res.get("bars"):
+        return {
+            "ok": False, "code": c6,
+            "reason_code": fresh_res.get("status", "demo_rejected"),
+            "reason": fresh_res.get("reason") or "缺少真实历史日线，拒绝预测",
+        }
+    bars = fresh_res["bars"]
+    ver = model_inference.verify_matured_predictions(
+        c6, bars, now_bj=now_bj, data_source_error=bool(fresh_res.get("data_source_error")),
+    )
     idx_b, idx_demo = market_data.load_index_bars()
     fmap = market_data.load_fundamentals_map() or {}
     umap = market_data.load_universe_map() or {}
     sec = (fmap.get(c6) or {}).get("sector") or (umap.get(c6) or {}).get("sector") or ""
+    nm = (umap.get(c6) or {}).get("name") or ""
     res = model_inference.predict_parallel_t1_t3(
         c6,
         bars,
         index_bars=None if idx_demo else idx_b,
         sector=sec,
+        stock_name=nm,
         now_bj=now_bj,
         persist_frozen=True,
+        enforce_fresh_daily=not fresh_res.get("fresh", True),
     )
+    res["data_freshness"] = {
+        "fresh": bool(fresh_res.get("fresh")),
+        "status": fresh_res.get("status"),
+        "source": fresh_res.get("source"),
+        "last_date": fresh_res.get("last_date"),
+        "expected_date": fresh_res.get("expected_date"),
+        "reason": fresh_res.get("reason"),
+    }
     res["matured_verified_now"] = ver.get("verified", 0)
     res["unobservable_marked_now"] = ver.get("unobservable", 0)
     return res
@@ -1164,14 +1189,25 @@ def portfolio_snapshot():
     return portfolio_risk.snapshot()
 
 @app.get("/api/portfolio/trade-replay")
-def portfolio_trade_replay(account_type:str="real", limit:int=100):
+def portfolio_trade_replay(account_type:str="real", limit:int=100, since_date:str="2026-12-15"):
     from backend import trade_replay
     try:
-        return trade_replay.review(account_type=account_type,limit=limit)
+        return trade_replay.review(account_type=account_type, limit=limit, since_date=since_date)
     except ValueError as exc:
         raise HTTPException(400,str(exc))
     except sqlite3.OperationalError:
         raise HTTPException(503,"本地复盘数据暂不可用，请核对账本与分钟归档")
+
+@app.get("/api/journal/personal-replay")
+def journal_personal_replay(account_type:str="real", limit:int=200, since_date:str="2026-12-15"):
+    """P2-11: One-click personal trade replay from local ledger since 2026-12-15."""
+    from backend import trade_replay
+    try:
+        return trade_replay.review(account_type=account_type, limit=limit, since_date=since_date)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except sqlite3.OperationalError:
+        raise HTTPException(503, "本地复盘数据暂不可用，请核对账本与分钟归档")
 
 @app.post("/api/portfolio/add-preview")
 def add_preview(payload:dict):

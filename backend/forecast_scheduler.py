@@ -151,8 +151,8 @@ def _log_sched_error(source: str, code: str, err: Exception | str, now_bj: dt.da
 
 
 def _verify_all_pending_daily_models(now_bj: dt.datetime, actions: dict, extra_codes: list[str] | None = None) -> None:
-    """§3.6 & §3.9: Verify ALL pending daily model forecasts (including sold or un-starred stocks!),
-    strictly using confirmed closed daily bars (never unclosed intraday bars).
+    """§3.6, §3.9 & P0-2: Verify ALL pending daily model forecasts (including sold or un-starred stocks!),
+    using freshness-checked real closed daily bars (rate-limited remote refresh when local CSV is stale).
     """
     pending_codes = set(model_inference.list_pending_codes())
     if extra_codes:
@@ -160,12 +160,17 @@ def _verify_all_pending_daily_models(now_bj: dt.datetime, actions: dict, extra_c
     for c in sorted(pending_codes):
         db.yield_if_patrol_active(max_wait=0.02)
         try:
-            bars, is_demo = md.load_stock_bars(c, limit=120)
-            if is_demo or not bars:
+            fresh_res = md.load_stock_bars_for_forecast(c, limit=120, now_bj=now_bj)
+            bars = fresh_res.get("bars") or []
+            if fresh_res.get("is_demo") or not bars:
                 continue
-            ver = model_inference.verify_matured_predictions(c, bars, now_bj=now_bj)
+            ver = model_inference.verify_matured_predictions(
+                c, bars, now_bj=now_bj, data_source_error=bool(fresh_res.get("data_source_error")),
+            )
             actions["daily_model_verified"] += int(ver.get("verified", 0)) + int(ver.get("legacy_verified", 0))
+            actions["daily_model_verified_official"] += int(ver.get("verified_official", 0))
             actions["daily_model_unobservable"] += int(ver.get("unobservable", 0))
+            actions["daily_model_missing_retry"] += int(ver.get("missing_data_retry", 0))
         except Exception as exc:
             _log_sched_error("daily_model_verify", c, exc, now_bj)
 
@@ -174,7 +179,9 @@ def _refresh_verification_counts() -> None:
     vc = model_inference.get_verification_counts()
     _SCHED_STATE["pending_count"] = vc.get("pending", 0)
     _SCHED_STATE["verified_count"] = vc.get("verified", 0)
+    _SCHED_STATE["verified_official_count"] = vc.get("verified_official", 0)
     _SCHED_STATE["unobservable_count"] = vc.get("unobservable", 0)
+    _SCHED_STATE["missing_data_retry_count"] = vc.get("missing_data_retry", 0)
 
 
 def _maybe_trigger_postclose_feature_store(
@@ -293,9 +300,7 @@ def run_forecast_cycle(
     sync_feature_store: bool = False,
     fs_retry_backoff_sec: float = 120.0,
 ) -> dict:
-    """Execute one idempotent automation tick for V0/V1/V2, 10-node checks, 1/3/5/15/30/60m rolling forecasts,
-    daily T+1/T+2/T+3 parallel model freeze & verification (without browser!), minute archive, and post-close feature store.
-    """
+    """Execute one idempotent automation tick with P0-1/P0-2/P0-6 truthful accounting."""
     clock = md.now_beijing if now_bj is None else lambda: now_bj
     now_bj = clock()
     today = str(now_bj.date())
@@ -309,10 +314,27 @@ def run_forecast_cycle(
         "v0": 0, "v1": 0, "v2": 0, "node_checks": 0, "m1_backfilled": 0,
         "m1_archived": 0, "daily_eval": 0, "feature_store_auto": 0,
         "rolling_generated": 0, "rolling_verified": 0,
-        "daily_model_generated": 0, "daily_model_verified": 0, "daily_model_unobservable": 0,
+        # P0-6: Strictly separate every daily-model outcome (NEVER conflate read-back with newly generated!)
+        "daily_model_generated": 0,          # == daily_model_new_frozen
+        "daily_model_new_frozen": 0,
+        "daily_model_reused_frozen": 0,
+        "daily_model_verified": 0,
+        "daily_model_verified_official": 0,
+        "daily_model_unobservable": 0,
+        "daily_model_missing_retry": 0,
+        "daily_model_expired_rejected": 0,
+        "daily_model_late": 0,
+        "daily_model_insufficient_data": 0,
+        "daily_model_stale_data": 0,
+        "daily_model_write_failed": 0,
+        "daily_model_inactive": 0,
     }
 
-    # Even on non-trading days or lunch breaks, verify any past-matured daily model predictions cleanly!
+    # Audit any legacy suspicious/late rows non-destructively & verify all pending codes (including sold/un-starred!)
+    try:
+        model_inference.audit_existing_forecasts(now_bj=now_bj)
+    except Exception as exc:
+        _log_sched_error("daily_model_audit", "", exc, now_bj)
     _verify_all_pending_daily_models(now_bj, actions)
 
     if not ledger.trading(today):
@@ -343,7 +365,6 @@ def run_forecast_cycle(
     fmap = md.load_fundamentals_map() or {}
     umap = md.load_universe_map() or {}
 
-    # P0-5: Post-close automatic incremental feature-store update runs EVEN IF holdings & watchlist are empty!
     _maybe_trigger_postclose_feature_store(
         today, hhmm, now_bj, idx_bars, fmap, umap, actions,
         retry_backoff_sec=fs_retry_backoff_sec,
@@ -405,31 +426,50 @@ def run_forecast_cycle(
                     actions[key] += value
             except Exception as exc:
                 _log_sched_error("forecast_m1", code, exc, now_bj)
-        bars, is_demo_bars = md.load_stock_bars(code, limit=200)
-        if is_demo_bars or len(bars) < 62:
+
+        fresh_res = md.load_stock_bars_for_forecast(code, limit=200, now_bj=now_bj)
+        bars = fresh_res.get("bars") or []
+        if fresh_res.get("is_demo") or len(bars) < 62:
+            actions["daily_model_insufficient_data"] += 1
             continue
         sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
         stock_name = (umap.get(code) or {}).get("name") or code
 
-        # 0) §3.1-3.5: Automatic Daily T+1/T+2/T+3 Model Freeze & Verification (works without browser!)
-        # Idempotent via UNIQUE(code, info_cutoff, horizon, target_date, model_name, model_version)
-        try:
-            dm_res = model_inference.predict_parallel_t1_t3(
-                code,
-                bars,
-                index_bars=idx_bars or None,
-                sector=sector,
-                now_bj=now_bj,
-                persist_frozen=True,
-            )
-            if dm_res.get("ok"):
-                actions["daily_model_generated"] += sum(len(h.get("models") or {}) for h in (dm_res.get("horizons") or {}).values())
-                if dm_res.get("runtime_errors"):
+        # 0) P0-1/P0-2/P0-6: Freshness-gated automatic Daily T+1/T+2/T+3 Model Freeze!
+        if not fresh_res.get("fresh"):
+            actions["daily_model_stale_data"] += 1
+        else:
+            try:
+                dm_res = model_inference.predict_parallel_t1_t3(
+                    code,
+                    bars,
+                    index_bars=idx_bars or None,
+                    sector=sector,
+                    stock_name=stock_name,
+                    now_bj=now_bj,
+                    persist_frozen=True,
+                    enforce_fresh_daily=True,
+                )
+                actions["daily_model_new_frozen"] += int(dm_res.get("new_frozen_count", 0))
+                actions["daily_model_generated"] += int(dm_res.get("new_frozen_count", 0))
+                actions["daily_model_reused_frozen"] += int(dm_res.get("reused_frozen_count", 0))
+                actions["daily_model_expired_rejected"] += int(dm_res.get("expired_rejected_count", 0))
+                actions["daily_model_late"] += int(dm_res.get("late_forecast_count", 0))
+                actions["daily_model_write_failed"] += int(dm_res.get("write_failed_count", 0))
+                if not dm_res.get("ok"):
+                    rc = dm_res.get("reason_code", "")
+                    if rc == "model_inactive":
+                        actions["daily_model_inactive"] += 1
+                    elif rc == "stale_data":
+                        actions["daily_model_stale_data"] += 1
+                    elif rc == "insufficient_data":
+                        actions["daily_model_insufficient_data"] += 1
+                    _log_sched_error("daily_model_predict", code, dm_res.get("reason") or "; ".join(dm_res.get("runtime_errors") or ["failed"]), now_bj)
+                elif dm_res.get("runtime_errors"):
                     _log_sched_error("daily_model_predict", code, "; ".join(dm_res["runtime_errors"]), now_bj)
-            else:
-                _log_sched_error("daily_model_predict", code, dm_res.get("reason", "unknown"), now_bj)
-        except Exception as exc:
-            _log_sched_error("daily_model_predict", code, exc, now_bj)
+            except Exception as exc:
+                actions["daily_model_write_failed"] += 1
+                _log_sched_error("daily_model_predict", code, exc, now_bj)
 
         if len(bars) < 66:
             continue
@@ -549,17 +589,24 @@ def run_forecast_cycle(
                         _log_sched_error("forecast_daily_eval", code, exc, now_bj)
 
     _refresh_verification_counts()
-    _SCHED_STATE["state_label"] = "degraded" if _SCHED_STATE.get("last_error") else "healthy"
+    has_failure = bool(_SCHED_STATE.get("last_error")) or actions["daily_model_write_failed"] > 0
+    has_degrade = has_failure or actions["daily_model_stale_data"] > 0 or actions["daily_model_inactive"] > 0
+    _SCHED_STATE["state_label"] = "degraded" if has_degrade else "healthy"
     _SCHED_STATE["last_actions"] = dict(actions)
     _SCHED_STATE["last_run"] = now_str
-    _SCHED_STATE["last_success_at"] = now_str
+    if not has_failure:
+        _SCHED_STATE["last_success_at"] = now_str
     _SCHED_STATE["last_summary"] = (
         f"{today} 目标 {len(codes)} 股：V0+{actions['v0']} V1+{actions['v1']} V2+{actions['v2']} "
         f"节点+{actions['node_checks']}(补录{actions['m1_backfilled']}) 分钟+{actions['m1_archived']} "
         f"滚动(1~60m)+{actions['rolling_generated']}/核{actions['rolling_verified']} "
-        f"日线模型+{actions['daily_model_generated']}/核{actions['daily_model_verified']}"
+        f"日线模型 新冻+{actions['daily_model_new_frozen']} 回读{actions['daily_model_reused_frozen']} "
+        f"核{actions['daily_model_verified']}(正式{actions['daily_model_verified_official']}) "
+        f"过期拒{actions['daily_model_expired_rejected']} 迟到{actions['daily_model_late']} "
+        f"缺/旧数据{actions['daily_model_insufficient_data']}/{actions['daily_model_stale_data']} "
+        f"写错{actions['daily_model_write_failed']}"
     )
-    return {"ok": True, "trade_date": today, "targets": len(codes), "actions": actions}
+    return {"ok": not has_failure, "trade_date": today, "targets": len(codes), "actions": actions}
 
 
 def start_forecast_scheduler(poll_sec: float = 45.0):

@@ -1195,6 +1195,129 @@ def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
     return _generate_demo_klines(c, min(limit, 120)), True
 
 
+_FORECAST_DAILY_REFRESH_TS: dict[str, float] = {}
+_FORECAST_DAILY_REFRESH_COOLDOWN_SEC = 180.0
+
+
+def _bars_price_basis_compatible(local_bars: list[dict], remote_bars: list[dict]) -> bool:
+    """Reject mixing raw vs adjusted prices if overlapping historical close diverges by > 2%."""
+    if not local_bars or not remote_bars:
+        return True
+    l_map = {str(b.get("date") or "")[:10]: float(b["close"]) for b in local_bars[-30:] if float(b.get("close") or 0) > 0}
+    overlaps = []
+    for rb in remote_bars[-30:]:
+        d = str(rb.get("date") or "")[:10]
+        rc = float(rb.get("close") or 0)
+        if d in l_map and rc > 0:
+            overlaps.append(abs(rc / l_map[d] - 1.0))
+    if not overlaps:
+        return True
+    return max(overlaps) <= 0.025
+
+
+def load_stock_bars_for_forecast(
+    code: str,
+    *,
+    required_date: str | None = None,
+    limit: int = 160,
+    allow_remote_refresh: bool = True,
+    now_bj: dt.datetime | None = None,
+) -> dict:
+    """P0-2: Dedicated daily-bar loader for forecast generation & verification.
+
+    - Strictly rejects demo bars (never feeds synthetic data into prediction or scoring).
+    - Checks latest confirmed trading date against `required_date`.
+    - When local CSV is stale, performs rate-limited remote refresh via Tencent daily (yielding to active holding patrol)
+      and verifies price-adjustment consistency before accepting.
+    - Explicitly distinguishes: `fresh`, `refreshed_live`, `stale_data`, `source_error`, `demo_rejected`, `basis_mismatch`.
+    """
+    from . import db as _db, model_inference as _mi
+    c = str(code).zfill(6)
+    ref_now = now_bj or now_beijing()
+    exp_date = required_date or _mi.expected_latest_completed_trading_day(ref_now)
+    today_str = ref_now.date().isoformat()
+    allow_today_close = (ref_now.hour, ref_now.minute) >= (15, 5)
+
+    bars, is_demo = load_stock_bars(c, limit=limit)
+    if is_demo or not bars:
+        return {
+            "ok": False, "fresh": False, "status": "demo_rejected", "is_demo": True,
+            "data_source_error": False, "source": "demo", "last_date": "",
+            "expected_date": exp_date, "bars": [], "reason": "仅存在演示数据或无真实日线，禁止参与预测与评分",
+        }
+
+    def _confirmed_last(blist: list[dict]) -> str:
+        ds = [
+            str(b.get("date") or "")[:10]
+            for b in blist
+            if not b.get("is_demo") and b.get("confirmed_close") is not False
+            and float(b.get("close") or 0) > 0
+            and (str(b.get("date") or "")[:10] < today_str or (str(b.get("date") or "")[:10] == today_str and allow_today_close))
+        ]
+        return max(ds) if ds else ""
+
+    last_d = _confirmed_last(bars)
+    if last_d >= exp_date:
+        return {
+            "ok": True, "fresh": True, "status": "fresh", "is_demo": False,
+            "data_source_error": False, "source": "local_csv", "last_date": last_d,
+            "expected_date": exp_date, "bars": bars, "reason": "",
+        }
+
+    # Local data is stale -> try rate-limited remote refresh without blocking holding patrol!
+    if allow_remote_refresh:
+        now_m = time.monotonic()
+        last_try = _FORECAST_DAILY_REFRESH_TS.get(c, 0.0)
+        if (now_m - last_try) >= _FORECAST_DAILY_REFRESH_COOLDOWN_SEC:
+            _FORECAST_DAILY_REFRESH_TS[c] = now_m
+            _db.yield_if_patrol_active(max_wait=0.02)
+            try:
+                live = fetch_tencent_daily_bars(c, count=limit)
+            except Exception as exc:
+                return {
+                    "ok": True, "fresh": False, "status": "source_error", "is_demo": False,
+                    "data_source_error": True, "source": "local_csv_stale", "last_date": last_d,
+                    "expected_date": exp_date, "bars": bars,
+                    "reason": f"本地日线过期({last_d}<{exp_date})且远端补采异常({type(exc).__name__})",
+                }
+            if live:
+                if not _bars_price_basis_compatible(bars, live):
+                    return {
+                        "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
+                        "data_source_error": True, "source": "conflict", "last_date": last_d,
+                        "expected_date": exp_date, "bars": [],
+                        "reason": f"本地CSV与远端日线复权口径不一致（重叠收盘偏差>2.5%），拒绝混用",
+                    }
+                live_last = _confirmed_last(live)
+                if live_last >= exp_date:
+                    return {
+                        "ok": True, "fresh": True, "status": "refreshed_live", "is_demo": False,
+                        "data_source_error": False, "source": "tencent_daily", "last_date": live_last,
+                        "expected_date": exp_date, "bars": live[-limit:], "reason": "",
+                    }
+                # Remote succeeded cleanly, yet still < exp_date -> stale_data (possibly suspended or upstream not settled)
+                chosen = live[-limit:] if live_last > last_d else bars
+                return {
+                    "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
+                    "data_source_error": False, "source": "tencent_daily_stale", "last_date": max(live_last, last_d),
+                    "expected_date": exp_date, "bars": chosen,
+                    "reason": f"日线最新为 {max(live_last, last_d)}，尚未达到应完成交易日 {exp_date}（可能停牌或数据源未更新）",
+                }
+            return {
+                "ok": True, "fresh": False, "status": "source_error", "is_demo": False,
+                "data_source_error": True, "source": "local_csv_stale", "last_date": last_d,
+                "expected_date": exp_date, "bars": bars,
+                "reason": f"本地日线过期({last_d}<{exp_date})且远端补采返回空",
+            }
+
+    return {
+        "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
+        "data_source_error": False, "source": "local_csv_stale", "last_date": last_d,
+        "expected_date": exp_date, "bars": bars,
+        "reason": f"本地日线过期({last_d}<{exp_date})，限流期内等待补采，拒绝冒充今日最新预测",
+    }
+
+
 def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
     """二级日线兜底源：新浪财经免费日线接口（不含真实成交额与换手率，明确标记 amount=None, amount_estimated=True）"""
     c = str(code).zfill(6)
