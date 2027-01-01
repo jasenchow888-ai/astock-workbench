@@ -232,7 +232,7 @@ def main():
         page.on("response", lambda r: http_errors.append((r.status, r.url)) if r.status >= 400 else None)
 
         page.goto(f"http://127.0.0.1:{port}/", wait_until="networkidle")
-        assert "v1.10.2" in page.locator(".brand-sub").inner_text()
+        assert "v1.10.3" in page.locator(".brand-sub").inner_text()
 
         # 1) Dashboard screenshot & check
         page.screenshot(path=str(OUT_DIR / "01_dashboard.png"), full_page=False)

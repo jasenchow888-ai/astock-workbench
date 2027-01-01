@@ -65,48 +65,225 @@ def stabilization(bars,now,bid,ask):
     return {"vwap":v["vwap"],"last_close":closes[-1],"ask":ask,"last_minute":times[-1]}
 
 
+def _weighted_quantile(pairs: list[tuple[float, float]], q: float) -> float:
+    """Weighted quantile on sorted (value, weight) pairs."""
+    if not pairs:
+        return 0.0
+    pairs_s = sorted(pairs, key=lambda x: x[0])
+    total_w = sum(w for _, w in pairs_s)
+    if total_w <= 0:
+        return pairs_s[len(pairs_s) // 2][0]
+    target = max(0.0, min(1.0, q)) * total_w
+    acc = 0.0
+    for val, w in pairs_s:
+        acc += w
+        if acc >= target:
+            return val
+    return pairs_s[-1][0]
+
+
+def compute_future_t1_t3_distribution(
+    daily_bars: list[dict],
+    *,
+    ref_price: float | None = None,
+    as_of_date: str | None = None,
+    is_demo_daily: bool = False,
+    min_samples: int = 30,
+) -> dict:
+    """P0-6: Genuine causal future T+1 / T+2 / T+3 trading-day conditional price distribution.
+
+    - Strictly distinct from intraday V0/V1/V2 (NEVER reuses today's V0/V1/V2 as a 3-day forecast!).
+    - Uses ONLY strictly completed daily bars <= as_of_date; matches historical volatility/trend state
+      on dates where t+h is already 100% realized (zero lookahead).
+    - Returns explicit `data_insufficient` / unknown when real completed samples < min_samples; NEVER fabricates probabilities.
+    """
+    if is_demo_daily:
+        return {
+            "status": "data_insufficient",
+            "reason": "拒绝演示日线数据生成未来三日条件分布",
+            "horizons": {"T+1": None, "T+2": None, "T+3": None},
+            "model_status": "empirical_uncalibrated_research",
+        }
+    clean = []
+    for b in daily_bars or []:
+        if b.get("is_demo") or b.get("confirmed_close") is False:
+            continue
+        d = str(b.get("date") or "")[:10]
+        if not d:
+            continue
+        if as_of_date and d > as_of_date:
+            continue
+        o, h, l, c = (valid_px(b.get(k)) for k in ("open", "high", "low", "close"))
+        if None in (o, h, l, c) or not (l <= min(o, c) <= max(o, c) <= h):
+            continue
+        clean.append({"date": d, "open": o, "high": h, "low": l, "close": c})
+    clean.sort(key=lambda x: x["date"])
+    dedup = []
+    for b in clean:
+        if not dedup or dedup[-1]["date"] != b["date"]:
+            dedup.append(b)
+    clean = dedup
+
+    # Need at least 20 warmup bars + min_samples + 3 forward bars
+    if len(clean) < 20 + min_samples + 3:
+        return {
+            "status": "data_insufficient",
+            "reason": f"已完成历史日线样本不足（当前 {len(clean)} 根，至少需 {20 + min_samples + 3} 根以保证 ≥{min_samples} 个完整 T+3 条件样本）",
+            "sample_count": max(0, len(clean) - 23),
+            "data_as_of": clean[-1]["date"] if clean else None,
+            "horizons": {"T+1": None, "T+2": None, "T+3": None},
+            "model_status": "empirical_uncalibrated_research",
+            "note": "数据不足时显示未知，绝不用当日 V0/V1/V2 冒充未来三日预测，绝不编造概率。",
+        }
+
+    closes = [b["close"] for b in clean]
+    highs = [b["high"] for b in clean]
+    lows = [b["low"] for b in clean]
+
+    def _state(idx: int) -> tuple[float, float, float]:
+        c = closes[idx]
+        ma20 = sum(closes[idx - 19 : idx + 1]) / 20.0
+        bias20 = (c / ma20 - 1.0) if ma20 > 0 else 0.0
+        ret5 = math.log(c / closes[idx - 5]) if closes[idx - 5] > 0 else 0.0
+        # 14-day ATR%
+        trs = [max(highs[j] - lows[j], abs(highs[j] - closes[j - 1]), abs(lows[j] - closes[j - 1])) for j in range(idx - 13, idx + 1)]
+        atrp = (sum(trs) / len(trs)) / c if c > 0 else 0.02
+        return (ret5, bias20, atrp)
+
+    cur_idx = len(clean) - 1
+    cur_state = _state(cur_idx)
+    p0 = valid_px(ref_price) or closes[cur_idx]
+    last_date = clean[cur_idx]["date"]
+
+    # Collect strictly causal historical states (indices 20 .. cur_idx - 3 so t+3 is 100% realized <= last_date!)
+    hist_states = []
+    for i in range(20, cur_idx - 2):
+        hist_states.append((i, _state(i)))
+
+    # Standardize features across historical pool only
+    means = [sum(st[j] for _, st in hist_states) / len(hist_states) for j in range(3)]
+    stds = [
+        max(1e-6, math.sqrt(sum((st[j] - means[j]) ** 2 for _, st in hist_states) / len(hist_states)))
+        for j in range(3)
+    ]
+    z_cur = [(cur_state[j] - means[j]) / stds[j] for j in range(3)]
+
+    scored = []
+    for i, st in hist_states:
+        z_i = [(st[j] - means[j]) / stds[j] for j in range(3)]
+        dist = math.sqrt(sum((z_cur[j] - z_i[j]) ** 2 for j in range(3)))
+        w = math.exp(-0.5 * dist)
+        scored.append((dist, w, i))
+    scored.sort(key=lambda x: x[0])
+    top = scored[: min(60, len(scored))]
+    w_sum = sum(w for _, w, _ in top)
+    w_sq = sum(w * w for _, w, _ in top)
+    ess = round((w_sum * w_sum) / w_sq, 2) if w_sq > 0 else 0.0
+
+    t_dates = []
+    d_cursor = last_date
+    for _ in range(3):
+        d_cursor = ledger.next_day(d_cursor) if d_cursor and ledger.trading(d_cursor) else None
+        t_dates.append(d_cursor)
+
+    horizons_out = {}
+    for h in (1, 2, 3):
+        close_pairs = []
+        high_pairs = []
+        low_pairs = []
+        for _, w, i in top:
+            c_i = closes[i]
+            c_h = closes[i + h]
+            max_h = max(highs[i + 1 : i + h + 1])
+            min_l = min(lows[i + 1 : i + h + 1])
+            close_pairs.append((math.log(c_h / c_i), w))
+            high_pairs.append((math.log(max_h / c_i), w))
+            low_pairs.append((math.log(min_l / c_i), w))
+        # Legal multi-day ±10% compounding cap for regular mainboard A-share
+        lim_up = round(p0 * ((1.10) ** h), 2)
+        lim_dn = max(0.01, round(p0 * ((0.90) ** h), 2))
+        def _proj(lr):
+            return max(lim_dn, min(lim_up, round(p0 * math.exp(lr), 2)))
+
+        q10 = _proj(_weighted_quantile(close_pairs, 0.10))
+        q25 = _proj(_weighted_quantile(close_pairs, 0.25))
+        q50 = _proj(_weighted_quantile(close_pairs, 0.50))
+        q75 = _proj(_weighted_quantile(close_pairs, 0.75))
+        q90 = _proj(_weighted_quantile(close_pairs, 0.90))
+        mfe_p50 = _proj(_weighted_quantile(high_pairs, 0.50))
+        mae_p10 = _proj(_weighted_quantile(low_pairs, 0.10))
+        horizons_out[f"T+{h}"] = {
+            "horizon_days": h,
+            "target_date": t_dates[h - 1],
+            "p10": q10, "p25": q25, "p50": q50, "p75": q75, "p90": q90,
+            "cum_high_p50": mfe_p50,
+            "cum_low_p10": mae_p10,
+            "median_chg_pct": round((q50 / p0 - 1.0) * 100.0, 2),
+            "band_width_pct": round(((q90 - q10) / p0) * 100.0, 2),
+        }
+
+    return {
+        "status": "ok",
+        "data_as_of": last_date,
+        "ref_price": round(p0, 2),
+        "sample_count": len(top),
+        "pool_size": len(hist_states),
+        "ess": ess,
+        "credibility": "medium" if ess >= 25 else "low",
+        "model_status": "empirical_uncalibrated_research",
+        "horizons": horizons_out,
+        "note": "基于已完成历史日线条件相似样本的未来 T+1/T+2/T+3 价格分位数分布（非当日 V0/V1/V2）；未经样本外校准前不输出盈利概率，不替代硬止损。",
+    }
+
+
 def holding_conditional_outlook(
     code: str,
     *,
     quote: dict | None = None,
     day: str | None = None,
     account_type: str = "real",
+    now_bj: dt.datetime | None = None,
 ) -> dict:
-    """P0-C: Read-only post-entry holding conditional risk & barrier outlook (5/15/30m + 1-3d).
+    """P0-4/5/6: Read-only post-entry holding conditional risk & barrier outlook (5/15/30m + future T+1..T+3).
 
-    - Separates last price vs bid1/ask1 (never promises bid1 fill without real depth).
-    - Keeps every lot's hard protection immutable; never reports uncalibrated win probabilities.
-    - Explicitly surfaces unmet conditions, data freshness, T+1 lock, and opt-in alert status.
+    - P0-4: Strictly passes `kind=account_type` to `ledger.positions(...)` so real and paper lots never mix!
+    - P0-5: Filters out expired, historical backfill, and cross-session 5/15/30m predictions with explicit reasons.
+    - P0-6: Computes genuine causal future T+1/T+2/T+3 conditional price distribution (never reuses today's V0/V1/V2!).
     """
-    from . import db, market_data, minute_archive, trajectory_engine, v1_research_chain as v1r
+    from . import db, market_data, minute_archive, v1_research_chain as v1r
 
+    if account_type not in ("real", "paper"):
+        raise ValueError("账本类型无效，须为 real 或 paper")
     c6 = db.valid_code(code)
-    now = ledger.now_beijing()
+    now = now_bj or ledger.now_beijing()
     day = day or now.date().isoformat()
+    now_hhmm = now.strftime("%H:%M")
     settings = db.get_settings()
     acct = settings["account"]
     sch = settings.get("schedule") or {}
 
     quotes_map = {c6: quote} if isinstance(quote, dict) else {}
-    positions = [p for p in ledger.positions(day, quotes_map) if p["code"] == c6]
+    positions = [p for p in ledger.positions(day, quotes_map, kind=account_type) if p["code"] == c6]
     if not positions:
         return {
             "ok": False,
             "code": c6,
+            "account_type": account_type,
             "has_position": False,
-            "note": "当前账本无该股持仓；仅持仓后展示持仓退出与条件风险观察。",
+            "note": f"当前{'实盘' if account_type == 'real' else '模拟盘'}账本无该股持仓；仅持仓后展示持仓退出与条件风险观察。",
         }
     pos = positions[0]
 
     q = quote or {}
-    last_px = valid_px(q.get("price"))
-    bid1 = valid_px(q.get("bid1"))
-    ask1 = valid_px(q.get("ask1"))
-    day_high = valid_px(q.get("high"))
-    day_low = valid_px(q.get("low"))
+    q_meta = v1r.parse_quote_point_in_time(q, now_bj=now) if q else {"present": False, "valid": False, "fresh": False}
+    use_q = bool(q) and not q_meta.get("is_demo")
+    last_px = valid_px(q.get("price")) if use_q else None
+    bid1 = valid_px(q.get("bid1")) if use_q else None
+    ask1 = valid_px(q.get("ask1")) if use_q else None
+    day_high = valid_px(q.get("high")) if use_q else None
+    day_low = valid_px(q.get("low")) if use_q else None
     ref_exit_px = bid1 or last_px
 
-    # Fee-adjusted aggregate & lot-level metrics
     total_qty = int(pos["total"])
     total_basis_c = ledger.cents(pos["base"])
     agg_breakeven = ledger.breakeven(total_qty, total_basis_c, acct) if total_qty > 0 else None
@@ -130,13 +307,11 @@ def holding_conditional_outlook(
             min_hard = hard if min_hard is None else min(min_hard, hard)
             max_hard = hard if max_hard is None else max(max_hard, hard)
 
-        # Conservative net PnL at bid1 (or last price if bid1 unavailable, clearly labeled)
         net_est = None
         if ref_exit_px and qty > 0:
             gross_c = ledger.cents(ref_exit_px) * qty
             net_est = ledger.money(gross_c - ledger.fee(gross_c, True, acct) - basis_c)
 
-        # Hard-stop planned net loss & target net profit -> exact RR (N/A if denominator <= 0)
         hard_loss = None
         if hard and qty > 0:
             hg = ledger.cents(hard) * qty
@@ -151,7 +326,6 @@ def holding_conditional_outlook(
             else None
         )
 
-        # Intraday peak drawdown observation
         drawdown_pct = None
         if day_high and ref_exit_px and day_high > 0:
             drawdown_pct = round((ref_exit_px / day_high - 1.0) * 100.0, 3)
@@ -175,49 +349,86 @@ def holding_conditional_outlook(
             "intraday_drawdown_pct": drawdown_pct,
         })
 
-    # Pull daily structure, verified VWAP, rolling 5/15/30m & daily trajectory (read-only)
+    # Pull completed daily bars & same-day completed 1m bars
     raw_bars = market_data.load_stock_bars(c6)
-    bars = raw_bars[0] if isinstance(raw_bars, tuple) else raw_bars
+    bars, is_demo_daily = (raw_bars[0], bool(raw_bars[1])) if isinstance(raw_bars, tuple) else (raw_bars, False)
     m1_bars = minute_archive.get_bars(c6, day)
-    v1_feat = v1r.compute_v1_5d_low_features(bars, today_quote=q if last_px else None, m1_bars=m1_bars)
+    v1_feat = v1r.compute_v1_5d_low_features(
+        bars, today_quote=q if use_q else None, m1_bars=m1_bars,
+        now_bj=now, is_demo_daily=is_demo_daily,
+    )
+
+    # P0-5: Strictly filter 5/15/30m rolling predictions — reject backfill, cross-session, expired, or stale!
     rolling_summ = rolling_forecast.get_stock_rolling_summary(c6, day)
-    latest_roll = rolling_summ.get("latest_by_horizon") or {}
+    all_hist = rolling_summ.get("history") or []
     short_horizons = {}
     for h in (5, 15, 30):
-        item = latest_roll.get(h) or latest_roll.get(str(h))
-        if item:
+        cands = [r for r in all_hist if int(r.get("horizon_min") or 0) == h]
+        latest = cands[0] if cands else None
+        if not latest:
             short_horizons[str(h)] = {
                 "horizon_min": h,
-                "pred_price": item.get("pred_price"),
-                "pred_low": item.get("pred_low"),
-                "pred_high": item.get("pred_high"),
-                "data_cutoff_time": item.get("data_cutoff_time"),
-                "target_time": item.get("target_time"),
-                "obstacle_outcome": item.get("obstacle_outcome"),
-                "status": item.get("status"),
-                "calibration_status": "research_uncalibrated",
+                "status": "unavailable",
+                "model_status": "research_uncalibrated",
+                "credibility": "insufficient",
+                "invalidation_reason": "缺少当日真实已完成 1m K线，暂无滚动预测",
+            }
+            continue
+        inv_reasons = []
+        run_mode = str(latest.get("run_mode") or "live").lower()
+        if latest.get("is_backfill") or run_mode != "live":
+            inv_reasons.append(f"非盘中实时记录(run_mode={run_mode})，不作为盘中观察依据")
+        tgt_t = str(latest.get("target_time") or "")
+        cut_t = str(latest.get("data_cutoff_time") or "")
+        cross_sess = bool(latest.get("is_cross_session")) or latest.get("status") == "unverifiable" or (
+            cut_t and tgt_t and ((cut_t <= "11:30" and tgt_t >= "13:00") or tgt_t > "15:00")
+        )
+        if cross_sess:
+            inv_reasons.append("跨午休或跨收盘时段，已排除")
+        if tgt_t and now_hhmm > tgt_t:
+            inv_reasons.append(f"预测已过期（目标时刻 {tgt_t} 已早于当前 {now_hhmm}）")
+        elif cut_t:
+            try:
+                cm = int(cut_t[:2]) * 60 + int(cut_t[3:5])
+                nm = now.hour * 60 + now.minute
+                if nm - cm > 15:
+                    inv_reasons.append(f"信息截止时间 {cut_t} 距今超 15 分钟，已过时")
+            except Exception:
+                pass
+        gen_ts = latest.get("issued_at") or latest.get("generated_at") or latest.get("created_at")
+        if inv_reasons:
+            short_horizons[str(h)] = {
+                "horizon_min": h,
+                "status": "expired_or_filtered",
+                "generated_at": gen_ts,
+                "data_cutoff_time": cut_t,
+                "target_time": tgt_t,
+                "model_status": latest.get("model_version") or "research_uncalibrated",
+                "credibility": "expired",
+                "invalidation_reason": "；".join(inv_reasons),
             }
         else:
             short_horizons[str(h)] = {
                 "horizon_min": h,
-                "status": "unavailable",
-                "reason": "缺少当日足够真实已完成1m K线",
+                "status": "active_research",
+                "generated_at": gen_ts,
+                "data_cutoff_time": cut_t,
+                "target_time": tgt_t,
+                "pred_price": latest.get("pred_price"),
+                "pred_low": latest.get("pred_low"),
+                "pred_high": latest.get("pred_high"),
+                "obstacle_outcome": latest.get("obstacle_outcome"),
+                "model_status": f"{latest.get('model_version') or 'ewma'} (未校准研究)",
+                "credibility": "medium" if (latest.get("sample_count") or 0) >= 15 else "low",
+                "invalidation_reason": None,
             }
 
-    versions = trajectory_engine.get_versions(c6, day)
-    active_ver = versions.get("V2") or versions.get("V1") or versions.get("V0")
-    day_1_3_outlook = {
-        "has_daily_trajectory": bool(active_ver),
-        "version": active_ver.get("version") if active_ver else None,
-        "generated_at": active_ver.get("created_at") if active_ver else None,
-        "credibility": (active_ver.get("similarity") or {}).get("credibility") if active_ver else "insufficient",
-        "price_distribution": (active_ver.get("similarity") or {}).get("price_distribution") if active_ver else None,
-        "support_band": (active_ver.get("structure") or {}).get("support_band") if active_ver else None,
-        "resistance_band": (active_ver.get("structure") or {}).get("resistance_band") if active_ver else None,
-        "note": "历史相似分布参考，未经未来实盘校准前不输出盈利概率，不替代原批次硬止损",
-    }
+    # P0-6: Genuine future T+1 / T+2 / T+3 conditional price distribution (NEVER today's V0/V1/V2!)
+    as_of_completed = v1_feat.get("completed_last_date") if v1_feat.get("ok") else None
+    future_t1_t3 = compute_future_t1_t3_distribution(
+        bars, ref_price=ref_exit_px, as_of_date=as_of_completed, is_demo_daily=is_demo_daily,
+    )
 
-    # Distance to barriers from current reference price
     barriers = {}
     if ref_exit_px:
         if agg_breakeven:
@@ -228,7 +439,9 @@ def holding_conditional_outlook(
     events_notes = []
     if has_locked:
         events_notes.append("存在当日新买 T+1 锁定份额，盘中不可卖出（存在隔夜跳空风险）")
-    if not bid1:
+    if q_meta.get("is_demo"):
+        events_notes.append("检测到演示报价，已拒绝用于实时估值")
+    elif not bid1:
         events_notes.append("当前缺少实时买一盘口，估值按最新价参考，不承诺可按该价成交")
     if not sch.get("holding_exit_observation"):
         events_notes.append("持仓回本/冲高回落提醒当前默认关闭，可在「设置与 AI」中按需开启")
@@ -247,7 +460,8 @@ def holding_conditional_outlook(
             "ask1": ask1,
             "day_high": day_high,
             "day_low": day_low,
-            "source_time": q.get("time") or "",
+            "source_time": q_meta.get("quote_time") or q.get("time") or "",
+            "fresh": bool(q_meta.get("fresh")),
             "depth_note": "已区分最新价与买一/卖一；缺真实盘口深度时不承诺按买一成交",
         },
         "aggregate": {
@@ -269,7 +483,7 @@ def holding_conditional_outlook(
             "intraday_vwap_status": v1_feat.get("intraday_vwap_status") if v1_feat.get("ok") else "unknown",
         },
         "short_horizon_5_15_30m": short_horizons,
-        "day_1_3_outlook": day_1_3_outlook,
+        "future_t1_t3_distribution": future_t1_t3,
         "opt_in_alerts": {
             "holding_exit_observation": bool(sch.get("holding_exit_observation")),
             "holding_add_observation": bool(sch.get("holding_add_observation")),

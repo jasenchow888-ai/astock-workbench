@@ -265,6 +265,20 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+import threading as _db_threading
+
+PATROL_PRIORITY_EVENT = _db_threading.Event()
+
+
+def yield_if_patrol_active(max_wait: float = 0.03) -> None:
+    """Allow heavy background forecast/scan writers to yield briefly while holding risk patrol is active."""
+    if PATROL_PRIORITY_EVENT.is_set():
+        import time as _t
+        deadline = _t.monotonic() + max(0.005, float(max_wait))
+        while PATROL_PRIORITY_EVENT.is_set() and _t.monotonic() < deadline:
+            _t.sleep(0.003)
+
+
 @contextmanager
 def get_conn():
     if TEST and not Path(DB_PATH).resolve().is_relative_to(HOME):
@@ -280,6 +294,12 @@ def get_conn():
             conn.close()
             raise RuntimeError("账本 ID 不匹配")
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+    except Exception:
+        pass
     try:
         yield conn
         conn.commit()
@@ -307,6 +327,12 @@ def _reconcile_watchlist_holdings_conn(conn, now: str) -> None:
 
 def init_db(connection=None, *, preserve=False):
     with (nullcontext(connection) if connection is not None else get_conn()) as conn:
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+        except Exception:
+            pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS alert_receipts (

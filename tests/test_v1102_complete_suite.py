@@ -163,10 +163,16 @@ class V1102CompleteSuiteTests(unittest.TestCase):
         self.assertTrue(st_red["observation_active"])
         self.assertTrue(st_red["can_escalate"])
 
-        # Re-arming after voided MUST be allowed when fresh valid setup appears!
-        st_rearm = v1r.evaluate_signal_state_machine(feat3, m1_three, market_level="green", prior_stage="voided")
-        self.assertTrue(st_rearm["can_escalate"])
-        self.assertTrue(st_rearm["formal_allowed"])
+        # Re-arming after voided MUST be allowed when fresh valid setup appears; P0-3 requires independent final_audit for formal_allowed!
+        st_rearm_no_audit = v1r.evaluate_signal_state_machine(feat3, m1_three, market_level="green", prior_stage="voided")
+        self.assertTrue(st_rearm_no_audit["can_escalate"])
+        self.assertFalse(st_rearm_no_audit["formal_allowed"])
+        st_rearm_audited = v1r.evaluate_signal_state_machine(
+            feat3, m1_three, market_level="green", prior_stage="voided",
+            final_audit={"formal_allowed": True, "formal_executable": True},
+        )
+        self.assertTrue(st_rearm_audited["can_escalate"])
+        self.assertTrue(st_rearm_audited["formal_allowed"])
 
     def test_03_holding_conditional_outlook_and_multi_scenario_add_preview(self):
         """P0-C: Holding outlook separates bid1/last, keeps lots immutable; multi-scenario 0/+100/+200/+300 rejects <= hard stop."""

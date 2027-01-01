@@ -294,6 +294,7 @@ def run_forecast_cycle(
         lambda c: md.fetch_intraday_m1_ohlc(c, count=260, target_date=today, route_group="scanner", cache_ttl=20.0)
     )
     for code in codes:
+        db.yield_if_patrol_active(max_wait=0.03)
         q = quotes.get(code) or {}
         if (9, 31) <= hhmm <= (15, 20):
             try:

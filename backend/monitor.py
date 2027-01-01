@@ -552,6 +552,16 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
     6) 已移除无实盘订单的幽灵 watchlist.holding 兜底预警。
     """
     with _EVAL_LOCK:
+        from .db import PATROL_PRIORITY_EVENT as _PATROL_EVT
+        _PATROL_EVT.set()
+        try:
+            return _evaluate_intraday_once_body(force=force, now_bj=now_bj)
+        finally:
+            _PATROL_EVT.clear()
+
+
+def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None = None) -> dict:
+    if True:
         now_dt = now_bj or now_beijing()
         session = get_market_session_info(now_bj=now_dt)
         if not force and not session["is_open"]:
@@ -1153,6 +1163,26 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
             elif near_pct > 0 and buy_plan < price <= buy_plan * (1.0 + near_pct):
                 msg = f"价格接近：{name}({c})接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。{red_note}"
                 _emit(c, name, entity, "buy_near", f"{buy_plan:.2f}", "buy_near", f"{red_tag}接近计划买价", msg, price)
+
+            # P0-1: Wire persistent 6-stage V1 5d-low research signal chain for research-tagged star items (never replaces official V1!)
+            if w.get("strategy_id") == "v1_5d_low_research" or (settings.get("schedule") or {}).get("v1_research_signal_watch"):
+                try:
+                    from . import minute_archive as _ma, v1_research_chain as _v1r
+                    d_bars = local_holding_bars(c)
+                    if d_bars and len(d_bars) >= 23:
+                        _m1 = _ma.get_bars(c, today_str)
+                        _v1r.process_and_dispatch_v1_research_signal(
+                            c, name, d_bars, _m1, q,
+                            source="watchlist",
+                            market_level=str(mkt.get("level") or "unknown"),
+                            market_light=str(mkt.get("light") or ""),
+                            hard_stop=hard_stop or None,
+                            target_price=float(w.get("target_price") or 0) or None,
+                            now_bj=now_dt,
+                            dispatch_fn=dispatch_external_notification,
+                        )
+                except Exception:
+                    pass
 
         if state_dirty:
             _save_delivery_state(today_str)

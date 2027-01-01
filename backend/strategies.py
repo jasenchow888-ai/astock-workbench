@@ -1135,18 +1135,19 @@ def _run_v1_5d_research_scan(st: dict, params: dict) -> dict:
     formal_ready = 0
     candidates: list[dict] = []
 
+    pre_cands: list[tuple] = []
     for c in raw_codes:
         meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         fund = f_map.get(c, {})
         raw_bars = load_stock_bars(c)
-        bars = raw_bars[0] if isinstance(raw_bars, tuple) else raw_bars
-        if not bars or len(bars) < 23:
+        bars, bars_demo = (raw_bars[0], bool(raw_bars[1])) if isinstance(raw_bars, tuple) else (raw_bars, False)
+        if not bars or len(bars) < 23 or bars_demo:
             missing_data_count += 1
-            hard_reasons["历史日线不足"] = hard_reasons.get("历史日线不足", 0) + 1
+            hard_reasons["历史日线不足或演示数据"] = hard_reasons.get("历史日线不足或演示数据", 0) + 1
             continue
         amt20_vals = [float(b.get("amount") or 0.0) for b in bars[-20:]]
         amt20_yi = round((sum(amt20_vals) / len(amt20_vals)) / 1e8, 3) if amt20_vals and sum(amt20_vals) > 0 else None
-        feat = v1r.compute_v1_5d_low_features(bars)
+        feat = v1r.compute_v1_5d_low_features(bars, is_demo_daily=bars_demo)
         if not feat.get("ok"):
             missing_data_count += 1
         close = feat.get("ref_price") or float(bars[-1]["close"])
@@ -1158,30 +1159,56 @@ def _run_v1_5d_research_scan(st: dict, params: dict) -> dict:
             used_mv=used_mv, same_code_mv=same_mv_by_code.get(c, 0.0),
             available_cash=scan_cash, market=market, is_demo_data=demo_flag,
         )
-        funnel = v1r.evaluate_v1_5d_low_funnel(
+        # Stage 1-3: hard exclusion & configurable filters BEFORE announcement fetch
+        pre_funnel = v1r.evaluate_v1_5d_low_funnel(
             c, meta.get("name", c), feat,
-            params=params, plan=plan, ann_clean=None,
+            params=params, plan=plan, ann_clean=None, fundamentals=fund,
             market_level=market.get("level", "unknown"),
             is_st=("ST" in str(meta.get("name", "")).upper()),
             amt20_yi=amt20_yi,
         )
-        if funnel["stage_passed"] == "excluded_hard":
-            for ex in funnel["hard_exclusions"]:
+        if pre_funnel["stage_passed"] == "excluded_hard":
+            for ex in pre_funnel["hard_exclusions"]:
                 hard_reasons[ex["label"]] = hard_reasons.get(ex["label"], 0) + 1
             if len(rejects) < 60:
-                rejects.append({"code": c, "name": meta.get("name", c), "reason": funnel["hard_exclusions"][0]["reason"]})
+                rejects.append({"code": c, "name": meta.get("name", c), "reason": pre_funnel["hard_exclusions"][0]["reason"]})
             continue
         after_hard += 1
-        if funnel["stage_passed"] == "filtered_out":
-            for flt in funnel["configurable_filters"]:
+        if pre_funnel["stage_passed"] == "filtered_out":
+            for flt in pre_funnel["configurable_filters"]:
                 if flt["enabled"] and not flt["passed"]:
                     filter_reasons[flt["label"]] = filter_reasons.get(flt["label"], 0) + 1
             if len(rejects) < 60:
-                first_fail = next((f["reason"] for f in funnel["configurable_filters"] if f["enabled"] and not f["passed"]), "条件未满足")
+                first_fail = next((f["reason"] for f in pre_funnel["configurable_filters"] if f["enabled"] and not f["passed"]), "条件未满足")
                 rejects.append({"code": c, "name": meta.get("name", c), "reason": first_fail})
             continue
         after_filter += 1
-        if funnel["risk_final_audit"]["formal_executable"]:
+        pre_cands.append((c, meta, fund, bars, amt20_yi, feat, close, soft_s, hard_s, target_p, plan, pre_funnel["research_score"]))
+
+    pre_cands.sort(key=lambda x: x[11], reverse=True)
+    top_slice = pre_cands[:30]
+    ann_map = batch_fetch_announcements([x[0] for x in top_slice], days=30) if top_slice else {}
+
+    # Stage 4 (P0-3): Independent final audit AFTER real 30-day announcements are fetched!
+    for c, meta, fund, bars, amt20_yi, feat, close, soft_s, hard_s, target_p, plan, _ in top_slice:
+        risk_info = ann_map.get(c)
+        ann_clean: bool | None = None
+        if isinstance(risk_info, dict):
+            if risk_info.get("fetch_ok") is False or risk_info.get("status") in ("error", "unverified", "failed"):
+                ann_clean = False
+            elif risk_info.get("has_high_risk") or risk_info.get("high_risk"):
+                ann_clean = False
+            elif risk_info.get("fetch_ok") is True or risk_info.get("status") == "clean":
+                ann_clean = True
+        funnel = v1r.evaluate_v1_5d_low_funnel(
+            c, meta.get("name", c), feat,
+            params=params, plan=plan, ann_clean=ann_clean, fundamentals=fund,
+            market_level=market.get("level", "unknown"),
+            is_st=("ST" in str(meta.get("name", "")).upper()),
+            amt20_yi=amt20_yi,
+        )
+        formal_ok = bool(funnel["risk_final_audit"]["formal_allowed"])
+        if formal_ok:
             formal_ready += 1
         bar_date = feat["completed_last_date"]
         conf = confirmed_bar(bar_date, market, finalized.get(c), demo_flag)
@@ -1209,12 +1236,15 @@ def _run_v1_5d_research_scan(st: dict, params: dict) -> dict:
             "rr_ok": plan["rr_ok"],
             "risk_ok": plan["risk_ok"],
             "pos_ok": plan["pos_ok"],
-            "executable": plan["executable"],
-            "rec_shares": plan["rec_shares"],
+            "formal_allowed": formal_ok,
+            "executable": formal_ok,
+            "rec_shares": plan["rec_shares"] if formal_ok else 0,
+            "trial_shares": plan["rec_shares"],
             "soft_net_loss": plan["soft_net_loss"],
             "hard_net_loss": plan["hard_net_loss"],
             "pattern_tag": f"距L5 +{feat['d5_pct']:.2f}% · 研分{funnel['research_score']:.0f}",
             "score": funnel["research_score"],
+            "risk": risk_info,
             "pullback_research": {
                 "date": bar_date,
                 "prior_low5": feat["prior_l5"],
@@ -1226,12 +1256,7 @@ def _run_v1_5d_research_scan(st: dict, params: dict) -> dict:
             "v1_research_funnel": funnel,
         })
 
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-    top_candidates = candidates[:30]
-    if top_candidates:
-        ann_map = batch_fetch_announcements([x["code"] for x in top_candidates], days=30)
-        for item in top_candidates:
-            item["risk"] = ann_map.get(item["code"])
+    top_candidates = candidates
     stamp = now_beijing()
     return {
         "schema_version": CURRENT_PLAN_SCHEMA_VERSION,
