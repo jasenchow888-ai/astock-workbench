@@ -398,11 +398,11 @@ def holding_conditional_outlook(
         now_bj=now, is_demo_daily=is_demo_daily,
     )
 
-    # P0-5: Strictly filter 5/15/30m rolling predictions — reject backfill, cross-session, expired, or stale!
+    # P0-5 & P2-12: Strictly filter 5/15/30/60m rolling predictions — reject backfill, cross-session, expired, or stale!
     rolling_summ = rolling_forecast.get_stock_rolling_summary(c6, day)
     all_hist = rolling_summ.get("history") or []
     short_horizons = {}
-    for h in (5, 15, 30):
+    for h in (5, 15, 30, 60):
         cands = [r for r in all_hist if int(r.get("horizon_min") or 0) == h]
         latest = cands[0] if cands else None
         if not latest:
@@ -484,10 +484,10 @@ def holding_conditional_outlook(
         "ref_exit_price": ref_exit_px,
         "day_high": day_high,
         "day_low": day_low,
-        "note": "今日剩余走势与未来 T+1/T+2/T+3 交易日严格区分；今日日内参考请看上方 5/15/30m 实时滚动预测，未来三日从下一交易日起算。",
+        "note": "今日剩余走势与未来 T+1/T+2/T+3 交易日严格区分；今日日内参考请看上方 5/15/30/60m 实时滚动预测，未来三日从下一交易日起算。",
     }
 
-    # Item #11 & v1.10.4.1 §2/§4.2: Parallel baseline vs verified daily-close model inference (immutably frozen & read back from SQLite)
+    # Item #11 & v1.10.4.2: Parallel baseline vs verified daily-close model inference (immutably frozen & read back from SQLite)
     trained_model_parallel = {"ok": False, "reason": "日线不足或演示数据"}
     if not is_demo_daily and len(bars) >= 62:
         try:
@@ -504,6 +504,7 @@ def holding_conditional_outlook(
                 sector=sec,
                 now_bj=now,
                 persist_frozen=True,
+                enforce_fresh_daily=False,
             )
         except Exception as exc:
             from .operations import event as _op_event
@@ -516,6 +517,45 @@ def holding_conditional_outlook(
             barriers["to_breakeven_pct"] = round((agg_breakeven / ref_exit_px - 1.0) * 100.0, 3)
         if max_hard:
             barriers["to_strictest_hard_stop_pct"] = round((max_hard / ref_exit_px - 1.0) * 100.0, 3)
+
+    # P2-12: Explicit support/resistance, invalidation condition, and trend improving/weakening assessment
+    prior_l5 = v1_feat.get("prior_l5") if v1_feat.get("ok") else None
+    daily_ma20 = (v1_feat.get("ma") or {}).get("20") if v1_feat.get("ok") else None
+    ma_dir = v1_feat.get("ma_direction") if v1_feat.get("ok") else {}
+    intraday_vwap = v1_feat.get("intraday_vwap") if v1_feat.get("ok") else None
+    support_cands = [x for x in (prior_l5, daily_ma20, max_hard) if valid_px(x)]
+    support_ref = round(max(support_cands), 2) if support_cands else None
+    recent_high_20 = max((float(b["high"]) for b in bars[-20:] if valid_px(b.get("high"))), default=None) if bars else None
+    res_cands = [x for x in (first_target, recent_high_20) if valid_px(x)]
+    resistance_ref = round(min(res_cands), 2) if res_cands else None
+    soft_stops = [lot["soft_stop"] for lot in lots_out if valid_px(lot.get("soft_stop"))]
+    strictest_soft = max(soft_stops) if soft_stops else None
+
+    ma20_up = bool((ma_dir or {}).get("ma20_rising") or (ma_dir or {}).get("20") == "up")
+    above_ma20 = bool(ref_exit_px and daily_ma20 and ref_exit_px >= daily_ma20)
+    above_vwap = bool(ref_exit_px and intraday_vwap and ref_exit_px >= intraday_vwap)
+    below_l5 = bool(ref_exit_px and prior_l5 and ref_exit_px < prior_l5)
+    if below_l5 or (ref_exit_px and max_hard and ref_exit_px <= max_hard * 1.015):
+        trend_status = "weakening"
+        trend_status_label = "结构走弱/逼近保护位"
+    elif ma20_up and above_ma20 and (intraday_vwap is None or above_vwap):
+        trend_status = "improving"
+        trend_status_label = "结构改善/均线支撑完好"
+    elif not above_ma20 and not ma20_up:
+        trend_status = "weakening"
+        trend_status_label = "趋势偏弱（位于MA20下方）"
+    else:
+        trend_status = "neutral"
+        trend_status_label = "震荡观察（未确认显著改善或破坏）"
+
+    inv_parts = []
+    if max_hard:
+        inv_parts.append(f"跌破最严硬止损 {max_hard:.2f}")
+    if prior_l5:
+        inv_parts.append(f"有效跌破前5日低点 {prior_l5:.2f}")
+    if strictest_soft:
+        inv_parts.append(f"尾盘跌破软止损 {strictest_soft:.2f}")
+    invalidation_condition = "，或 ".join(inv_parts) if inv_parts else "尚未设置批次保护价，请核对持仓风控价位"
 
     events_notes = []
     if has_locked:
@@ -553,18 +593,25 @@ def holding_conditional_outlook(
             "breakeven": agg_breakeven,
             "strictest_hard_stop": max_hard,
             "lowest_hard_stop": min_hard,
+            "strictest_soft_stop": strictest_soft,
         },
         "lots": lots_out,
         "barriers": barriers,
         "structure": {
-            "prior_l5": v1_feat.get("prior_l5") if v1_feat.get("ok") else None,
-            "daily_ma20": (v1_feat.get("ma") or {}).get("20") if v1_feat.get("ok") else None,
-            "ma_direction": v1_feat.get("ma_direction") if v1_feat.get("ok") else {},
-            "intraday_vwap": v1_feat.get("intraday_vwap") if v1_feat.get("ok") else None,
+            "prior_l5": prior_l5,
+            "daily_ma20": daily_ma20,
+            "ma_direction": ma_dir,
+            "intraday_vwap": intraday_vwap,
             "intraday_vwap_status": v1_feat.get("intraday_vwap_status") if v1_feat.get("ok") else "unknown",
+            "support_ref": support_ref,
+            "resistance_ref": resistance_ref,
+            "trend_status": trend_status,
+            "trend_status_label": trend_status_label,
+            "invalidation_condition": invalidation_condition,
         },
         "today_remaining_session": today_remaining_session,
         "short_horizon_5_15_30m": short_horizons,
+        "short_horizon_5_15_30_60m": short_horizons,
         "future_t1_t3_distribution": future_t1_t3,
         "trained_model_parallel": trained_model_parallel,
         "opt_in_alerts": {

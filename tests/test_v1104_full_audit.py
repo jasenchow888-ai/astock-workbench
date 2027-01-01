@@ -218,6 +218,10 @@ class V1104FullAuditTests(unittest.TestCase):
                 bars.append({"date": d.isoformat(), "open": round(px - 0.02, 2), "high": round(px + 0.08, 2), "low": round(px - 0.06, 2), "close": px, "volume": 50000})
             d += dt.timedelta(days=1)
 
+        # Freeze official pre-open daily forecast inside [15:05, next_day 09:25) first, then verify intraday outlook at 10:20
+        pre_open_bj = dt.datetime(2026, 12, 30, 9, 15, 0, tzinfo=md.BJ_TZ)
+        mi.predict_parallel_t1_t3("600701", bars, index_bars=bars, now_bj=pre_open_bj, persist_frozen=True, enforce_fresh_daily=False)
+
         now_bj = dt.datetime(2026, 12, 30, 10, 20, 0, tzinfo=md.BJ_TZ)
         with patch.object(md, "load_stock_bars", return_value=(bars, False)), patch.object(md, "load_index_bars", return_value=(bars, False)):
             out = ho.holding_conditional_outlook(
@@ -234,7 +238,7 @@ class V1104FullAuditTests(unittest.TestCase):
         self.assertEqual(f3["horizons"]["T+1"]["target_date"], "2026-12-31")
         self.assertGreater(f3["horizons"]["T+1"]["target_date"], "2026-12-30")
 
-        # Online trained model bundle integration (strictly anchored on completed close signal_date=2026-12-29!)
+        # Online trained model bundle integration (reads back already-frozen official daily forecast!)
         tmp = out["trained_model_parallel"]
         self.assertTrue(tmp["ok"])
         self.assertTrue(str(tmp["bundle_version"]).startswith("v1.10.4"))

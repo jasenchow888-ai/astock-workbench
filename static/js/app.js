@@ -1551,8 +1551,12 @@ async function loadTradeReplay() {
     const data = await api("/api/portfolio/trade-replay?account_type=" + acct);
     if (request !== replayRequest || acct !== (state.journalAccountType || "real")) return;
     const ps = data.personal_summary || {};
+    const feePctTxt = ps.fee_to_gross_profit_pct != null ? ` · 手续费/毛利 ${ps.fee_to_gross_profit_pct}%` : "";
+    const earlyTxt = ps.status === "ok"
+      ? ` · 早卖避跌 ${ps.early_sell_avoided_drop_count ?? 0} / 错失 ${ps.early_sell_missed_opportunity_count ?? 0} · 触发冻结止损 ${ps.frozen_stop_triggered_count ?? 0} 笔`
+      : "";
     const diagTxt = ps.status === "ok"
-      ? ` 【个人交易规律】完整 ${ps.complete_allocations} 笔 · 实际净盈亏 ${Number(ps.actual_realized_net_sum).toFixed(2)} 元 · 胜率 ${(ps.actual_win_rate * 100).toFixed(1)}% · 过早卖出 ${ps.premature_exit_count} 笔 · 因果保本/止损规则 ${Number(ps.rule_comparison_net_sum?.stop_or_breakeven_limit_t3 || 0).toFixed(2)} 元 · 建议：${(ps.improvement_directions || []).join(" ")}`
+      ? ` 【个人交易规律(自${ps.since_date || "2026-12-15"})】完整 ${ps.complete_allocations} 笔 · 实际净盈亏 ${Number(ps.actual_realized_net_sum).toFixed(2)} 元 · 胜率 ${(ps.actual_win_rate * 100).toFixed(1)}%${feePctTxt} · 过早卖出 ${ps.premature_exit_count} 笔${earlyTxt} · 因果保本/止损规则 ${Number(ps.rule_comparison_net_sum?.stop_or_breakeven_limit_t3 || 0).toFixed(2)} 元 · 建议：${(ps.improvement_directions || []).join(" ")}`
       : (ps.note ? ` 【个人复盘】${ps.note}` : "");
     summary.textContent = `FIFO 分配 ${data.allocation_count} 条，完整三日 ${data.complete_count} 条（${data.distinct_buys} 次买入 / ${data.independent_buy_dates} 个买入日），完整样本触价 ${data.touch_count} 条；待核 ${data.incomplete_count} 条。${diagTxt} ${data.note}`;
     const px = v => Number.isFinite(v) ? v.toFixed(2) : "—";
@@ -1568,8 +1572,14 @@ async function loadTradeReplay() {
     const simCell = r => {
       const s = r.rule_simulations || {};
       const lines = [];
+      const bd = r.buy_day_intraday || {};
+      if (bd.status === "complete") {
+        lines.push(`买入日浮盈 ${bd.max_float_gain_pct >= 0 ? "+" : ""}${Number(bd.max_float_gain_pct).toFixed(2)}% / 浮亏 ${Number(bd.max_float_loss_pct).toFixed(2)}%`);
+      } else {
+        lines.push(`买入日分钟缺失（未伪造）`);
+      }
       if (r.hard_stop_assumed) lines.push(`<span style="color:#b45309">⚠ 原保护价缺失(按现行假设 ${px(r.hard_stop_ref)})</span>`);
-      else if (r.hard_stop_ref) lines.push(`冻结止损 ${px(r.hard_stop_ref)}`);
+      else if (r.hard_stop_ref) lines.push(`冻结止损 ${px(r.hard_stop_ref)}${r.frozen_stop_triggered ? " [已触发]" : ""}`);
       if (r.mfe_pct != null && r.mae_pct != null) lines.push(`MFE ${r.mfe_pct >= 0 ? "+" : ""}${r.mfe_pct.toFixed(2)}% / MAE ${r.mae_pct.toFixed(2)}%`);
       if (r.first_barrier_outcome && r.first_barrier_outcome !== "data_insufficient") lines.push(`先碰：${bLbl[r.first_barrier_outcome] || r.first_barrier_outcome}`);
       if (s.hold_t1_close && s.hold_t1_close.net_pnl != null) lines.push(`T+1收：${px(s.hold_t1_close.net_pnl)}元${s.hold_t1_close.limit_down_blocked ? "(跌停未成)" : ""}`);
@@ -1820,18 +1830,56 @@ async function loadSettingsPage() {
   $("s_near_alert_pct").value = sch.near_alert_pct ?? 0.5;
   $("s_holding_exit_observation").checked = sch.holding_exit_observation === true;
   $("s_holding_add_observation").checked = sch.holding_add_observation === true;
+  if ($("s_v1_research_signal_watch")) $("s_v1_research_signal_watch").checked = sch.v1_research_signal_watch === true;
   $("s_poll_seconds").value = sch.intraday_poll_seconds ?? 30;
   $("s_auto_start_monitor").checked = sch.auto_start_monitor !== false;
   $("s_auto_scan_enabled").checked = !!sch.auto_scan_enabled;
   $("s_auto_scan_time").value = sch.auto_scan_time || "16:30";
   const disc = state.settings.discovery || {};
+  if ($("s_v1_research_enabled")) $("s_v1_research_enabled").checked = disc.v1_research_enabled !== false;
+  if ($("s_v1_research_external_push")) $("s_v1_research_external_push").checked = disc.v1_research_external_push === true;
   const obsMax = Math.max(0, Number(disc.obs_daily_max_alerts ?? 0));
   if ($("s_obs_daily_max_alerts")) $("s_obs_daily_max_alerts").value = obsMax;
   if ($("s_obs_daily_max_preset")) {
     $("s_obs_daily_max_preset").value = ["0", "6", "10", "20"].includes(String(obsMax)) ? String(obsMax) : "custom";
   }
+  renderResearchSwitchSummary();
   syncNotifyQuickPanel();
   loadDataInventory();
+}
+
+function renderResearchSwitchSummary() {
+  const box = $("researchSwitchSummaryBox");
+  if (!box) return;
+  const n = state.settings?.notify || {};
+  const disc = state.settings?.discovery || {};
+  const pushLive = disc.push_live_enabled === true;
+  const channels = [];
+  if ($("s_desktop_popup")?.checked ?? (n.desktop_popup !== false)) channels.push("桌面弹窗");
+  if ($("s_voice_tts")?.checked ?? (n.voice_tts !== false)) channels.push("中文语音");
+  if ($("s_dingtalk_enabled")?.checked ?? !!n.dingtalk_enabled) channels.push("钉钉");
+  if ($("s_feishu_enabled")?.checked ?? !!n.feishu_enabled) channels.push("飞书");
+  if ($("s_email_enabled")?.checked ?? !!n.email?.enabled) channels.push("邮箱");
+  const chText = channels.length ? channels.join(" / ") : "无已启用通道（仅工作台日志）";
+
+  const v1Dyn = $("s_v1_research_enabled")?.checked ?? (disc.v1_research_enabled !== false);
+  const v1Star = $("s_v1_research_signal_watch")?.checked ?? false;
+  const v1Push = $("s_v1_research_external_push")?.checked ?? false;
+  const hExit = $("s_holding_exit_observation")?.checked ?? false;
+  const hAdd = $("s_holding_add_observation")?.checked ?? false;
+
+  const pushConstraint = !v1Push
+    ? "未勾选独立手机推送（仅页面与日志）"
+    : (!pushLive ? "受动态推送总开关关闭限制（仅观察，不会外发手机）" : "受动态总开关放行 · 外部通道(" + chText + ") · 平台接受≠手机实收");
+
+  box.innerHTML = [
+    `<b>当前研究与持仓观察开关生效摘要</b>：`,
+    `① 五日低点动态研究：<b>${v1Dyn ? "已启用" : "已关闭"}</b>（大盘红/黄/绿灯均独立观察，不占正式额度）`,
+    `② 五日低点重点星标研究：<b>${v1Star ? "已启用" : "已关闭"}</b>（不因旧买价/高开/正式时间锁而静默）`,
+    `③ 五日低点研究手机提醒：<b>${v1Push ? "已勾选" : "已关闭"}</b>（${esc(pushConstraint)}）`,
+    `④ 持仓回本/冲高回落观察：<b>${hExit ? "已启用" : "已关闭"}</b> · ⑤ 持仓企稳/补仓复核：<b>${hAdd ? "已启用" : "已关闭"}</b>（通道：${esc(chText)}）`,
+    `<span style="color:#0369a1">风控隔离：持仓硬止损与关键风险提醒独立运行，完全不受上述 5 项研究观察开关影响。</span>`,
+  ].join("<br>");
 }
 
 // ---------------- 提醒渠道快捷面板 + 桌面弹窗 + 中文语音播报(TTS) ----------------
@@ -2721,7 +2769,7 @@ function bindEvents() {
       const code = state.currentCode, out = $("holdingOutlookResult"), button = $("btnHoldingOutlook");
       if (!code) return;
       button.disabled = true;
-      out.textContent = "正在汇总持仓 5/15/30分与1–3日条件风险观察…";
+      out.textContent = "正在汇总持仓 5/15/30/60分与1–3日条件风险观察…";
       try {
         const d = await api("/api/portfolio/holding-outlook/" + code);
         if (code !== state.currentCode) return;
@@ -2732,8 +2780,9 @@ function bindEvents() {
         const f = x => (x == null ? "待核" : Number(x).toFixed(2));
         const a = d.aggregate || {};
         const st = d.structure || {};
-        const hLines = ["5", "15", "30"].map(h => {
-          const item = (d.short_horizon_5_15_30m || {})[h] || {};
+        const shortMap = d.short_horizon_5_15_30_60m || d.short_horizon_5_15_30m || {};
+        const hLines = ["5", "15", "30", "60"].map(h => {
+          const item = shortMap[h] || {};
           if (item.status === "active_research" && item.pred_price != null) {
             return `${h}分：中位 <b>${f(item.pred_price)}</b>（${f(item.pred_low)}~${f(item.pred_high)}）· 发出 ${esc(item.generated_at || "--")} · 截止 ${esc(item.data_cutoff_time || "--")} → 目标 ${esc(item.target_time || "--")} · ${esc(item.model_status || "--")} · 可信度 ${esc(item.credibility || "--")}`;
           }
@@ -2756,7 +2805,7 @@ function bindEvents() {
         if (tmp.ok && tmp.horizons) {
           const t3h = tmp.horizons["T+3_close"] || {};
           const t3m = t3h.models || {};
-          const items = Object.values(t3m).map(m => `${esc(m.model_name)}: ${f(m.pred_price)}(${m.pred_chg_pct >= 0 ? "+" : ""}${m.pred_chg_pct}%, 80% ${f(m.low80)}~${f(m.high80)}${m.frozen_from_db ? "·已冻结" : ""})`).join(" ｜ ");
+          const items = Object.values(t3m).map(m => `${esc(m.model_name)}: ${f(m.pred_price)}(${m.pred_chg_pct >= 0 ? "+" : ""}${m.pred_chg_pct}%, 80% ${f(m.low80)}~${f(m.high80)} · ${esc(m.band_method || "fixed")}${m.record_class && m.record_class !== "official_forward" ? "·" + esc(m.record_class) : ""}${m.frozen_from_db ? "·已冻结" : ""})`).join(" ｜ ");
           const unavail = Object.entries(tmp.per_model_status || {}).filter(([, v]) => !v.active).map(([k, v]) => `${k}未激活(${v.reason})`).join("；");
           const degNote = tmp.degradation_note ? `<br><span class="muted">特征降级说明：${esc(tmp.degradation_note)}</span>` : "";
           const unavailNote = unavail ? `<br><span class="muted" style="color:#b45309">模型状态：${esc(unavail)}</span>` : "";
@@ -2765,12 +2814,15 @@ function bindEvents() {
           mLines = `<br><span class="muted" style="color:#b45309">在线并行日线模型未激活：${esc(tmp.reason)}</span>`;
         }
         const staleWarn = d.quote && d.quote.fresh === false ? `<span style="color:#b91c1c;font-weight:600"> ⚠️ 实时报价已过期或非交易时段（${esc(d.quote.source_time || "未知")}）</span>` : "";
+        const trendColor = st.trend_status === "improving" ? "#15803d" : (st.trend_status === "weakening" ? "#b91c1c" : "#475569");
         out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">
           <b>持仓条件风险观察 · ${esc(d.code)}（${d.account_type === "paper" ? "模拟盘" : "实盘"}）</b>（仅观察，不放宽硬保护）${staleWarn}<br>
-          总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）· 保本 ${f(a.breakeven)} · 最严硬止损 ${f(a.strictest_hard_stop)}<br>
+          持仓成本 ${f(a.diluted_cost)} · 真实扣费保本 ${f(a.breakeven)} · 总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）<br>
+          已存保护价：硬止损 ${f(a.strictest_hard_stop)} · 软止损 ${f(a.strictest_soft_stop)} · 当前形态：<b style="color:${trendColor}">${esc(st.trend_status_label || "待核")}</b><br>
           参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)} · 今日(${esc(trs.trade_date || "--")})高 ${f(trs.day_high)} / 低 ${f(trs.day_low)}<br>
-          结构：前5日低 ${f(st.prior_l5)} · 日K黄线MA20 ${f(st.daily_ma20)} · 分时VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>
-          <b>短周期 5/15/30 分条件观察（今日剩余时段）</b>：<br>${hLines}<br>
+          结构与失效：支撑 ${f(st.support_ref)} / 压力 ${f(st.resistance_ref)} · 前5日低 ${f(st.prior_l5)} · MA20 ${f(st.daily_ma20)} · VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>
+          <span class="muted">结构失效条件：${esc(st.invalidation_condition || "--")}</span><br>
+          <b>短周期 5/15/30/60 分条件观察（今日剩余时段）</b>：<br>${hLines}<br>
           <b>未来 T+1 / T+2 / T+3 交易日条件分布（严格自下一交易日起算）</b>：<br>${f3Lines}${mLines}<br>
           <span class="muted" style="font-size:11px">${esc((d.audit_notes || []).join("；"))} ${esc(d.disclaimer || "")}</span>
         </div>`;
@@ -3037,9 +3089,12 @@ function bindEvents() {
           auto_start_monitor: $("s_auto_start_monitor").checked,
           holding_exit_observation: $("s_holding_exit_observation").checked,
           holding_add_observation: $("s_holding_add_observation").checked,
+          v1_research_signal_watch: $("s_v1_research_signal_watch") ? $("s_v1_research_signal_watch").checked : false,
         },
         discovery: {
           obs_daily_max_alerts: obsDailyMax,
+          v1_research_enabled: $("s_v1_research_enabled") ? $("s_v1_research_enabled").checked : true,
+          v1_research_external_push: $("s_v1_research_external_push") ? $("s_v1_research_external_push").checked : false,
         },
       },
     });
@@ -3048,6 +3103,14 @@ function bindEvents() {
     await loadSettingsPage();
     if (!silent) toast("推送通道与盘中盯盘预警配置已保存");
   }
+
+  ["s_v1_research_enabled", "s_v1_research_signal_watch", "s_v1_research_external_push",
+    "s_holding_exit_observation", "s_holding_add_observation",
+    "s_desktop_popup", "s_voice_tts", "s_dingtalk_enabled", "s_feishu_enabled", "s_email_enabled"
+  ].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("change", () => renderResearchSwitchSummary());
+  });
 
   function showNotifyTestBox(isOk, lines) {
     const box = $("notifyTestResultBox");

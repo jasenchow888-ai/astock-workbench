@@ -45,6 +45,7 @@ PROGRAM_ITEMS = (
     "backend",
     "static",
     "research",
+    "scripts",
     "tests",
 )
 
@@ -52,21 +53,47 @@ HASHED_TABLES = (
     ("trades", "id"),
     ("fills", "id"),
     ("cashflows", "id"),
+    ("lots", "trade_id"),
+    ("allocations", "sell_id, buy_id"),
+    ("ledger_audit", "id"),
+    ("watchlist", "code"),
+    ("settings", "key"),
+    ("strategies", "id"),
+    ("opportunity_events", "signal_id"),
+    ("active_discovery_plans", "trade_date, code"),
+    ("trade_plan_versions", "plan_id, version"),
+    ("daily_voids", "trade_date, code, reason"),
     ("forecast_versions", "code, trade_date, version"),
     ("forecast_node_checks", "code, trade_date, version, node_time"),
+    ("forecast_daily_outcomes", "code, trade_date, version"),
     ("rolling_predictions", "pred_id"),
     ("rolling_prediction_audit", "pred_id"),
     ("daily_model_predictions", "code, signal_date, horizon, model_name, bundle_version"),
     ("daily_model_forecasts", "prediction_id"),
-    ("v1_research_signal_state", "trade_date, code, source"),
+    ("daily_forecast_audit", "prediction_id"),
+    ("v1_research_signal_states", "trade_date, code, source"),
     ("minute_bars", "code, trade_date, minute_time, bar_kind"),
     ("minute_monitor_windows", "code, trade_date"),
     ("forecast_records", "code, day, version"),
     ("forecast_outcomes", "code, day, version"),
-    ("watchlist", "code"),
-    ("settings", "key"),
-    ("strategies", "id"),
-    ("ledger_audit", "id"),
+)
+
+# Tables guaranteed to exist AFTER v1.10.4.2 ensure_schema migrations run (never silently skipped!)
+EXPECTED_POST_UPGRADE_TABLES = (
+    "trades",
+    "watchlist",
+    "settings",
+    "strategies",
+    "forecast_versions",
+    "forecast_node_checks",
+    "rolling_predictions",
+    "rolling_prediction_audit",
+    "daily_model_predictions",
+    "daily_model_forecasts",
+    "daily_forecast_audit",
+    "v1_research_signal_states",
+    "minute_bars",
+    "minute_monitor_windows",
 )
 
 
@@ -287,11 +314,28 @@ def _apply_upgrade(src_dir: Path, target_dir: Path, data_home: Path, db_path: Pa
         if before["ledger_id"] and after["ledger_id"] != before["ledger_id"]:
             raise RuntimeError(f"升级后账本 ID 发生变化: before={before['ledger_id']}, after={after['ledger_id']}")
         for tbl, cnt in before["counts"].items():
-            if after["counts"].get(tbl, 0) < cnt:
-                raise RuntimeError(f"升级后表 {tbl} 行数减少: before={cnt}, after={after['counts'].get(tbl)}")
+            if tbl not in after["counts"] or after["counts"].get(tbl, 0) < cnt:
+                raise RuntimeError(f"升级后表 {tbl} 缺失或行数减少: before={cnt}, after={after['counts'].get(tbl)}")
         for tbl, h_before in before["hashes"].items():
             if after["hashes"].get(tbl) != h_before:
                 raise RuntimeError(f"升级后表 {tbl} 既有内容哈希发生变化（拒绝静默篡改）")
+
+        expected_additive = (
+            "v1_research_signal_states",
+            "daily_model_forecasts",
+            "daily_forecast_audit",
+            "minute_bars",
+            "rolling_predictions",
+            "forecast_versions",
+        )
+        missing_additive = [t for t in expected_additive if t not in after["counts"]]
+        if missing_additive:
+            raise RuntimeError(f"升级后预期新增核心表缺失（禁止静默跳过）: {', '.join(missing_additive)}")
+        # If this is a full initialized workbench DB (has settings table), enforce all core ledger/app tables too
+        if "settings" in before["counts"]:
+            missing_core = [t for t in EXPECTED_POST_UPGRADE_TABLES if t not in after["counts"]]
+            if missing_core:
+                raise RuntimeError(f"升级后预期核心表缺失（禁止静默跳过）: {', '.join(missing_core)}")
 
         return {
             "ok": True,

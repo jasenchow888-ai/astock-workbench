@@ -64,6 +64,7 @@ DEFAULT_SETTINGS = {
         "near_alert_pct": 0.5,
         "holding_exit_observation": False,
         "holding_add_observation": False,
+        "v1_research_signal_watch": False,
     },
     "ai": {
         "provider": "openai_compat",

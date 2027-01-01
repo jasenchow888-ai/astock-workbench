@@ -127,8 +127,8 @@ def run(screenshot=None):
 
                 expect(page.locator("#v1104ResearchCard")).to_contain_text("471")
                 before_import_reqs = len(research_requests)
-                assert before_import_reqs == 4, (
-                    f"expected 4 initial research requests (3 v1.10 + 1 v1.10.4 summary), got {before_import_reqs}"
+                assert before_import_reqs == 5, (
+                    f"expected 5 initial research requests (3 v1.10 + 1 v1.10.4 summary + 1 v1.10.4.2 minute-protocol), got {before_import_reqs}"
                 )
                 files = app.RESEARCH_REPORT_DIR
                 import_control = page.locator("#researchImport")
@@ -166,7 +166,7 @@ def run(screenshot=None):
                 with page.expect_download() as downloaded:
                     page.get_by_role("link", name="下载内置验收报告").click()
                 assert downloaded.value.suggested_filename == "v1.10.0-研究验收报告.md"
-                assert research_requests == ["GET"] * 8, research_requests
+                assert research_requests == ["GET"] * 9, research_requests
                 assert not faults, faults
                 browser.close()
 

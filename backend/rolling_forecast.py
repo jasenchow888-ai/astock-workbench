@@ -688,7 +688,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             else:
                 date_clause += " AND 1=0"
 
-        ver_rows = [
+        raw_ver_rows = [
             dict(r)
             for r in c.execute(
                 f"""SELECT * FROM rolling_predictions WHERE run_mode='live' AND status='verified'
@@ -698,6 +698,28 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             ).fetchall()
         ]
 
+    # P0-1.10: Independent time-admissibility check at leaderboard read time (never rely solely on generation!)
+    ver_rows = []
+    max_age = float(ROLLING_CONFIG.get("max_cutoff_age_sec", 90))
+    for r in raw_ver_rows:
+        td = str(r.get("trade_date") or "")
+        cut_t = str(r.get("data_cutoff_time") or "")[:5]
+        tgt_t = str(r.get("target_time") or "")[:5]
+        iss = str(r.get("issued_at") or "")
+        exp_t, cross_s, _ = resolve_target_minute(cut_t, int(r.get("horizon_min") or 0))
+        if cross_s or tgt_t != exp_t:
+            continue
+        if not (f"{td} {cut_t}:00" <= iss < f"{td} {tgt_t}:00"):
+            continue
+        try:
+            iss_dt = dt.datetime.fromisoformat(iss).replace(tzinfo=BJ_TZ)
+            cut_dt = dt.datetime.fromisoformat(f"{td} {cut_t}:00").replace(tzinfo=BJ_TZ)
+            if (iss_dt - cut_dt).total_seconds() > max_age:
+                continue
+        except ValueError:
+            continue
+        ver_rows.append(r)
+
     # Different configuration fingerprints never share a score group.
     groups = {}
     for record in ver_rows:
@@ -705,7 +727,9 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         groups.setdefault(key, []).append(record)
     entries = []
     keys = sorted(groups, key=lambda x: (x[1] != "ewma_log_return", x))
-    for h in HORIZONS_ALL:
+    present_h = {k[0] for k in groups}
+    iter_horizons = HORIZONS_EXTENDED if (60 in present_h) else HORIZONS_ALL
+    for h in iter_horizons:
         if not any(item[0] == h and item[1] == "ewma_log_return" for item in keys):
             keys.append((h, "ewma_log_return", ROLLING_MODEL_VERSION, ""))
     keys.sort(key=lambda x: (x[1] != "ewma_log_return", x))

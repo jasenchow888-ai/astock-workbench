@@ -322,9 +322,10 @@ const quantResearch = (() => {
     const box = byId("v1104ResearchCard");
     if (!box) return;
     try {
-      const [sumRes, lbRes] = await Promise.all([
+      const [sumRes, lbRes, mpRes] = await Promise.all([
         fetch("/api/quant-research/v1104-summary").then(r => r.ok ? r.json() : null),
         fetch("/api/models/leaderboard").then(r => r.ok ? r.json() : null),
+        fetch("/api/quant-research/minute-protocol").then(r => r.ok ? r.json() : null),
       ]);
       if (!sumRes || (!sumRes.v11041 && !sumRes.v1104)) {
         box.innerHTML = "<p class='muted'>尚未生成 v1.10.4.1 扩展无泄漏复核报告。</p>";
@@ -360,13 +361,22 @@ const quantResearch = (() => {
 
       const bundle = lbRes?.bundle || {};
       const dep = lbRes?.dependency_check || {};
+      const excl = lbRes?.excluded_counts || {};
+      const exclTxt = Object.keys(excl).length
+        ? ` · 已排除非正式前向记录：${Object.entries(excl).map(([k, v]) => `${k}=${v}`).join(" / ")}`
+        : "";
       const modelStatusRows = Object.entries(bundle.per_model_status || {}).map(([k, v]) => [
         k, v.active ? "已激活" : "未激活/降级", v.status || "--", v.reason || "--",
       ]);
       const liveRows = (lbRes?.rows || []).map(r => [
-        `${r.horizon} · ${r.model_name}`, count(r.total_frozen), `${count(r.verified_n)} (${count(r.paired_days)}交易日)`,
-        r.mae != null ? decimal(r.mae, 4) : "待到期", r.skill != null ? percent(r.skill) : "待核",
-        r.cov80 != null ? percent(r.cov80) : "—", r.lifecycle || "insufficient_days",
+        `${r.horizon} · ${r.model_name}`,
+        r.feature_mode || "--",
+        `${count(r.total_frozen)} (${r.prediction_coverage_pct != null ? decimal(r.prediction_coverage_pct, 1) + "%" : "—"})`,
+        `${count(r.verified_n)} (${count(r.paired_days)}交易日)`,
+        r.mae != null ? `${decimal(r.mae, 4)} / ${r.rmse != null ? decimal(r.rmse, 4) : "—"}` : "待到期",
+        r.skill != null ? percent(r.skill) : "待核",
+        r.cov80 != null ? `${percent(r.cov80)} (宽${decimal(r.mean_width80, 2)})` : "—",
+        r.lifecycle || "insufficient_days",
       ]);
       const mkTbl = (head, rows) => {
         const ths = head.map(h => `<th>${h}</th>`).join("");
@@ -375,28 +385,33 @@ const quantResearch = (() => {
       };
       const msBanner = ms ? `<p class="muted" style="font-size:12px"><b>同日配对显著性检验（T+1开盘买、100股精确费用）</b>：五日低点组合日均保本触及率 <b>${percent(ms.v1_day_mean_rate)}</b> vs 同日全市场 <b>${percent(ms.all_market_day_mean_rate)}</b>，配对差值 <b>${(ms.paired_day_diff * 100).toFixed(2)}%</b>（95% CI [${(ms.paired_day_diff_95ci[0] * 100).toFixed(2)}%, ${(ms.paired_day_diff_95ci[1] * 100).toFixed(2)}%]，p=${ms.two_sided_perm_p_value}）— <b>${ms.conclusion}</b>。</p>` : "";
       const warnTxt = (dep.warnings || []).length ? `<p style="font-size:12px;color:#b45309">环境自检提示：${dep.warnings.join("；")}</p>` : "";
+      const mpBanner = mpRes
+        ? `<h4 style="margin:12px 0 6px;font-size:13px">5. 分钟级个人打法 8 项预注册检验协议（${mpRes.protocol_version || ""}）</h4>
+           <p class="muted" style="font-size:12px">当前状态：<b>${mpRes.readiness_label || "--"}</b>（已归档完整交易日 ${count(mpRes.observed_archive?.distinct_complete_trading_days)} · 完整股票日 ${count(mpRes.observed_archive?.complete_stock_days)}）。${mpRes.note || ""}</p>`
+        : "";
 
       box.innerHTML = `
         <div class="card-head research-toolbar">
           <div>
-            <h3 class="card-title">v1.10.4.1 无泄漏日历对齐、共形校准与可执行回测复核（${count(pm.panel_symbols)} 只主板股 · ${count(pm.panel_rows ?? pm.panel_rows_with_features)} 条日线）</h3>
-            <p class="muted">严格 Purge+Embargo 隔离、上证交易日历对齐、零未来涨跌幅过滤、T+1开盘可执行成交；2026 为复核测试（非首次未揭封）。完整保留历史 v1.10.0 / v1.10.3 / v1.10.4 存档。</p>
+            <h3 class="card-title">v1.10.4.2 前向防泄漏协议、共形校准与可执行回测复核（${count(pm.panel_symbols)} 只主板股 · ${count(pm.panel_rows ?? pm.panel_rows_with_features)} 条日线）</h3>
+            <p class="muted">严格 Purge+Embargo 隔离、上证交易日历对齐、零未来涨跌幅过滤、T+1开盘可执行成交；2026 为复核测试（非首次未揭封），2027 锁定正式前向评价协议（${lbRes?.protocol_version || "forward-2027-v1.10.4.2"}）。完整保留历史 v1.10.0 / v1.10.3 / v1.10.4 / v1.10.4.1 存档。</p>
           </div>
         </div>
         <h4 style="margin:8px 0 6px;font-size:13px">1. 研究版本演进对照</h4>
         ${mkTbl(["版本", "口径说明", "股票数", "样本行", "评估窗口", "无泄漏隔离"], histRows)}
-        ${calRows.length ? `<h4 style="margin:12px 0 6px;font-size:13px">2. 80% 预测区间校准对照（2026 复核测试 · 覆盖率 / Interval Score，绝不无节制扩宽）</h4>${mkTbl(["周期", "全局分裂共形 (覆盖/IS)", "波动率标准化共形 (覆盖/IS)", "因果滚动共形 (覆盖/IS)", "标准化80%均宽"], calRows)}` : ""}
+        ${calRows.length ? `<h4 style="margin:12px 0 6px;font-size:13px">2. 80% 预测区间校准对照（2026 复核测试 · 覆盖率 / Interval Score，在线满40独立交易日启用因果滚动共形）</h4>${mkTbl(["周期", "全局分裂共形 (覆盖/IS)", "波动率标准化共形 (覆盖/IS)", "因果滚动共形 (覆盖/IS)", "标准化80%均宽"], calRows)}` : ""}
         <h4 style="margin:12px 0 6px;font-size:13px">3. 五日低点组合可执行退出规则（T+1开盘买、T+2~T+4合法卖、100股精确费用与跌停延续）</h4>
         ${msBanner}
         ${mkTbl(["退出规则", "成交笔数", "费后均值", "胜率", "盈亏比", "P10 ~ P90", "同日未知/跌停顺延"], execRows)}
-        <h4 style="margin:12px 0 6px;font-size:13px">4. 在线模型真实激活状态与按交易日配对前向排行榜</h4>
-        <p class="muted" style="font-size:12px">当前模型包：<b>${bundle.available ? (bundle.manifest?.model_bundle_version + " · JSON验签=" + (bundle.json_sha_ok ? "通过" : "失败") + " · 树模型验签=" + (bundle.pkl_sha_ok ? "通过" : "未通过")) : "未加载"}</b> · 特征版本 ${bundle.manifest?.feature_version || "--"}（降级 ${bundle.manifest?.feature_version_degraded || "--"}）· 仅供研究对照，绝不自动放宽硬止损。</p>
+        <h4 style="margin:12px 0 6px;font-size:13px">4. 在线模型真实激活状态与按特征模式隔离的前向排行榜（20日初观 / 30日候选门槛）</h4>
+        <p class="muted" style="font-size:12px">当前模型包：<b>${bundle.available ? (bundle.manifest?.model_bundle_version + " · JSON验签=" + (bundle.json_sha_ok ? "通过" : "失败") + " · 树模型验签=" + (bundle.pkl_sha_ok ? "通过" : "未通过")) : "未加载"}</b> · 特征版本 ${bundle.manifest?.feature_version || "--"}（降级 ${bundle.manifest?.feature_version_degraded || "--"}）${exclTxt} · 仅供研究对照，绝不自动放宽硬止损。</p>
         ${warnTxt}
         ${modelStatusRows.length ? mkTbl(["模型", "激活状态", "类别", "原因说明"], modelStatusRows) : ""}
-        ${liveRows.length ? `<div style="margin-top:8px">${mkTbl(["周期 / 模型", "已冻结", "已核验(配对交易日)", "前向MAE", "配对Skill", "80%覆盖", "生命周期"], liveRows)}</div>` : "<p class='muted' style='font-size:12px;margin-top:6px'>尚无已冻结前向日线预测记录；后台调度器或持仓观察运行后将自动冻结并到期核验。</p>"}
+        ${liveRows.length ? `<div style="margin-top:8px">${mkTbl(["周期 / 模型", "特征模式", "已冻结(覆盖)", "已核验(配对日)", "MAE / RMSE", "配对Skill", "80%覆盖(均宽)", "生命周期"], liveRows)}</div>` : "<p class='muted' style='font-size:12px;margin-top:6px'>尚无已冻结正式前向日线预测记录（迟到与补算已强制排除）；后台调度器在冻结窗口内运行后将自动冻结并到期核验。</p>"}
+        ${mpBanner}
       `;
     } catch (e) {
-      box.innerHTML = `<p class="muted">加载 v1.10.4.1 扩展研究失败：${e.message}</p>`;
+      box.innerHTML = `<p class="muted">加载 v1.10.4.2 扩展研究失败：${e.message}</p>`;
     }
   }
 

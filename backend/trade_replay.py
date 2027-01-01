@@ -138,6 +138,18 @@ def replay_allocation(
         mfe_pct=None,
         mae_pct=None,
         first_barrier_outcome="data_insufficient",
+        frozen_stop_triggered=None,
+        early_sell_outcome="unknown",
+        buy_day_intraday={
+            "status": "minute_data_missing",
+            "max_float_gain_pct": None,
+            "max_float_loss_pct": None,
+            "max_float_gain_yuan": None,
+            "max_float_loss_yuan": None,
+            "high_time": None,
+            "low_time": None,
+            "note": "缺少买入当日完整 1 分钟归档，无法验证买入当天最大浮盈/浮亏（严禁以日线伪造盘中路径）。",
+        },
         rule_simulations={},
         rebound_vs_rule_note="区分「卖出后曾触及保本」与「按事先因果规则持有可获得更高扣费净收益」；已触发风险止损后的反弹不证明原卖出错误。",
     )
@@ -151,10 +163,38 @@ def replay_allocation(
     all_highs, all_lows = [], []
     seq_bars = []  # tuples of (day, bar, prev_close, limit_down)
     last_verified_close = prev_close_map.get(days[0]) if days else None
-    if last_verified_close is None and r.get("buy_day") in day_bars:
+    if r.get("buy_day") in day_bars:
         buy_day_valid = minute_study.validate_day(day_bars.get(r["buy_day"], []), r["buy_day"])
         if buy_day_valid:
-            last_verified_close = buy_day_valid[-1]["close"]
+            if last_verified_close is None:
+                last_verified_close = buy_day_valid[-1]["close"]
+            # P2-11: Compute buy-day max floating gain & max floating loss (strictly after buy_clock if available)
+            b_rows = buy_day_valid
+            buy_clock = str(r.get("buy_clock") or "").strip()
+            clock_scoped = False
+            if len(buy_clock) >= 5 and ":" in buy_clock:
+                try:
+                    bc = dt.time.fromisoformat(buy_clock[:5])
+                    b_cut = bc.hour * 60 + bc.minute
+                    after_b = [b for b in buy_day_valid if int(b["time"][:2]) * 60 + int(b["time"][3:]) >= b_cut]
+                    if after_b:
+                        b_rows = after_b
+                        clock_scoped = True
+                except ValueError:
+                    pass
+            bd_hi = max(b["high"] for b in b_rows)
+            bd_lo = min(b["low"] for b in b_rows)
+            result["buy_day_intraday"] = {
+                "status": "complete",
+                "clock_scoped": clock_scoped,
+                "max_float_gain_pct": round((bd_hi / buy_px - 1.0) * 100.0, 3) if buy_px > 0 else None,
+                "max_float_loss_pct": round((bd_lo / buy_px - 1.0) * 100.0, 3) if buy_px > 0 else None,
+                "max_float_gain_yuan": ledger.money(_net_at(bd_hi, qty, basis, cfg)),
+                "max_float_loss_yuan": ledger.money(_net_at(bd_lo, qty, basis, cfg)),
+                "high_time": next(b["time"] for b in b_rows if b["high"] == bd_hi),
+                "low_time": next(b["time"] for b in b_rows if b["low"] == bd_lo),
+                "note": "基于买入当日真实完整 1m 归档" + ("（自买入时刻起）" if clock_scoped else "（无买入时刻，按全日参考）"),
+            }
 
     for i, day in enumerate(days, 1):
         bars = minute_study.validate_day(day_bars.get(day, []), day) if day else None
@@ -444,6 +484,20 @@ def replay_allocation(
                     "note": "情景假设：T+1 14:45 有限加仓100股（加仓筹码严格遵守T+1，至T+2起可卖），按T+3收盘含往返税费与滑点估算，绝不作为自动补仓建议。",
                 }
 
+        result["frozen_stop_triggered"] = bool(
+            (not stop_assumed) and any(b["low"] <= stop_px + 1e-9 for _, b, _, _ in seq_bars)
+        )
+        t3_net_val = t3_sim.get("net_pnl")
+        if r["sell_day"] < result["days"][2]["day"] and t3_net_val is not None:
+            if actual > t3_net_val + 0.01:
+                result["early_sell_outcome"] = "avoided_drop"
+            elif t3_net_val > actual + 0.01:
+                result["early_sell_outcome"] = "missed_opportunity"
+            else:
+                result["early_sell_outcome"] = "neutral"
+        else:
+            result["early_sell_outcome"] = "held_to_t3_or_later"
+
         result["rule_simulations"] = {
             "actual_realized_net": actual,
             "hold_t1_close": t1_sim,
@@ -480,7 +534,7 @@ def replay_allocation(
     return result
 
 
-def review(*, limit=100, account_type="real", now=None):
+def review(*, limit=100, account_type="real", now=None, since_date="2026-12-15"):
     if account_type not in ("real", "paper"):
         raise ValueError("账本类型无效")
     limit = min(200, max(1, int(limit)))
@@ -495,7 +549,7 @@ def review(*, limit=100, account_type="real", now=None):
         has_trades = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'").fetchone())
         if has_trades:
             sales_sql = """SELECT a.buy_id,a.sell_id,a.qty,a.cost,a.realized,a.closed_id,
-                   b.code,b.day AS buy_day,b.price AS buy_price,b.basis AS fee_basis,b.legacy_id AS buy_legacy_id,
+                   b.code,b.day AS buy_day,b.clock AS buy_clock,b.price AS buy_price,b.basis AS fee_basis,b.legacy_id AS buy_legacy_id,
                    s.day AS sell_day,s.clock AS sell_clock,s.price AS sell_price,b.account,b.account_type,
                    t.hard_stop AS frozen_hard_stop, t.soft_stop AS frozen_soft_stop
             FROM allocations a
@@ -507,7 +561,7 @@ def review(*, limit=100, account_type="real", now=None):
             ORDER BY b.day DESC,a.sell_id DESC,a.buy_id DESC LIMIT ?"""
         else:
             sales_sql = """SELECT a.buy_id,a.sell_id,a.qty,a.cost,a.realized,a.closed_id,
-                   b.code,b.day AS buy_day,b.price AS buy_price,b.basis AS fee_basis,b.legacy_id AS buy_legacy_id,
+                   b.code,b.day AS buy_day,b.clock AS buy_clock,b.price AS buy_price,b.basis AS fee_basis,b.legacy_id AS buy_legacy_id,
                    s.day AS sell_day,s.clock AS sell_clock,s.price AS sell_price,b.account,b.account_type,
                    NULL AS frozen_hard_stop, NULL AS frozen_soft_stop
             FROM allocations a
@@ -612,9 +666,10 @@ def review(*, limit=100, account_type="real", now=None):
     complete = [r for r in out if r["status"] == "complete"]
     touched = sum(r["all_three_touch"] is True for r in complete)
     assumed_stop_count = sum(1 for r in out if r.get("hard_stop_assumed"))
-    personal_summary = build_personal_diagnostics(out, cfg=cfg)
+    personal_summary = build_personal_diagnostics(out, cfg=cfg, since_date=since_date)
     return dict(
         account_type=account_type,
+        since_date=since_date,
         allocation_count=len(out),
         complete_count=len(complete),
         incomplete_count=len(out) - len(complete),
@@ -631,8 +686,8 @@ def review(*, limit=100, account_type="real", now=None):
 
 
 def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, since_date: str = "2026-12-15") -> dict:
-    """§8: Summarize personal real-trade patterns strictly from local/imported FIFO rows (since 2026-12-15 or all).
-    NEVER fabricates trades when local records or minute history are missing.
+    """§8 & P2-11: Summarize personal real-trade patterns strictly from local/imported FIFO rows (since 2026-12-15 or all).
+    NEVER fabricates trades or minute paths when local records or minute history are missing.
     """
     scoped = [r for r in rows if not since_date or str(r.get("buy_day") or r.get("buy_date") or "") >= since_date]
     complete = [r for r in scoped if r.get("status") == "complete"]
@@ -645,6 +700,7 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
     frozen_plan_matched = sum(1 for r in scoped if not r.get("hard_stop_assumed"))
     risk_over_budget = 0
     est_fees_total = 0.0
+    gross_profit_sum = 0.0
     for r in scoped:
         qty = int(r.get("shares") or 0)
         bpx = float(r.get("buy_price") or 0.0)
@@ -653,9 +709,14 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
         if qty > 0 and bpx > 0:
             gross_b = qty * bpx
             gross_s = qty * spx
+            if gross_s > gross_b:
+                gross_profit_sum += (gross_s - gross_b)
             est_fees_total += max(5.0, gross_b * 0.00025) + max(5.0, gross_s * 0.00025) + gross_s * 0.0005 + (gross_b + gross_s) * 0.00001
             if stp > 0 and (bpx - stp) * qty > max_risk_budget + 1e-6:
                 risk_over_budget += 1
+    fee_to_gross_profit_pct = round(est_fees_total / gross_profit_sum * 100.0, 2) if gross_profit_sum > 0 else None
+    bd_avail = sum(1 for r in scoped if (r.get("buy_day_intraday") or {}).get("status") == "complete")
+    bd_miss = all_n - bd_avail
 
     if not complete:
         return {
@@ -665,6 +726,9 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
             "complete_allocations": 0,
             "actual_realized_net_sum": all_net,
             "estimated_fee_drag_yuan": round(est_fees_total, 2),
+            "fee_to_gross_profit_pct": fee_to_gross_profit_pct,
+            "buy_day_minute_available_count": bd_avail,
+            "buy_day_minute_missing_count": bd_miss,
             "frozen_plan_matched_count": frozen_plan_matched,
             "missing_stop_record_count": assumed_stops,
             "risk_budget_exceeded_count": risk_over_budget,
@@ -692,6 +756,19 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
         and r.get("first_barrier_outcome") == "hit_breakeven_first"
         and (r.get("after_sell_touch") or r.get("same_day_after_sell_touch"))
     )
+    early_avoided_drop = sum(1 for r in complete if r.get("early_sell_outcome") == "avoided_drop")
+    early_missed_opp = sum(1 for r in complete if r.get("early_sell_outcome") == "missed_opportunity")
+    frozen_stop_hit_cnt = sum(1 for r in complete if r.get("frozen_stop_triggered") is True)
+    first_wave_cnt = sum(
+        1 for r in complete if any((d.get("first_wave_local_peak") is not None) for d in (r.get("days") or []))
+    )
+    ten_oclock_cnt = sum(
+        1 for r in complete if any(((d.get("window_touches") or {}).get("ten_oclock_window") is not None) for d in (r.get("days") or []))
+    )
+    gap_dist = Counter(
+        (r.get("days") or [{}])[0].get("gap_vs_prev_close_kind", "unknown") for r in complete
+    )
+
     t1_sum = round(sum(float((r.get("rule_simulations") or {}).get("hold_t1_close", {}).get("net_pnl") or 0.0) for r in complete), 2)
     be_rule_sum = round(sum(float((r.get("rule_simulations") or {}).get("stop_or_breakeven_limit_t3", {}).get("net_pnl") or 0.0) for r in complete), 2)
     trail_sum = round(sum(float((r.get("rule_simulations") or {}).get("causal_profit_protection_t3", {}).get("net_pnl") or 0.0) for r in complete), 2)
@@ -702,15 +779,24 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
         and (r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("vs_no_addon_t3") is not None
     ]
     wrong_addon_cnt = sum(1 for d in addon_diffs if d < 0)
+    addon_only_lowered_avg = sum(
+        1
+        for r in complete
+        if (r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("triggered")
+        and float((r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("addon_price") or 9e9) < float(r.get("buy_price") or 0.0)
+        and float((r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("vs_no_addon_t3") or 0.0) <= 0.0
+    )
     dirs = []
     if premature_exits > 0:
         dirs.append(f"存在 {premature_exits}/{n} 笔亏损卖出后先触保本（未先破硬止损）的过早卖出样本，可结合因果保本/利润保护规则复核。")
+    if early_avoided_drop > 0 or early_missed_opp > 0:
+        dirs.append(f"早于 T+3 卖出对照：避开后续下跌 {early_avoided_drop} 笔 vs 错失后续上涨 {early_missed_opp} 笔。")
     if be_rule_sum > actual_net + 1.0:
         dirs.append(f"预设因果保本/止损规则合计 {be_rule_sum:.2f} 元优于实际 {actual_net:.2f} 元，说明退出纪律比主观盘中情绪更稳。")
     if risk_over_budget > 0:
         dirs.append(f"有 {risk_over_budget}/{all_n} 笔初始硬止损敞口超过账户单笔风险预算({max_risk_budget:.0f}元)，需先收紧仓位再谈补仓。")
     if addon_diffs and sum(addon_diffs) < 0:
-        dirs.append(f"有限补仓情景较不补仓合计 {sum(addon_diffs):+.2f} 元（{wrong_addon_cnt}/{len(addon_diffs)} 笔恶化），严禁因下跌摊薄盲目补仓。")
+        dirs.append(f"有限补仓情景较不补仓合计 {sum(addon_diffs):+.2f} 元（{wrong_addon_cnt}/{len(addon_diffs)} 笔恶化，{addon_only_lowered_avg} 笔仅摊低均价未改善净收益），严禁因下跌摊薄盲目补仓。")
     if not dirs:
         dirs.append("当前样本量较小，建议继续按统一策略记录实盘与模拟盘交割单并保持分钟归档完整。")
     return {
@@ -720,9 +806,18 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
         "complete_allocations": n,
         "actual_realized_net_sum": actual_net,
         "estimated_fee_drag_yuan": round(est_fees_total, 2),
+        "fee_to_gross_profit_pct": fee_to_gross_profit_pct,
+        "buy_day_minute_available_count": bd_avail,
+        "buy_day_minute_missing_count": bd_miss,
         "actual_win_rate": round(wins / n, 4),
         "selection_quality_touch_be_rate": round(touch_be / n, 4),
+        "t1_gap_distribution": dict(gap_dist),
+        "first_wave_peak_observed_count": first_wave_cnt,
+        "ten_oclock_stabilization_touch_count": ten_oclock_cnt,
         "rebound_after_exit_count": rebound_after_exit,
+        "early_sell_avoided_drop_count": early_avoided_drop,
+        "early_sell_missed_opportunity_count": early_missed_opp,
+        "frozen_stop_triggered_count": frozen_stop_hit_cnt,
         "frozen_plan_matched_count": frozen_plan_matched,
         "missing_stop_record_count": assumed_stops,
         "risk_budget_exceeded_count": risk_over_budget,
@@ -738,5 +833,6 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
         "addon_vs_no_addon_sum": round(sum(addon_diffs), 2) if addon_diffs else None,
         "addon_triggered_count": len(addon_diffs),
         "wrong_addon_count": wrong_addon_cnt,
+        "addon_only_lowered_avg_cost_count": addon_only_lowered_avg,
         "improvement_directions": dirs,
     }

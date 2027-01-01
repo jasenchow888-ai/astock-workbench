@@ -14,7 +14,7 @@ const workbenchLog = (() => {
     const rp = d.v1_research_pool;
     const tiles=[
       ["预测任务状态", `${sch.state_label||"待命"} · 最近成功 ${sch.last_success_at||"未运行"} · 待核 ${sch.pending_count??0} / 已核 ${sch.verified_count??0} · 下次 ${sch.next_run_at||"待命"}${sch.last_error?" · 异常:"+sch.last_error:""}`],
-      ["分钟与滚动预测",a?`归档 ${a.m1_archived??0} · 滚动(1~60m)+${a.rolling_generated??0}/核${a.rolling_verified??0} · 日线模型+${a.daily_model_generated??0}/核${a.daily_model_verified??0}`:"待命"],
+      ["分钟与滚动预测",a?`归档 ${a.m1_archived??0} · 滚动(1~60m)+${a.rolling_generated??0}/核${a.rolling_verified??0} · 日线新冻+${a.daily_model_new_frozen??a.daily_model_generated??0} / 回读${a.daily_model_reused_frozen??0} / 核${a.daily_model_verified??0} · 过期拒${a.daily_model_expired_rejected??0} / 旧数据${a.daily_model_stale_data??0} / 写错${a.daily_model_write_failed??0}`:"待命"],
       ["分钟采集队列",q?`活跃 ${q.active_codes?.length??q.active_count??0}/${q.capacity} · 排队 ${q.queued_count??0} · 研究待采 ${q.research_waiting_count??0}`:"待核"],
       ["本地后端",data.server_time+" · v"+data.version],
       ["指数行情", (s.freshness_label||"未知")+" "+(s.quote_time||s.date||"")],
