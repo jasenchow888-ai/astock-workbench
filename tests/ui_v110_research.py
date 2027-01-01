@@ -96,7 +96,7 @@ def run(screenshot=None):
                     ),
                 )
                 page.goto(origin)
-                expect(page.locator(".brand-sub")).to_contain_text("v1.10.3")
+                expect(page.locator(".brand-sub")).to_contain_text("v1.10.4")
                 assert not research_requests, (
                     "report should only load after opening the research tab"
                 )
@@ -125,6 +125,11 @@ def run(screenshot=None):
                 page.locator("#researchHorizon").select_option("1")
                 expect(page.locator("#researchEventsNote")).to_contain_text("115")
 
+                expect(page.locator("#v1104ResearchCard")).to_contain_text("471")
+                before_import_reqs = len(research_requests)
+                assert before_import_reqs == 4, (
+                    f"expected 4 initial research requests (3 v1.10 + 1 v1.10.4 summary), got {before_import_reqs}"
+                )
                 files = app.RESEARCH_REPORT_DIR
                 import_control = page.locator("#researchImport")
                 import_control.set_input_files(files / "development.json")
@@ -138,7 +143,7 @@ def run(screenshot=None):
                 import_control.set_input_files(inputs)
                 expect(page.locator("#researchStage")).to_have_value("final")
                 expect(page.locator("#researchModels")).to_contain_text("0.0578")
-                assert len(research_requests) == 3, (
+                assert len(research_requests) == before_import_reqs, (
                     "local import made a research API request"
                 )
 
@@ -161,7 +166,7 @@ def run(screenshot=None):
                 with page.expect_download() as downloaded:
                     page.get_by_role("link", name="下载内置验收报告").click()
                 assert downloaded.value.suggested_filename == "v1.10.0-研究验收报告.md"
-                assert research_requests == ["GET"] * 7
+                assert research_requests == ["GET"] * 8, research_requests
                 assert not faults, faults
                 browser.close()
 

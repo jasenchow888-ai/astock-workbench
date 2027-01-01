@@ -87,14 +87,19 @@ def compute_future_t1_t3_distribution(
     *,
     ref_price: float | None = None,
     as_of_date: str | None = None,
+    anchor_trading_day: str | None = None,
+    breakeven_ref: float | None = None,
+    hard_stop_ref: float | None = None,
+    target_ref: float | None = None,
     is_demo_daily: bool = False,
     min_samples: int = 30,
 ) -> dict:
-    """P0-6: Genuine causal future T+1 / T+2 / T+3 trading-day conditional price distribution.
+    """P0-6 & v1.10.4 Item #12: Genuine causal future T+1 / T+2 / T+3 trading-day conditional price distribution.
 
-    - Strictly distinct from intraday V0/V1/V2 (NEVER reuses today's V0/V1/V2 as a 3-day forecast!).
-    - Uses ONLY strictly completed daily bars <= as_of_date; matches historical volatility/trend state
-      on dates where t+h is already 100% realized (zero lookahead).
+    - Strictly distinct from today's remaining session and intraday V0/V1/V2!
+    - Steps future target dates strictly AFTER `max(last_completed_date, anchor_trading_day)` so
+      intraday T+1 NEVER mistakenly points to today!
+    - Uses ONLY strictly completed daily bars <= as_of_date where t+3 is already 100% realized.
     - Returns explicit `data_insufficient` / unknown when real completed samples < min_samples; NEVER fabricates probabilities.
     """
     if is_demo_daily:
@@ -124,7 +129,6 @@ def compute_future_t1_t3_distribution(
             dedup.append(b)
     clean = dedup
 
-    # Need at least 20 warmup bars + min_samples + 3 forward bars
     if len(clean) < 20 + min_samples + 3:
         return {
             "status": "data_insufficient",
@@ -132,6 +136,7 @@ def compute_future_t1_t3_distribution(
             "sample_count": max(0, len(clean) - 23),
             "data_as_of": clean[-1]["date"] if clean else None,
             "horizons": {"T+1": None, "T+2": None, "T+3": None},
+            "barrier_empirical": {"status": "unknown", "reason": "样本不足，不输出概率"},
             "model_status": "empirical_uncalibrated_research",
             "note": "数据不足时显示未知，绝不用当日 V0/V1/V2 冒充未来三日预测，绝不编造概率。",
         }
@@ -145,7 +150,6 @@ def compute_future_t1_t3_distribution(
         ma20 = sum(closes[idx - 19 : idx + 1]) / 20.0
         bias20 = (c / ma20 - 1.0) if ma20 > 0 else 0.0
         ret5 = math.log(c / closes[idx - 5]) if closes[idx - 5] > 0 else 0.0
-        # 14-day ATR%
         trs = [max(highs[j] - lows[j], abs(highs[j] - closes[j - 1]), abs(lows[j] - closes[j - 1])) for j in range(idx - 13, idx + 1)]
         atrp = (sum(trs) / len(trs)) / c if c > 0 else 0.02
         return (ret5, bias20, atrp)
@@ -155,12 +159,7 @@ def compute_future_t1_t3_distribution(
     p0 = valid_px(ref_price) or closes[cur_idx]
     last_date = clean[cur_idx]["date"]
 
-    # Collect strictly causal historical states (indices 20 .. cur_idx - 3 so t+3 is 100% realized <= last_date!)
-    hist_states = []
-    for i in range(20, cur_idx - 2):
-        hist_states.append((i, _state(i)))
-
-    # Standardize features across historical pool only
+    hist_states = [(i, _state(i)) for i in range(20, cur_idx - 2)]
     means = [sum(st[j] for _, st in hist_states) / len(hist_states) for j in range(3)]
     stds = [
         max(1e-6, math.sqrt(sum((st[j] - means[j]) ** 2 for _, st in hist_states) / len(hist_states)))
@@ -180,17 +179,20 @@ def compute_future_t1_t3_distribution(
     w_sq = sum(w * w for _, w, _ in top)
     ess = round((w_sum * w_sum) / w_sq, 2) if w_sq > 0 else 0.0
 
+    # Fix v1.10.4 Item #12: anchor future trading days strictly AFTER today (if today is a trading day)!
+    anchor = last_date
+    if anchor_trading_day and anchor_trading_day > last_date:
+        anchor = anchor_trading_day
     t_dates = []
-    d_cursor = last_date
+    d_cursor = anchor
     for _ in range(3):
-        d_cursor = ledger.next_day(d_cursor) if d_cursor and ledger.trading(d_cursor) else None
+        if d_cursor:
+            d_cursor = ledger.next_day(d_cursor) if ledger.trading(d_cursor) else ledger.next_day(last_date)
         t_dates.append(d_cursor)
 
     horizons_out = {}
     for h in (1, 2, 3):
-        close_pairs = []
-        high_pairs = []
-        low_pairs = []
+        close_pairs, high_pairs, low_pairs = [], [], []
         for _, w, i in top:
             c_i = closes[i]
             c_h = closes[i + h]
@@ -199,7 +201,6 @@ def compute_future_t1_t3_distribution(
             close_pairs.append((math.log(c_h / c_i), w))
             high_pairs.append((math.log(max_h / c_i), w))
             low_pairs.append((math.log(min_l / c_i), w))
-        # Legal multi-day ±10% compounding cap for regular mainboard A-share
         lim_up = round(p0 * ((1.10) ** h), 2)
         lim_dn = max(0.01, round(p0 * ((0.90) ** h), 2))
         def _proj(lr):
@@ -222,9 +223,47 @@ def compute_future_t1_t3_distribution(
             "band_width_pct": round(((q90 - q10) / p0) * 100.0, 2),
         }
 
+    # Empirical uncalibrated barrier reference (strictly labeled uncalibrated; NEVER presented as calibrated probability!)
+    barrier_emp: dict = {
+        "calibrated": False,
+        "status": "uncalibrated_historical_frequency",
+        "sample_count": len(top),
+        "be_touch_3d_freq": None,
+        "target_touch_3d_freq": None,
+        "first_hit_counts": {"target_first": 0, "stop_first": 0, "same_day_unknown": 0, "neither": 0},
+        "note": "历史相似样本的经验触达频次（未经样本外概率校准，不可当作未来确定概率）。",
+    }
+    be_lr = math.log(breakeven_ref / p0) if (valid_px(breakeven_ref) and p0 > 0) else None
+    tgt_lr = math.log(target_ref / p0) if (valid_px(target_ref) and p0 > 0) else None
+    stp_lr = math.log(hard_stop_ref / p0) if (valid_px(hard_stop_ref) and p0 > 0) else None
+    if len(top) >= min_samples:
+        if be_lr is not None:
+            be_hits = sum(1 for _, _, i in top if math.log(max(highs[i + 1 : i + 4]) / closes[i]) >= be_lr)
+            barrier_emp["be_touch_3d_freq"] = round(be_hits / len(top), 4)
+        if tgt_lr is not None:
+            t_hits = sum(1 for _, _, i in top if math.log(max(highs[i + 1 : i + 4]) / closes[i]) >= tgt_lr)
+            barrier_emp["target_touch_3d_freq"] = round(t_hits / len(top), 4)
+        if tgt_lr is not None and stp_lr is not None:
+            for _, _, i in top:
+                res_k = "neither"
+                for step in (1, 2, 3):
+                    hu = math.log(highs[i + step] / closes[i]) >= tgt_lr
+                    hl = math.log(lows[i + step] / closes[i]) <= stp_lr
+                    if hu and hl:
+                        res_k = "same_day_unknown"
+                        break
+                    if hu:
+                        res_k = "target_first"
+                        break
+                    if hl:
+                        res_k = "stop_first"
+                        break
+                barrier_emp["first_hit_counts"][res_k] += 1
+
     return {
         "status": "ok",
         "data_as_of": last_date,
+        "anchor_trading_day": anchor,
         "ref_price": round(p0, 2),
         "sample_count": len(top),
         "pool_size": len(hist_states),
@@ -232,7 +271,8 @@ def compute_future_t1_t3_distribution(
         "credibility": "medium" if ess >= 25 else "low",
         "model_status": "empirical_uncalibrated_research",
         "horizons": horizons_out,
-        "note": "基于已完成历史日线条件相似样本的未来 T+1/T+2/T+3 价格分位数分布（非当日 V0/V1/V2）；未经样本外校准前不输出盈利概率，不替代硬止损。",
+        "barrier_empirical": barrier_emp,
+        "note": "基于已完成历史日线条件相似样本的未来 T+1/T+2/T+3 价格分位数分布（严格从下一交易日起算，与今日剩余走势分离）；未经校准前不承诺盈利概率，不替代硬止损。",
     }
 
 
@@ -423,11 +463,48 @@ def holding_conditional_outlook(
                 "invalidation_reason": None,
             }
 
-    # P0-6: Genuine future T+1 / T+2 / T+3 conditional price distribution (NEVER today's V0/V1/V2!)
+    # P0-6 & v1.10.4 Item #12: Explicitly separate TODAY's remaining session vs FUTURE T+1/T+2/T+3 trading days!
     as_of_completed = v1_feat.get("completed_last_date") if v1_feat.get("ok") else None
+    first_target = next((lot["target_price"] for lot in lots_out if lot.get("target_price")), None)
     future_t1_t3 = compute_future_t1_t3_distribution(
-        bars, ref_price=ref_exit_px, as_of_date=as_of_completed, is_demo_daily=is_demo_daily,
+        bars,
+        ref_price=ref_exit_px,
+        as_of_date=as_of_completed,
+        anchor_trading_day=day,
+        breakeven_ref=agg_breakeven,
+        hard_stop_ref=max_hard,
+        target_ref=first_target,
+        is_demo_daily=is_demo_daily,
     )
+    is_intraday_open = bool(ledger.trading(day) and ("09:15" <= now_hhmm <= "15:00"))
+    today_remaining_session = {
+        "trade_date": day,
+        "is_intraday_active": is_intraday_open,
+        "as_of_time": now_hhmm,
+        "ref_exit_price": ref_exit_px,
+        "day_high": day_high,
+        "day_low": day_low,
+        "note": "今日剩余走势与未来 T+1/T+2/T+3 交易日严格区分；今日日内参考请看上方 5/15/30m 实时滚动预测，未来三日从下一交易日起算。",
+    }
+
+    # Item #11: Parallel baseline vs re-verified trained model inference (frozen immutably in SQLite, strictly research-only)
+    trained_model_parallel = {"ok": False, "reason": "日线不足或演示数据"}
+    if not is_demo_daily and len(bars) >= 62:
+        try:
+            from . import model_inference
+            raw_idx = market_data.load_index_bars("sh000001")
+            idx_b, idx_demo = (raw_idx[0], bool(raw_idx[1])) if isinstance(raw_idx, tuple) else (raw_idx, False)
+            trained_model_parallel = model_inference.predict_parallel_t1_t3(
+                c6,
+                bars,
+                index_bars=None if idx_demo else idx_b,
+                as_of_date=as_of_completed,
+                ref_price_override=ref_exit_px,
+                anchor_trading_day=day,
+                persist_frozen=True,
+            )
+        except Exception as exc:
+            trained_model_parallel = {"ok": False, "reason": f"并行研究模型未激活({type(exc).__name__})"}
 
     barriers = {}
     if ref_exit_px:
@@ -482,8 +559,10 @@ def holding_conditional_outlook(
             "intraday_vwap": v1_feat.get("intraday_vwap") if v1_feat.get("ok") else None,
             "intraday_vwap_status": v1_feat.get("intraday_vwap_status") if v1_feat.get("ok") else "unknown",
         },
+        "today_remaining_session": today_remaining_session,
         "short_horizon_5_15_30m": short_horizons,
         "future_t1_t3_distribution": future_t1_t3,
+        "trained_model_parallel": trained_model_parallel,
         "opt_in_alerts": {
             "holding_exit_observation": bool(sch.get("holding_exit_observation")),
             "holding_add_observation": bool(sch.get("holding_add_observation")),

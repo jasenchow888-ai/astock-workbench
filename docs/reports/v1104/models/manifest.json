@@ -1,0 +1,53 @@
+{
+  "model_bundle_version": "v1.10.4",
+  "trained_at": "2027-01-01 05:20:12",
+  "lifecycle_status": "experimental_research_only",
+  "formal_trade_allowed": false,
+  "cohort_id": "cn-mainboard-expanded-leakfree-v1104",
+  "feature_version": "v1104-causal-daily-18f",
+  "feature_cols": [
+    "ret_1d",
+    "ret_3d",
+    "ret_5d",
+    "ret_10d",
+    "ret_20d",
+    "ma5_gap",
+    "ma10_gap",
+    "ma20_gap",
+    "ma60_gap",
+    "atr14_pct",
+    "vol_ratio_5_20",
+    "body_pct",
+    "range_pct",
+    "pos_20d",
+    "idx_ret_1d",
+    "idx_ret_5d",
+    "idx_ma20_gap",
+    "mkt_up_ratio"
+  ],
+  "data_sha256": "11a3110019b45eb94c6fc845dfc48f8ee5f98a93fe16ed5a9c3637071e87a87e",
+  "pkl_file": "v1104_daily_models.pkl",
+  "pkl_sha256": "c0dc68d4ee79c8c7d9e6e2b7148ab629d7c2667cd5e5760c0124528b9342a982",
+  "json_weights_file": "v1104_ridge_and_bands.json",
+  "dependencies": {
+    "python": "3.12.16",
+    "numpy": "2.3.5",
+    "pandas": "2.2.3",
+    "scikit_learn": "1.8.0",
+    "lightgbm": "4.7.0",
+    "duckdb": "1.5.6"
+  },
+  "train_window": [
+    "2021-01-04",
+    "2024-12-26"
+  ],
+  "calibration_window": [
+    "2025-10-09",
+    "2025-12-26"
+  ],
+  "review_window": [
+    "2026-01-05",
+    "2026-12-31"
+  ],
+  "note": "严格净化+隔离窗口训练的候选研究模型包；仅用于并行前向预测与排行榜核验，绝不自动放宽硬止损、仓位或T+1规则。"
+}

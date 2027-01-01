@@ -38,6 +38,8 @@ PROGRAM_ITEMS = (
     "当前版本_v1.10.0_量化研究中心版.txt",
     "docs/reports/v110",
     "docs/reports/v1102",
+    "docs/reports/v1103",
+    "docs/reports/v1104",
     "backend",
     "static",
     "research",
@@ -258,16 +260,21 @@ def _apply_upgrade(src_dir: Path, target_dir: Path, data_home: Path, db_path: Pa
                                  if p.is_file() and not (dst_item / p.relative_to(src_item)).exists())
                 shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
 
-        # Ensure additive v1.9.4 tables/columns/indexes without modifying ANY existing rows
+        # Ensure additive v1.9.4~v1.10.4 tables/columns/indexes without modifying ANY existing rows
         if str(target_dir) not in sys.path:
             sys.path.insert(0, str(target_dir))
         with sqlite3.connect(str(db_path), timeout=15) as c:
-            from backend import feature_store, minute_archive, trajectory_engine, trade_plan, rolling_forecast
+            from backend import (
+                feature_store, minute_archive, trajectory_engine, trade_plan,
+                rolling_forecast, v1_research_chain, model_inference,
+            )
             feature_store.ensure_schema(c)
             minute_archive.ensure_schema(c)
             trajectory_engine.ensure_schema(c)
             trade_plan.ensure_schema(c)
             rolling_forecast.ensure_schema(c)
+            v1_research_chain.ensure_state_schema(c)
+            model_inference.ensure_schema(c)
 
         after = _db_stats(db_path, before["columns"])
         if after["integrity"] != "ok":
@@ -317,23 +324,177 @@ def _apply_upgrade(src_dir: Path, target_dir: Path, data_home: Path, db_path: Pa
         raise RuntimeError(f"升级失败并已自动回滚程序{note}: {exc}") from exc
 
 
-def main():
-    src = Path(__file__).resolve().parent
-    if len(sys.argv) >= 2:
-        raw = sys.argv[1]
+def list_backups(target_dir: Path) -> list[dict]:
+    """List verified pre-upgrade backup snapshots under the resolved data_home."""
+    data_home = _resolve_data_home(target_dir.resolve())
+    broot = data_home / "backups"
+    if not broot.is_dir():
+        return []
+    out = []
+    for p in sorted(broot.iterdir(), key=lambda x: x.name, reverse=True):
+        if p.is_dir() and (p / "program-old.zip").is_file() and (p / "workbench.db").is_file():
+            out.append({
+                "name": p.name,
+                "path": str(p),
+                "has_program_zip": True,
+                "has_db_backup": True,
+            })
+    return out
+
+
+def rollback_inplace(
+    target_dir: Path,
+    *,
+    backup_dir: Path | None = None,
+    restore_db: bool = False,
+    check_port: bool = False,
+) -> dict:
+    """Item #19: True executable active rollback with backup selection, integrity checks,
+    failure-state preservation, and strict protection against overwriting post-upgrade live fills!
+    """
+    target_dir = target_dir.resolve()
+    if check_port and _is_port_listening(8765):
+        raise ValueError("检测到 127.0.0.1:8765 仍有工作台运行，请先关闭黑色终端窗口后再回滚")
+    if not target_dir.is_dir():
+        raise ValueError(f"目标程序目录不存在：{target_dir}")
+
+    from backend.storage import Store
+
+    data_home = _resolve_data_home(target_dir)
+    if not data_home.is_dir():
+        raise ValueError(f"未找到永久数据目录：{data_home}")
+
+    # Pick backup directory (explicit or latest valid pre-* snapshot)
+    if backup_dir is not None:
+        chosen = Path(backup_dir).resolve()
     else:
+        avail = list_backups(target_dir)
+        if not avail:
+            raise ValueError(f"在 {data_home / 'backups'} 下未找到可用回滚备份")
+        chosen = Path(avail[0]["path"])
+
+    prog_zip = chosen / "program-old.zip"
+    db_bak = chosen / "workbench.db"
+    if not prog_zip.is_file() or not db_bak.is_file():
+        raise ValueError(f"所选备份目录缺少 program-old.zip 或 workbench.db：{chosen}")
+
+    guard = Store(home=data_home, base=target_dir)
+    guard.acquire()
+    try:
+        db_path = _locate_active_db(data_home)
+        bak_stats = _db_stats(db_bak)
+        if bak_stats["integrity"] != "ok":
+            raise RuntimeError(f"备份数据库完整性异常，拒绝回滚：{bak_stats['integrity']}")
+        cur_stats = _db_stats(db_path)
+        if cur_stats["integrity"] != "ok":
+            raise RuntimeError(f"当前数据库完整性异常（请先手工备份）：{cur_stats['integrity']}")
+        if bak_stats["ledger_id"] and cur_stats["ledger_id"] and bak_stats["ledger_id"] != cur_stats["ledger_id"]:
+            raise ValueError(f"备份账本 ID({bak_stats['ledger_id']}) 与当前账本 ID({cur_stats['ledger_id']}) 不匹配，拒绝回滚")
+
+        # Strict guard: NEVER overwrite post-upgrade newly recorded live trades/fills/cashflows!
+        new_live_tables = []
+        for tbl in ("trades", "fills", "cashflows"):
+            if cur_stats["counts"].get(tbl, 0) > bak_stats["counts"].get(tbl, 0):
+                new_live_tables.append(f"{tbl}({bak_stats['counts'].get(tbl, 0)}->{cur_stats['counts'].get(tbl, 0)})")
+        if restore_db and new_live_tables:
+            raise ValueError(
+                f"拒绝回写数据库：检测到升级后新增了实盘/账本记录 {', '.join(new_live_tables)}！"
+                "为防止丢失升级后的真实成交，默认仅回滚程序文件并完整保留当前账本。"
+            )
+
+        # Preserve pre-rollback snapshot of current state BEFORE touching anything!
+        stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        preserve_dir = data_home / "backups" / f"pre-rollback-preserved-{stamp}"
+        _preserve_failed_state(db_path, data_home, preserve_dir)
+        _zip_program_backup(target_dir, preserve_dir / "program-before-rollback.zip")
+
+        # Restore program files cleanly from program-old.zip
+        with zipfile.ZipFile(prog_zip, "r") as zf:
+            if zf.testzip() is not None:
+                raise RuntimeError("备份程序压缩包损坏，已中止回滚")
+            zf.extractall(target_dir)
+
+        db_restored = False
+        if restore_db:
+            _sqlite_safe_backup(db_bak, db_path)
+            after_db = _db_stats(db_path)
+            if after_db["integrity"] != "ok":
+                raise RuntimeError("恢复备份库后完整性校验失败")
+            db_restored = True
+
+        after_check = _db_stats(db_path)
+        return {
+            "ok": True,
+            "target_dir": str(target_dir),
+            "data_home": str(data_home),
+            "db_path": str(db_path),
+            "backup_used": str(chosen),
+            "preserved_before_rollback": str(preserve_dir),
+            "db_restored": db_restored,
+            "post_upgrade_live_records_preserved": new_live_tables,
+            "ledger_id": after_check["ledger_id"],
+            "counts": after_check["counts"],
+        }
+    finally:
+        guard.lock.close()
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description=f"A股选股盯盘工作台 v{APP_VERSION} 安全原地升级与回滚工具")
+    parser.add_argument("target", nargs="?", help="平时启动工作台的旧程序完整目录")
+    parser.add_argument("--rollback", action="store_true", help="主动回滚程序至指定或最近一次升级前备份（默认保护升级后新增账本记录）")
+    parser.add_argument("--list-backups", action="store_true", help="列出该目录关联永久数据目录下的全部可用备份")
+    parser.add_argument("--backup", type=Path, help="指定回滚备份目录（配合 --rollback 使用，省略则选最新备份）")
+    parser.add_argument("--restore-db", action="store_true", help="同时回滚数据库（若检测到升级后有新增成交/资金记录则强制拒绝）")
+    parser.add_argument("--no-port-check", action="store_true", help="跳过 8765 端口占用检查（仅限自动化测试）")
+    args = parser.parse_args()
+
+    src = Path(__file__).resolve().parent
+    raw = args.target
+    if not raw:
         print(f"新版来源目录：{src}")
         raw = input("请输入平时启动工作台的旧程序目录（该目录有启动炒股工作台.bat）：")
     raw = raw.strip().strip('"')
     if not raw:
-        print("升级已取消。")
+        print("操作已取消。")
         return 2
     target = Path(raw)
     if not target.is_absolute():
-        print("升级已停止，请输入旧程序的完整路径。")
+        print("操作已停止，请输入程序的完整绝对路径。")
         return 2
+
+    if args.list_backups:
+        baks = list_backups(target)
+        if not baks:
+            print("未找到可用备份目录。")
+            return 0
+        for i, b in enumerate(baks, 1):
+            print(f"{i}. {b['name']} -> {b['path']}")
+        return 0
+
+    if args.rollback:
+        try:
+            res = rollback_inplace(
+                target,
+                backup_dir=args.backup,
+                restore_db=bool(args.restore_db),
+                check_port=not args.no_port_check,
+            )
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            print(f"回滚已停止：{exc}")
+            return 1
+        print("✅ 主动回滚成功！")
+        print(f"   程序目录：{res['target_dir']}")
+        print(f"   采用备份：{res['backup_used']}")
+        print(f"   回滚前现场已保全至：{res['preserved_before_rollback']}")
+        print(f"   数据库回写：{'是' if res['db_restored'] else '否（完整保留当前账本）'}")
+        print(f"   账本唯一 ID：{res.get('ledger_id') or '未初始化'}")
+        return 0
+
     try:
-        res = upgrade_inplace(src, target, check_port=True)
+        res = upgrade_inplace(src, target, check_port=not args.no_port_check)
     except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
         print(f"升级已停止：{exc}")
         return 1
@@ -342,7 +503,7 @@ def main():
     print(f"   永久数据目录：{res['data_home']}")
     print(f"   实际运行数据库：{res['db_path']}")
     print(f"   账本唯一 ID：{res.get('ledger_id') or '未初始化'}")
-    print(f"   自动备份位置（含上午日志与预测冻结快照）：{res['backup_dir']}")
+    print(f"   自动备份位置（含日志与预测冻结快照）：{res['backup_dir']}")
     print(f"   账本与预测记录核对：{res['after']['counts']}")
     print("请使用原快捷方式启动，打开左侧「量化研究中心」。")
     return 0

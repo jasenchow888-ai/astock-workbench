@@ -65,6 +65,9 @@ _SCANNER_THREAD: threading.Thread | None = None
 # Cache keyed by (trade_date, cache_fingerprint) so strategy or data updates auto-rebuild!
 _UNIVERSE_CACHE: dict = {"key": "", "data": None}
 _STAGE2_ROTATION_OFFSET: int = 0
+_V1_RESEARCH_ROTATION_OFFSET: int = 0
+_V1_RESEARCH_SEEN_DATE: str = ""
+_V1_RESEARCH_SEEN_CODES: set[str] = set()
 
 SCANNER_STATE: dict = {
     "running": False,
@@ -84,6 +87,7 @@ SCANNER_STATE: dict = {
     "last_round_at": "",
     "last_round_source": "",
     "last_success_at": "",
+    "next_scan_at": "",
     "last_auto_round_at": "",
     "last_auto_success_at": "",
     "last_auto_error_at": "",
@@ -114,6 +118,20 @@ SCANNER_STATE: dict = {
     "last_summary": "全市场盘中机会监控尚未启动",
     "stage1_candidates": [],
     "tail_v2_previews": [],
+    "v1_research_pool": {
+        "pool_total": 0,
+        "scanned_this_round": 0,
+        "cumulative_scanned_today": 0,
+        "cumulative_coverage_pct": 0.0,
+        "rotation_offset": 0,
+        "candidate_count": 0,
+        "dispatched_this_round": 0,
+        "last_success_at": "",
+        "last_error": "",
+        "last_error_at": "",
+        "status": "not_started",
+        "candidates": [],
+    },
     "dual_freshness_stats": {
         "strict_pass": 0,
         "strict_reject_wide_pass": 0,
@@ -2142,38 +2160,130 @@ def run_discovery_round(
                          "formal_allowed": False, "observation_window": obs_bucket}
                     )
 
-        # P0-1: Wire persistent 6-stage V1 5d-low research signal chain into full-market dynamic discovery
-        # (strictly observation-only, zero formal quota/cash, clearly separated from official V1, rejects demo/stale!)
-        if (in_win or in_obs_win) and (not rate_limited) and coverage_pct >= 85.0 and mkt_scannable and stage2_slice and not SCANNER_STATE.get("needs_reverify"):
+        # P0-1 & P0-2 (v1.10.4): Independent full-market rotated discovery pool for V1 5-day-low research!
+        # - NEVER restricted to old V1 stage2_slice[:8]; scans independent rotated batches across the ENTIRE reachable universe.
+        # - Runs in red/yellow/green & auction/early/formal/tail windows (never emits fake signals during lunch break).
+        # - Strictly observation-only: zero formal cash/quota, async non-blocking push, ZERO silent exception swallowing!
+        global _V1_RESEARCH_ROTATION_OFFSET, _V1_RESEARCH_SEEN_DATE, _V1_RESEARCH_SEEN_CODES
+        if _V1_RESEARCH_SEEN_DATE != today_str:
+            _V1_RESEARCH_SEEN_DATE = today_str
+            _V1_RESEARCH_SEEN_CODES = set()
+            _V1_RESEARCH_ROTATION_OFFSET = 0
+
+        v1r_pool_all = sorted(rmap.keys())
+        v1r_pool_total = len(v1r_pool_all)
+        v1r_scanned = 0
+        v1r_dispatched = 0
+        v1r_active_cands: list[dict] = []
+        v1r_err = ""
+        v1r_err_at = ""
+        v1r_is_lunch = (11 * 60 + 30) < mins_now < (13 * 60)
+
+        if v1r_is_lunch:
+            v1r_status = "idle_lunch"
+        elif not session.get("is_open"):
+            v1r_status = "idle_closed"
+        elif rate_limited or coverage_pct < 85.0:
+            v1r_status = "degraded"
+        elif not mkt_scannable:
+            v1r_status = "degraded"
+        elif SCANNER_STATE.get("needs_reverify"):
+            v1r_status = "starting"
+        elif v1r_pool_total == 0:
+            v1r_status = "idle_empty"
+        else:
+            v1r_status = "healthy"
             try:
-                from . import market_data as _md, minute_archive as _ma, notifier as _ntf, v1_research_chain as _v1r
-                for cand in stage2_slice[:8]:
-                    cc = cand["code"]
-                    raw_b = _md.load_stock_bars(cc)
-                    d_bars, is_demo_b = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
-                    if is_demo_b or not d_bars or len(d_bars) < 23:
-                        continue
+                from . import market_data as _md, minute_archive as _ma, v1_research_chain as _v1r
+                # Prioritize stage1/stage2 symbols first, then rotate an independent batch of up to 60 stocks across full universe
+                batch_limit = 60
+                priority_codes = [x["code"] for x in stage2_slice if x.get("code") in rmap]
+                rot_batch = []
+                if v1r_pool_total > 0:
+                    start_idx = _V1_RESEARCH_ROTATION_OFFSET % v1r_pool_total
+                    for step in range(min(batch_limit, v1r_pool_total)):
+                        rot_batch.append(v1r_pool_all[(start_idx + step) % v1r_pool_total])
+                    _V1_RESEARCH_ROTATION_OFFSET = (start_idx + len(rot_batch)) % v1r_pool_total
+                ordered_batch = list(dict.fromkeys(priority_codes + rot_batch))
+
+                for cc in ordered_batch:
+                    if time.monotonic() > _ROUND_CONTEXT.deadline or (
+                        threading.current_thread() is _SCANNER_THREAD and _SCANNER_STOP_EVENT.is_set()
+                    ):
+                        break
                     q_c = quotes.get(cc)
                     if not q_c or q_c.get("is_demo"):
                         continue
-                    _m1_c = _ma.get_bars(cc, today_str)
-                    r_sig = _v1r.process_and_dispatch_v1_research_signal(
-                        cc, cand.get("name", cc), d_bars, _m1_c, q_c,
-                        source="dynamic",
-                        market_level=str(mkt_live.get("level") or "unknown"),
-                        market_light=str(mkt_live.get("light") or ""),
-                        now_bj=now_dt,
-                        dispatch_fn=_ntf.dispatch_external_notification,
-                    )
-                    if r_sig.get("dispatched"):
-                        dispatched_results.append({
-                            "code": cc, "ok": True, "status": "v1_research_obs",
-                            "strategy_id": _v1r.V1_5D_RESEARCH_ID,
-                            "stage": r_sig["signal_state"]["stage"],
-                            "formal_allowed": r_sig["signal_state"]["formal_allowed"],
-                        })
-            except Exception:
-                pass
+                    try:
+                        raw_b = _md.load_stock_bars(cc)
+                        d_bars, is_demo_b = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
+                        if is_demo_b or not d_bars or len(d_bars) < 23:
+                            continue
+                        v1r_scanned += 1
+                        _V1_RESEARCH_SEEN_CODES.add(cc)
+                        meta_c = rmap.get(cc) or {}
+                        c_name = str(meta_c.get("name") or q_c.get("name") or cc)
+                        _m1_c = _ma.get_bars(cc, today_str)
+                        r_sig = _v1r.process_and_dispatch_v1_research_signal(
+                            cc, c_name, d_bars, _m1_c, q_c,
+                            source="dynamic",
+                            market_level=str(mkt_live.get("level") or "unknown"),
+                            market_light=str(mkt_live.get("light") or ""),
+                            now_bj=now_dt,
+                            dispatch_fn=None,  # Async non-blocking monitor pool (never blocks patrol/scanner!)
+                        )
+                        sig_st = r_sig.get("signal_state") or {}
+                        st_name = sig_st.get("stage")
+                        if st_name and st_name != "voided" and r_sig.get("reason") != "outside_watch_zone":
+                            v1r_active_cands.append({
+                                "code": cc,
+                                "name": c_name,
+                                "stage": st_name,
+                                "stage_label": sig_st.get("stage_label", st_name),
+                                "price": sig_st.get("price"),
+                                "formal_allowed": bool(sig_st.get("formal_allowed")),
+                                "red_countertrend": bool(sig_st.get("red_countertrend")),
+                            })
+                        if r_sig.get("dispatched"):
+                            v1r_dispatched += 1
+                            dispatched_results.append({
+                                "code": cc,
+                                "ok": True,
+                                "status": "v1_research_obs",
+                                "strategy_id": _v1r.V1_5D_RESEARCH_ID,
+                                "stage": st_name,
+                                "formal_allowed": bool(sig_st.get("formal_allowed")),
+                                "delivery_outcome": (r_sig.get("external_dispatch") or {}).get("outcome", "local_only"),
+                            })
+                    except Exception as stock_exc:
+                        v1r_err = f"{cc}: {type(stock_exc).__name__}: {stock_exc}"
+                        v1r_err_at = now_dt.strftime("%H:%M:%S")
+                        round_source_errors["v1_research_stock_exception"] = round_source_errors.get("v1_research_stock_exception", 0) + 1
+                        event("scanner", "FAILED", cc, at=now_dt, correlation=v1r_err[:120])
+            except Exception as pool_exc:
+                v1r_status = "error"
+                v1r_err = f"{type(pool_exc).__name__}: {pool_exc}"
+                v1r_err_at = now_dt.strftime("%H:%M:%S")
+                round_source_errors["v1_research_pool_exception"] = 1
+                event("scanner", "FAILED", at=now_dt, correlation=v1r_err[:120])
+
+        if v1r_err and v1r_status == "healthy":
+            v1r_status = "degraded"
+        cum_cov = round(len(_V1_RESEARCH_SEEN_CODES) / v1r_pool_total * 100.0, 1) if v1r_pool_total > 0 else 0.0
+        SCANNER_STATE["v1_research_pool"] = {
+            "pool_total": v1r_pool_total,
+            "scanned_this_round": v1r_scanned,
+            "cumulative_scanned_today": len(_V1_RESEARCH_SEEN_CODES),
+            "cumulative_coverage_pct": cum_cov,
+            "rotation_offset": _V1_RESEARCH_ROTATION_OFFSET,
+            "candidate_count": len(v1r_active_cands),
+            "dispatched_this_round": v1r_dispatched,
+            "last_success_at": now_dt.strftime("%H:%M:%S") if v1r_status in ("healthy", "degraded") and v1r_scanned > 0 else SCANNER_STATE.get("v1_research_pool", {}).get("last_success_at", ""),
+            "last_error": v1r_err,
+            "last_error_at": v1r_err_at,
+            "status": v1r_status,
+            "candidates": v1r_active_cands[:25],
+        }
 
         if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:
@@ -2495,7 +2605,9 @@ def _start_scanner(*,poll_wait_override=None):
             else:
                 wait_sec = max(30, int(SCANNER_STATE.get("effective_poll_sec") or 60))
             delay=max(.05,wait_sec-(time.monotonic()-started))
-            SCANNER_STATE["next_at"]=(now_beijing()+dt.timedelta(seconds=delay)).isoformat(timespec="seconds")
+            nxt_iso=(now_beijing()+dt.timedelta(seconds=delay)).isoformat(timespec="seconds")
+            SCANNER_STATE["next_at"]=nxt_iso
+            SCANNER_STATE["next_scan_at"]=nxt_iso
             _SCANNER_STOP_EVENT.wait(delay)
         SCANNER_STATE["running"] = False
 

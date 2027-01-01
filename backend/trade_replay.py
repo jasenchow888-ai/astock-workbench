@@ -612,6 +612,7 @@ def review(*, limit=100, account_type="real", now=None):
     complete = [r for r in out if r["status"] == "complete"]
     touched = sum(r["all_three_touch"] is True for r in complete)
     assumed_stop_count = sum(1 for r in out if r.get("hard_stop_assumed"))
+    personal_summary = build_personal_diagnostics(out)
     return dict(
         account_type=account_type,
         allocation_count=len(out),
@@ -623,6 +624,69 @@ def review(*, limit=100, account_type="real", now=None):
         independent_buy_dates=len({r["buy_date"] for r in complete}),
         distinct_buys=len({r["buy_id"] for r in complete}),
         status_counts=dict(Counter(r["status"] for r in out)),
+        personal_summary=personal_summary,
         rows=out,
         note="同一买入被分批卖出时可有多条 FIFO 分配，不能当独立交易样本。仅统计买入次日起连续三个已归档完整交易日；高低开分别计算「相对昨收」与「相对扣费保本价」；原硬止损缺失时已显式标注为现行参数假设。止损仿真已约束跳空破止损按开盘扣滑点、跌停封死不假定成交。",
     )
+
+
+def build_personal_diagnostics(rows: list[dict]) -> dict:
+    """Item #16: Summarize personal trading patterns strictly from real/imported local FIFO rows (never fabricates trades)."""
+    complete = [r for r in rows if r.get("status") == "complete"]
+    if not complete:
+        return {
+            "status": "data_insufficient",
+            "complete_allocations": 0,
+            "note": "当前账本尚无满足完整三日分钟归档的已平仓交割记录；请在本机导入交割单或积累完整分钟数据后再分析个人交易规律，绝不编造历史数据。",
+            "improvement_directions": [],
+        }
+    n = len(complete)
+    actual_net = round(sum(float(r.get("realized_net") or 0.0) for r in complete), 2)
+    wins = sum(1 for r in complete if float(r.get("realized_net") or 0.0) > 0)
+    mfe_vals = [float(r["mfe_pct"]) for r in complete if r.get("mfe_pct") is not None]
+    mae_vals = [float(r["mae_pct"]) for r in complete if r.get("mae_pct") is not None]
+    touch_be = sum(1 for r in complete if r.get("all_three_touch") is True)
+    premature_exits = sum(
+        1
+        for r in complete
+        if float(r.get("realized_net") or 0.0) < 0
+        and r.get("first_barrier_outcome") == "hit_breakeven_first"
+        and (r.get("after_sell_touch") or r.get("same_day_after_sell_touch"))
+    )
+    t1_sum = round(sum(float((r.get("rule_simulations") or {}).get("hold_t1_close", {}).get("net_pnl") or 0.0) for r in complete), 2)
+    be_rule_sum = round(sum(float((r.get("rule_simulations") or {}).get("stop_or_breakeven_limit_t3", {}).get("net_pnl") or 0.0) for r in complete), 2)
+    trail_sum = round(sum(float((r.get("rule_simulations") or {}).get("causal_profit_protection_t3", {}).get("net_pnl") or 0.0) for r in complete), 2)
+    addon_diffs = [
+        float((r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("vs_no_addon_t3"))
+        for r in complete
+        if (r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("triggered")
+        and (r.get("rule_simulations") or {}).get("hypothetical_bounded_addon_t3", {}).get("vs_no_addon_t3") is not None
+    ]
+    dirs = []
+    if premature_exits > 0:
+        dirs.append(f"存在 {premature_exits}/{n} 笔亏损卖出后先触保本（未先破硬止损）的过早卖出样本，可结合因果保本/利润保护规则复核。")
+    if be_rule_sum > actual_net + 1.0:
+        dirs.append(f"预设因果保本/止损规则合计 {be_rule_sum:.2f} 元优于实际 {actual_net:.2f} 元，说明退出纪律比主观盘中情绪更稳。")
+    if addon_diffs and sum(addon_diffs) < 0:
+        dirs.append(f"有限补仓情景较不补仓合计 {sum(addon_diffs):+.2f} 元，暂未见补仓净改善，严禁因下跌摊薄盲目补仓。")
+    if not dirs:
+        dirs.append("当前样本量较小，建议继续按统一策略记录实盘与模拟盘交割单并保持分钟归档完整。")
+    return {
+        "status": "ok",
+        "complete_allocations": n,
+        "actual_realized_net_sum": actual_net,
+        "actual_win_rate": round(wins / n, 4),
+        "selection_quality_touch_be_rate": round(touch_be / n, 4),
+        "mean_mfe_pct": round(sum(mfe_vals) / len(mfe_vals), 3) if mfe_vals else None,
+        "mean_mae_pct": round(sum(mae_vals) / len(mae_vals), 3) if mae_vals else None,
+        "premature_exit_count": premature_exits,
+        "rule_comparison_net_sum": {
+            "actual": actual_net,
+            "hold_t1_close": t1_sum,
+            "stop_or_breakeven_limit_t3": be_rule_sum,
+            "causal_profit_protection_t3": trail_sum,
+        },
+        "addon_vs_no_addon_sum": round(sum(addon_diffs), 2) if addon_diffs else None,
+        "addon_triggered_count": len(addon_diffs),
+        "improvement_directions": dirs,
+    }

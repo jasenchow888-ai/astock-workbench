@@ -224,6 +224,53 @@ def serve_index():
     return FileResponse(os.path.join(STATIC_DIR, "index.html" if store.active else "recovery.html"))
 
 
+@app.get(READ_ONLY_RESEARCH_PREFIX + "v1104-summary")
+def api_quant_research_v1104_summary():
+    """Return latest v1.10.4 leak-free expanded study + historical comparison (never mutates old reports)."""
+    v1104_path = Path(BASE_DIR) / "docs" / "reports" / "v1104" / "v1104_leakfree_study.json"
+    v1103_path = Path(BASE_DIR) / "docs" / "reports" / "v1103" / "expanded_2021_2026_benchmark.json"
+    out = {
+        "has_v1104": v1104_path.is_file(),
+        "has_v1103": v1103_path.is_file(),
+        "has_v1100": (RESEARCH_REPORT_DIR / "development.json").is_file(),
+        "v1104": None,
+        "history_comparison": [],
+    }
+    if v1104_path.is_file():
+        data4 = json.loads(v1104_path.read_text(encoding="utf-8"))
+        out["v1104"] = data4
+        pm4 = data4.get("panel_meta") or {}
+        out["history_comparison"].append({
+            "version": "v1.10.4",
+            "label": "无泄漏日历对齐扩展复核（含Purge/Embargo与零未来过滤）",
+            "symbols": pm4.get("panel_symbols"),
+            "rows": pm4.get("panel_rows_with_features"),
+            "test_window": "2026-01-05..2026-12-31 (2026复核测试)",
+            "leak_free": True,
+        })
+    if v1103_path.is_file():
+        data3 = json.loads(v1103_path.read_text(encoding="utf-8"))
+        pm3 = data3.get("panel_meta") or {}
+        out["history_comparison"].append({
+            "version": "v1.10.3",
+            "label": "首版扩展对比（2026首次揭封，未做Purge与曾按>22%过滤）",
+            "symbols": pm3.get("panel_symbols"),
+            "rows": pm3.get("panel_rows"),
+            "test_window": "2026-01-05..2026-12-31 (历史存档)",
+            "leak_free": False,
+        })
+    if (RESEARCH_REPORT_DIR / "development.json").is_file():
+        out["history_comparison"].append({
+            "version": "v1.10.0",
+            "label": "59股首版前推与2025 H2封存终测（历史存档）",
+            "symbols": 59,
+            "rows": 71095,
+            "test_window": "2025-07-01..2025-12-31 (历史存档)",
+            "leak_free": True,
+        })
+    return out
+
+
 @app.get(READ_ONLY_RESEARCH_PREFIX + "{artifact}")
 def api_quant_research(artifact: str):
     filename = RESEARCH_REPORTS.get(artifact)
@@ -232,6 +279,108 @@ def api_quant_research(artifact: str):
     if artifact == "report":
         return FileResponse(path, filename="v1.10.0-研究验收报告.md", media_type="text/markdown")
     return FileResponse(path, media_type="application/json")
+
+
+@app.get("/api/models/leaderboard")
+def api_models_leaderboard(horizon: str = ""):
+    from backend import model_inference
+    return model_inference.get_daily_model_leaderboard(horizon=horizon.strip() or None)
+
+
+def _clean_code6(code: str) -> str:
+    c6 = "".join(ch for ch in str(code or "") if ch.isdigit())[-6:]
+    if len(c6) != 6:
+        raise HTTPException(status_code=400, detail=f"无效股票代码: {code}")
+    return c6
+
+
+@app.get("/api/models/predict/{code}")
+def api_models_predict(code: str):
+    from backend import market_data, model_inference
+    c6 = _clean_code6(code)
+    now_bj = now_beijing()
+    day = now_bj.date().isoformat()
+    raw_b = market_data.load_stock_bars(c6)
+    bars, is_demo = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
+    if is_demo or not bars:
+        return {"ok": False, "code": c6, "reason": "缺少真实历史日线，拒绝预测"}
+    ver = model_inference.verify_matured_predictions(c6, bars)
+    raw_idx = market_data.load_index_bars("sh000001")
+    idx_b, idx_demo = (raw_idx[0], bool(raw_idx[1])) if isinstance(raw_idx, tuple) else (raw_idx, False)
+    as_of = None
+    if (now_bj.hour, now_bj.minute) < (15, 5):
+        as_of = max((b["date"] for b in bars if str(b.get("date") or "")[:10] < day), default=None)
+    res = model_inference.predict_parallel_t1_t3(
+        c6, bars, index_bars=None if idx_demo else idx_b,
+        as_of_date=as_of, anchor_trading_day=day, persist_frozen=True,
+    )
+    res["matured_verified_now"] = ver.get("verified", 0)
+    return res
+
+
+@app.get("/api/plan/active-monitor/{code}")
+def api_active_monitor_plan(code: str):
+    """Item #15: Show exactly which plan & price set the monitor is actively watching (distinct from temporary trial)."""
+    from backend import trade_plan
+    c6 = _clean_code6(code)
+    day = now_beijing().date().isoformat()
+    open_real = [t for t in list_trades("open", account_type="real") if t["code"] == c6]
+    wl = next((w for w in list_watchlist() if w["code"] == c6), None)
+    frozen = trade_plan.current_version(c6, day)
+    if open_real:
+        t0 = open_real[0]
+        return {
+            "code": c6,
+            "active_source": "holding_risk",
+            "active_label": "实盘持仓风控计划（最高优先级）",
+            "plan_version": f"trade#{t0['id']}",
+            "updated_at": t0.get("updated_at") or t0.get("created_at") or "",
+            "prices": {
+                "buy_price": t0.get("buy_price"),
+                "soft_stop": t0.get("soft_stop"),
+                "hard_stop": t0.get("hard_stop"),
+                "target_price": t0.get("target_price"),
+            },
+            "note": "计算器临时修改不会改动实盘持仓风控价；如需调整请到操盘日记明确编辑对应批次。",
+        }
+    if wl and wl.get("status") == "focus" and float(wl.get("buy_plan_price") or 0) > 0:
+        return {
+            "code": c6,
+            "active_source": "saved_watchlist",
+            "active_label": "已保存星标观察计划",
+            "plan_version": f"wl:{wl.get('plan_schema_version') or 'v1'}" + (f" / {frozen['plan_id']} v{frozen['version']}" if frozen else ""),
+            "updated_at": wl.get("updated_at") or "",
+            "prices": {
+                "buy_price": wl.get("buy_plan_price"),
+                "soft_stop": wl.get("soft_stop_price"),
+                "hard_stop": wl.get("hard_stop_price"),
+                "target_price": wl.get("target_price"),
+            },
+            "note": "盯盘引擎当前正按此组已保存星标价位巡检；右侧计算器未点「保存」前仅为临时试算。",
+        }
+    if frozen:
+        return {
+            "code": c6,
+            "active_source": "live_strategy_plan",
+            "active_label": f"实时策略冻结计划（{frozen.get('status')}）",
+            "plan_version": f"{frozen['plan_id']} v{frozen['version']}",
+            "updated_at": frozen.get("created") or "",
+            "prices": {
+                "buy_price": frozen.get("buy_price"),
+                "hard_stop": frozen.get("hard_stop"),
+                "target_price": frozen.get("target_price"),
+            },
+            "note": "由盘中发现生成的版本化观察计划，临时试算不会改写此版本。",
+        }
+    return {
+        "code": c6,
+        "active_source": "trial_only",
+        "active_label": "临时试算（未纳入星标或持仓监控）",
+        "plan_version": "unsaved",
+        "updated_at": "",
+        "prices": {},
+        "note": "当前仅作计算器试算，未产生真实提醒监控；点击保存为星标观察计划后才进入自动盯盘。",
+    }
 
 
 @app.get("/favicon.ico", include_in_schema=False)

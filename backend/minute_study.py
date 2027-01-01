@@ -490,6 +490,19 @@ def _save_ckpt(path, data):
     tmp.replace(p)
 
 
+FEATURE_VERSION = "m1-6f-v1104"
+
+
+def _code_config_fingerprint() -> str:
+    h = hashlib.sha256()
+    h.update(f"{PROTOCOL}|{FEATURE_VERSION}|{','.join(EXTENDED_FAMILIES)}".encode())
+    for fname in ("rolling_models.py", "model_config.py"):
+        fp = Path(__file__).with_name(fname)
+        if fp.is_file():
+            h.update(fp.read_bytes())
+    return h.hexdigest()
+
+
 def stream_partitioned_study(
     conn,
     start,
@@ -497,36 +510,46 @@ def stream_partitioned_study(
     codes,
     *,
     batch_size=25,
+    date_chunk_days=30,
     train_end=None,
     cal_end=None,
     include_60m=False,
     max_quantile_samples=50000,
     checkpoint_path=None,
 ):
-    """P1-11: Truly bounded-memory streaming/partitioned study with resumable checkpoints.
+    """P1-11 & v1.10.4 Item #18: Truly bounded-memory DUAL-CHUNKED (stock-batch × date-window) streaming study.
 
-    NEVER retains full train_rows / cal_rows / test_rows in RAM:
-      - Pass 0: Discover valid dates & compute archive SHA256 (O(dates) RAM).
-      - Pass 1: Stream exact O(K^2) online Ridge sufficient statistics for all horizons simultaneously.
-      - Pass 2: Stream calibration residuals into BoundedQuantileReservoir (O(max_quantile_samples) RAM).
-      - Pass 3: Stream test evaluations into per-day scalar accumulators (O(days) RAM).
-    Supports JSON checkpoint resume across phases for multi-year archive jobs.
+    - NEVER loads all years for a stock batch at once! Splits EVERY pass into `(code_batch × date_chunk_days)`
+      so peak RAM stays O(batch_size * date_chunk_days + max_quantile_samples + days) regardless of archive years!
+    - Checkpoint resume strictly validates `archive_sha256` + `feature_version` + `config_fingerprint` + request params
+      so stale checkpoints can NEVER mix with modified source data or model configs!
     """
     codes_clean = sorted(set(str(c).zfill(6) for c in codes if str(c).strip()))
     if not codes_clean:
         raise ValueError("必须提供至少 1 只股票代码")
     batch_size = max(1, min(25, int(batch_size)))
+    date_chunk_days = max(5, min(90, int(date_chunk_days)))
     max_quantile_samples = max(200, int(max_quantile_samples))
     horizons = HORIZONS + (60,) if include_60m else HORIZONS
+    cfg_fp = _code_config_fingerprint()
     req_sig = hashlib.sha256(
-        json.dumps([start, end, codes_clean, batch_size, train_end, cal_end, list(horizons), max_quantile_samples]).encode()
+        json.dumps([start, end, codes_clean, batch_size, date_chunk_days, train_end, cal_end, list(horizons), max_quantile_samples, FEATURE_VERSION, cfg_fp]).encode()
     ).hexdigest()
 
     def _iter_batches():
         for i in range(0, len(codes_clean), batch_size):
             yield codes_clean[i : i + batch_size]
 
-    def _read_batch_range(batch_codes, d_start, d_end):
+    def _iter_date_chunks(d_start, d_end):
+        cur_d = dt.date.fromisoformat(d_start)
+        end_d = dt.date.fromisoformat(d_end)
+        step = dt.timedelta(days=date_chunk_days - 1)
+        while cur_d <= end_d:
+            nxt = min(end_d, cur_d + step)
+            yield cur_d.isoformat(), nxt.isoformat()
+            cur_d = nxt + dt.timedelta(days=1)
+
+    def _read_chunk(batch_codes, d_start, d_end):
         sql = (
             """SELECT code,trade_date,minute_time,open,high,low,close,complete,source,bar_kind
                  FROM minute_bars WHERE bar_kind='minute_ohlc' AND trade_date BETWEEN ? AND ?
@@ -545,58 +568,66 @@ def stream_partitioned_study(
                 val[key] = acc
         return val, rej
 
-    ckpt = _load_ckpt(checkpoint_path)
-    resumed_from = None
-    if ckpt.get("req_sig") != req_sig:
-        ckpt = {"req_sig": req_sig}
-    else:
-        if "phase2_bands" in ckpt:
-            resumed_from = "phase2_bands"
-        elif "phase1_models" in ckpt:
-            resumed_from = "phase1_models"
-        elif "phase0_dates" in ckpt:
-            resumed_from = "phase0_dates"
-
-    # Pass 0: Discover valid dates & archive digest
-    if "phase0_dates" in ckpt:
-        p0 = ckpt["phase0_dates"]
-        dates = p0["dates"]
-        accepted_codes = set(p0["accepted_codes"])
-        total_accepted = p0["total_accepted"]
-        total_rejected = p0["total_rejected"]
-        archive_sha = p0["archive_sha256"]
-    else:
-        all_dates: set[str] = set()
-        total_accepted = 0
-        total_rejected = 0
-        accepted_codes: set[str] = set()
-        digest = hashlib.sha256()
+    # Pass 0 ALWAYS computes fresh live archive_sha256 in dual-chunked bounded memory so checkpoint
+    # resume can NEVER reuse stale phase1/phase2 caches if the underlying SQLite archive changed!
+    all_dates: set[str] = set()
+    total_accepted = 0
+    total_rejected = 0
+    accepted_codes: set[str] = set()
+    digest = hashlib.sha256()
+    chunk_reads = 0
+    for d0, d1 in _iter_date_chunks(start, end):
         for b_codes in _iter_batches():
-            val, rej = _read_batch_range(b_codes, start, end)
+            chunk_reads += 1
+            val, rej = _read_chunk(b_codes, d0, d1)
             total_accepted += len(val)
             total_rejected += len(rej)
             for (d, c), rows in sorted(val.items()):
                 all_dates.add(d)
                 accepted_codes.add(c)
                 digest.update(json.dumps([d, c, [(r["time"], r["open"], r["high"], r["low"], r["close"]) for r in rows]], separators=(",", ":")).encode())
-        dates = sorted(all_dates)
-        archive_sha = digest.hexdigest()
-        ckpt["phase0_dates"] = {
-            "dates": dates,
-            "accepted_codes": sorted(accepted_codes),
-            "total_accepted": total_accepted,
-            "total_rejected": total_rejected,
+    dates = sorted(all_dates)
+    archive_sha = digest.hexdigest()
+
+    ckpt = _load_ckpt(checkpoint_path)
+    resumed_from = None
+    ckpt_invalidated_reason = None
+    if ckpt:
+        if ckpt.get("req_sig") != req_sig:
+            ckpt_invalidated_reason = "request_or_config_changed"
+            ckpt = {}
+        elif ckpt.get("archive_sha256") != archive_sha:
+            ckpt_invalidated_reason = "archive_fingerprint_changed"
+            ckpt = {}
+        elif ckpt.get("feature_version") != FEATURE_VERSION or ckpt.get("config_fingerprint") != cfg_fp:
+            ckpt_invalidated_reason = "feature_or_model_config_changed"
+            ckpt = {}
+        else:
+            if "phase2_bands" in ckpt:
+                resumed_from = "phase2_bands"
+            elif "phase1_models" in ckpt:
+                resumed_from = "phase1_models"
+    if not ckpt:
+        ckpt = {
+            "req_sig": req_sig,
             "archive_sha256": archive_sha,
+            "feature_version": FEATURE_VERSION,
+            "config_fingerprint": cfg_fp,
         }
-        _save_ckpt(checkpoint_path, ckpt)
 
     out = {
         "protocol": PROTOCOL,
         "streaming_partitioned": True,
         "bounded_memory": True,
+        "dual_chunked": True,
+        "date_chunk_days": date_chunk_days,
+        "pass0_chunk_reads": chunk_reads,
+        "feature_version": FEATURE_VERSION,
+        "config_fingerprint": cfg_fp,
         "max_quantile_samples": max_quantile_samples,
         "checkpoint_enabled": bool(checkpoint_path),
         "resumed_from_phase": resumed_from,
+        "checkpoint_invalidated_reason": ckpt_invalidated_reason,
         "batch_size": batch_size,
         "batches": math.ceil(len(codes_clean) / batch_size),
         "research_only": True,
@@ -610,7 +641,7 @@ def stream_partitioned_study(
         "horizons": {},
         "requirements": {"train_days": MIN_TRAIN, "calibration_days": MIN_CAL, "test_days": MIN_TEST},
         "archive_sha256": archive_sha,
-        "note": "真正有界内存流式分批复核（在线充分统计量岭回归+有界分位数水库+按日标量归约，支持断点续传），仅作研究对照。",
+        "note": "股票×日期双重分块有界内存流式复核（在线充分统计量+有界分位数水库+源数据/特征/配置指纹校验断点续传），仅作研究对照。",
     }
     if (train_end is None) != (cal_end is None):
         raise ValueError("训练与校准截止日期必须同时指定")
@@ -628,7 +659,7 @@ def stream_partitioned_study(
     if len(train_d) < MIN_TRAIN or len(cal_d) < MIN_CAL or len(test_d) < MIN_TEST:
         return out
 
-    # Pass 1: Online streaming Ridge fit across all horizons simultaneously (O(H*K^2) RAM)
+    # Pass 1: Dual-chunked online streaming Ridge fit across all horizons simultaneously (O(H*K^2) RAM)
     if "phase1_models" in ckpt:
         p1 = ckpt["phase1_models"]
         models = {int(k): (tuple(v) if v is not None else None) for k, v in p1["models"].items()}
@@ -636,13 +667,14 @@ def stream_partitioned_study(
         train_day_counts = {int(k): int(v) for k, v in p1["train_day_counts"].items()}
     else:
         accs = {h: StreamingRidgeAccumulator(k=6) for h in horizons}
-        for b_codes in _iter_batches():
-            val, _ = _read_batch_range(b_codes, train_d[0], train_d[-1])
-            for h in horizons:
-                acc = accs[h]
-                for r in sample_rows(val, h):
-                    if all(v is not None for v in r[6].values()):
-                        acc.add(r[0], r[5], r[3], r[4])
+        for d0, d1 in _iter_date_chunks(train_d[0], train_d[-1]):
+            for b_codes in _iter_batches():
+                val, _ = _read_chunk(b_codes, d0, d1)
+                for h in horizons:
+                    acc = accs[h]
+                    for r in sample_rows(val, h):
+                        if all(v is not None for v in r[6].values()):
+                            acc.add(r[0], r[5], r[3], r[4])
         models = {h: accs[h].solve() for h in horizons}
         train_counts = {h: accs[h].n for h in horizons}
         train_day_counts = {h: len(accs[h].dates) for h in horizons}
@@ -653,7 +685,7 @@ def stream_partitioned_study(
         }
         _save_ckpt(checkpoint_path, ckpt)
 
-    # Pass 2: Bounded-memory streaming calibration across all horizons & families simultaneously
+    # Pass 2: Dual-chunked bounded-memory streaming calibration across all horizons & families
     if "phase2_bands" in ckpt:
         p2 = ckpt["phase2_bands"]
         bands = {(int(k.split("|")[0]), k.split("|")[1], float(k.split("|")[2])): v for k, v in p2["bands"].items()}
@@ -663,19 +695,20 @@ def stream_partitioned_study(
         cal_res = {(h, f): BoundedQuantileReservoir(max_items=max_quantile_samples) for h in horizons for f in EXTENDED_FAMILIES}
         cal_counts = {h: 0 for h in horizons}
         cal_days = {h: set() for h in horizons}
-        for b_codes in _iter_batches():
-            val, _ = _read_batch_range(b_codes, cal_d[0], cal_d[-1])
-            for h in horizons:
-                m = models[h]
-                for r in sample_rows(val, h):
-                    if not all(v is not None for v in r[6].values()):
-                        continue
-                    cal_counts[h] += 1
-                    cal_days[h].add(r[0])
-                    for f in EXTENDED_FAMILIES:
-                        p = predict(r, f, m)
-                        if p is not None:
-                            cal_res[(h, f)].add(abs(math.log(r[4] / p)))
+        for d0, d1 in _iter_date_chunks(cal_d[0], cal_d[-1]):
+            for b_codes in _iter_batches():
+                val, _ = _read_chunk(b_codes, d0, d1)
+                for h in horizons:
+                    m = models[h]
+                    for r in sample_rows(val, h):
+                        if not all(v is not None for v in r[6].values()):
+                            continue
+                        cal_counts[h] += 1
+                        cal_days[h].add(r[0])
+                        for f in EXTENDED_FAMILIES:
+                            p = predict(r, f, m)
+                            if p is not None:
+                                cal_res[(h, f)].add(abs(math.log(r[4] / p)))
         bands = {}
         for h in horizons:
             for f in EXTENDED_FAMILIES:
@@ -689,7 +722,7 @@ def stream_partitioned_study(
         }
         _save_ckpt(checkpoint_path, ckpt)
 
-    # Pass 3: Bounded-memory streaming test evaluation (per-day scalar accumulators only)
+    # Pass 3: Dual-chunked bounded-memory streaming test evaluation (per-day scalar accumulators only)
     eval_accs = {
         (h, f, cov): _StreamingEvalAccumulator(f, cov, bands.get((h, f, cov)), max_quantile_samples=max_quantile_samples)
         for h in horizons
@@ -698,19 +731,20 @@ def stream_partitioned_study(
     }
     test_counts = {h: 0 for h in horizons}
     test_days = {h: set() for h in horizons}
-    for b_codes in _iter_batches():
-        val, _ = _read_batch_range(b_codes, test_d[0], test_d[-1])
-        for h in horizons:
-            m = models[h]
-            for r in sample_rows(val, h):
-                if not all(v is not None for v in r[6].values()):
-                    continue
-                test_counts[h] += 1
-                test_days[h].add(r[0])
-                for f in EXTENDED_FAMILIES:
-                    p = predict(r, f, m)
-                    for cov in (0.8, 0.9):
-                        eval_accs[(h, f, cov)].add(r[0], p, r[4], r[3])
+    for d0, d1 in _iter_date_chunks(test_d[0], test_d[-1]):
+        for b_codes in _iter_batches():
+            val, _ = _read_chunk(b_codes, d0, d1)
+            for h in horizons:
+                m = models[h]
+                for r in sample_rows(val, h):
+                    if not all(v is not None for v in r[6].values()):
+                        continue
+                    test_counts[h] += 1
+                    test_days[h].add(r[0])
+                    for f in EXTENDED_FAMILIES:
+                        p = predict(r, f, m)
+                        for cov in (0.8, 0.9):
+                            eval_accs[(h, f, cov)].add(r[0], p, r[4], r[3])
 
     out["status"] = "retrospective_holdout"
     for h in horizons:
