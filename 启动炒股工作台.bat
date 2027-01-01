@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title A-Stock Workbench v1.10.4.4
+title A-Stock Workbench v1.10.4.5
 set "PYCMD="
 set "VENV_PY=%~dp0.quant_venv\Scripts\python.exe"
 set "VENV_READY=%~dp0.quant_venv\.quant_ready.json"

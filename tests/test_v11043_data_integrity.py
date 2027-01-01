@@ -61,7 +61,7 @@ def _make_raw_bars(n: int = 80, end_date: str = "2026-12-30", base: float = 12.0
             "amount": round((80000 + i * 200) * px, 2),
             "confirmed_close": True,
             "price_basis": md.PRICE_BASIS_RAW,
-            "source": "local_csv",
+            "source": "tencent_day_raw",
         })
     return bars
 
@@ -356,17 +356,21 @@ class TestV11043DataIntegrity(unittest.TestCase):
                 """INSERT INTO daily_model_forecasts (
                     prediction_id, code, generated_at, frozen_at, info_cutoff, data_source_date, anchor_time,
                     target_date, target_time, horizon, model_name, model_version, feature_version,
-                    feature_mode, protocol_version, input_fingerprint, data_sha256, ref_price, pred_price,
+                    feature_mode, protocol_version,
+                    price_basis, price_basis_source, price_basis_evidence, verify_price_basis, verify_price_basis_source,
+                    input_fingerprint, data_sha256, ref_price, pred_price,
                     pred_low80, pred_high80, pred_low90, pred_high90,
                     fixed_low80, fixed_high80, fixed_low90, fixed_high90,
                     band_method, model_status, atr14_pct,
                     verify_status, actual_price, abs_error, sq_error, in_80, in_90, interval_score_80,
                     fixed_in_80, fixed_in_90, fixed_interval_score_80, direction_hit,
                     verified_at, record_class, forward_eligible
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     pid, code, f"{sd} 15:20:00", f"{sd} 15:21:00", f"{sd} 15:00:00", sd, f"{sd} 15:00:00",
                     td, "15:00", "T+1_close", m_name, m_ver, "v11041", f_mode, proto,
+                    "raw_unadjusted", "tencent_day_raw", "verified_raw_source:tencent_day_raw|confirmed_close=1|bars=80",
+                    "raw_unadjusted", "tencent_day_raw",
                     "fp", "sha", 10.0, 10.05, 9.75, 10.35, 9.55, 10.55,
                     9.70, 10.30, 9.50, 10.50, "vol_normalized_conformal", "experimental_research", 0.02,
                     "verified", 10.10, 0.05, 0.0025, 1, 1, 0.60, 1, 1, 0.60, 1,
@@ -457,6 +461,7 @@ class TestV11043DataIntegrity(unittest.TestCase):
         # 10 trading days in Dec 2026 (historical_2026) + 4 trading days in Jan 2027 (forward_2027)
         d26 = _trading_days_ending("2026-12-31", 11)
         d27 = ["2027-01-04", "2027-01-05", "2027-01-06", "2027-01-07", "2027-01-08"]
+        ev_str = "verified_raw_source:tencent_day_raw|confirmed_close=1|bars=80"
         with db.get_conn() as c:
             # 10 verified days in 2026
             for i in range(10):
@@ -466,13 +471,15 @@ class TestV11043DataIntegrity(unittest.TestCase):
                         """INSERT INTO daily_model_forecasts (
                             prediction_id, code, generated_at, frozen_at, info_cutoff, data_source_date, anchor_time,
                             target_date, target_time, horizon, model_name, model_version, feature_version, feature_mode,
+                            price_basis, price_basis_source, price_basis_evidence, verify_price_basis, verify_price_basis_source,
                             ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
                             verify_status, actual_price, abs_error, sq_error, in_80, in_90, interval_score_80,
                             direction_hit, verified_at, record_class, forward_eligible
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             f"c26_{i}_{mn}", "600940", f"{sd} 15:20:00", f"{sd} 15:20:05", f"{sd} 15:00:00", sd, f"{sd} 15:00:00",
                             td, "15:00", "T+1_close", mn, "v1.10.4.1", "v11041", "full_18f",
+                            "raw_unadjusted", "tencent_day_raw", ev_str, "raw_unadjusted", "tencent_day_raw",
                             10.0, 10.02, 9.8, 10.2, 9.6, 10.4,
                             "verified", 10.05, 0.03, 0.0009, 1, 1, 0.4, 1, f"{td} 15:15:00", "official_forward", 1,
                         ),
@@ -485,34 +492,41 @@ class TestV11043DataIntegrity(unittest.TestCase):
                         """INSERT INTO daily_model_forecasts (
                             prediction_id, code, generated_at, frozen_at, info_cutoff, data_source_date, anchor_time,
                             target_date, target_time, horizon, model_name, model_version, feature_version, feature_mode,
-                            model_available_at, ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
+                            model_available_at,
+                            price_basis, price_basis_source, price_basis_evidence, verify_price_basis, verify_price_basis_source,
+                            ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
                             verify_status, actual_price, abs_error, sq_error, in_80, in_90, interval_score_80,
                             direction_hit, verified_at, record_class, forward_eligible
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             f"c27_{i}_{mn}", "600941", f"{sd} 15:20:00", f"{sd} 15:20:05", f"{sd} 15:00:00", sd, f"{sd} 15:00:00",
                             td, "15:00", "T+1_close", mn, "v1.10.4.1", "v11041", "full_18f", "2027-01-01 07:30:00",
+                            "raw_unadjusted", "tencent_day_raw", ev_str, "raw_unadjusted", "tencent_day_raw",
                             10.0, 10.02, 9.8, 10.2, 9.6, 10.4,
                             "verified", 10.05, 0.03, 0.0009, 1, 1, 0.4, 1, f"{td} 15:15:00", "official_forward", 1,
                         ),
                     )
             # Add missing_data_retry, unobservable_suspended, and late_forecast in 2027
             c.execute(
-                """INSERT INTO daily_model_forecasts (
+                f"""INSERT INTO daily_model_forecasts (
                     prediction_id, code, generated_at, frozen_at, info_cutoff, data_source_date, anchor_time,
                     target_date, target_time, horizon, model_name, model_version, feature_version, feature_mode,
-                    model_available_at, ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
+                    model_available_at, price_basis, price_basis_source, price_basis_evidence,
+                    ref_price, pred_price, pred_low80, pred_high80, pred_low90, pred_high90,
                     verify_status, record_class, forward_eligible
                 ) VALUES
                   ('c27_retry', '600942', '2027-01-06 15:20:00', '2027-01-06 15:20:05', '2027-01-06 15:00:00', '2027-01-06',
                    '2027-01-06 15:00:00', '2027-01-07', '15:00', 'T+1_close', 'ridge', 'v1.10.4.1', 'v11041', 'full_18f',
-                   '2027-01-01 07:30:00', 10.0, 10.02, 9.8, 10.2, 9.6, 10.4, 'missing_data_retry', 'official_forward', 1),
+                   '2027-01-01 07:30:00', 'raw_unadjusted', 'tencent_day_raw', '{ev_str}',
+                   10.0, 10.02, 9.8, 10.2, 9.6, 10.4, 'missing_data_retry', 'official_forward', 1),
                   ('c27_susp', '600943', '2027-01-06 15:20:00', '2027-01-06 15:20:05', '2027-01-06 15:00:00', '2027-01-06',
                    '2027-01-06 15:00:00', '2027-01-07', '15:00', 'T+1_close', 'ridge', 'v1.10.4.1', 'v11041', 'full_18f',
-                   '2027-01-01 07:30:00', 10.0, 10.02, 9.8, 10.2, 9.6, 10.4, 'unobservable_suspended', 'official_forward', 1),
+                   '2027-01-01 07:30:00', 'raw_unadjusted', 'tencent_day_raw', '{ev_str}',
+                   10.0, 10.02, 9.8, 10.2, 9.6, 10.4, 'unobservable_suspended', 'official_forward', 1),
                   ('c27_late', '600944', '2027-01-07 10:00:00', '2027-01-07 10:00:05', '2027-01-06 15:00:00', '2027-01-06',
                    '2027-01-06 15:00:00', '2027-01-07', '15:00', 'T+1_close', 'ridge', 'v1.10.4.1', 'v11041', 'full_18f',
-                   '2027-01-01 07:30:00', 10.0, 10.02, 9.8, 10.2, 9.6, 10.4, 'pending', 'late_forecast', 0)"""
+                   '2027-01-01 07:30:00', 'raw_unadjusted', 'tencent_day_raw', '{ev_str}',
+                   10.0, 10.02, 9.8, 10.2, 9.6, 10.4, 'pending', 'late_forecast', 0)"""
             )
             c.commit()
 

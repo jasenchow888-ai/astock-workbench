@@ -71,6 +71,8 @@ def _make_daily_bars(n: int = 90, end_date: str = "2026-12-29", base: float = 12
             "close": px,
             "volume": 50000 + (i % 7) * 4000,
             "confirmed_close": True,
+            "price_basis": md.PRICE_BASIS_RAW,
+            "source": "tencent_day_raw",
         })
     return out
 
@@ -236,10 +238,12 @@ class TestV11041DeepClosure(unittest.TestCase):
             {
                 "date": "2026-12-30", "open": 10.8, "high": 10.8, "low": 10.8, "close": 10.8,
                 "volume": 0, "suspended": True, "confirmed_close": True,
+                "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw",
             },
             {
                 "date": "2026-12-31", "open": 10.8, "high": 11.0, "low": 10.6, "close": 10.9,
                 "volume": 60000, "confirmed_close": True,
+                "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw",
             },
         ]
         v_susp = mi.verify_matured_predictions(
@@ -300,6 +304,7 @@ class TestV11041DeepClosure(unittest.TestCase):
         bars_30 = bars_29 + [{
             "date": "2026-12-30", "open": 13.0, "high": 13.3, "low": 12.9, "close": 13.15,
             "volume": 70000, "confirmed_close": True,
+            "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw",
         }]
         with patch.object(md, "load_stock_bars", return_value=(bars_30, False)), \
              patch.object(md, "load_index_bars", return_value=(idx_bars, False)):
@@ -320,6 +325,8 @@ class TestV11041DeepClosure(unittest.TestCase):
                     rows.append((
                         f"p_{code}_{d_i}_{m_name}", code, f"{sd} 15:30:00", f"{sd} 15:00:00", sd, f"{sd} 15:00:00",
                         td, "15:00", "T+1_close", m_name, "v1.10.4.1-test", "v11041-18f", "full_18f", "fp", "sha",
+                        "raw_unadjusted", "tencent_day_raw", "verified_raw_source:tencent_day_raw|confirmed_close=1|bars=80",
+                        "raw_unadjusted", "tencent_day_raw",
                         10.0, 10.0 + (0.05 if m_name == "ridge" else 0.0), 9.7, 10.3, 9.5, 10.5,
                         "vol_normalized_conformal", "experimental_research", "10~20元", "mid_vol", "idx_above_ma20", "电子",
                         "verified", 10.20, err, err * err, 1, 1, 0.60, 1, f"{td} 15:10:00", "ok",
@@ -329,12 +336,14 @@ class TestV11041DeepClosure(unittest.TestCase):
                 """INSERT INTO daily_model_forecasts
                    (prediction_id, code, generated_at, info_cutoff, data_source_date, anchor_time,
                     target_date, target_time, horizon, model_name, model_version, feature_version,
-                    feature_mode, input_fingerprint, data_sha256, ref_price, pred_price,
+                    feature_mode, input_fingerprint, data_sha256,
+                    price_basis, price_basis_source, price_basis_evidence, verify_price_basis, verify_price_basis_source,
+                    ref_price, pred_price,
                     pred_low80, pred_high80, pred_low90, pred_high90, band_method, model_status,
                     price_tier, vol_bucket, market_regime, sector, verify_status, actual_price,
                     abs_error, sq_error, in_80, in_90, interval_score_80, direction_hit, verified_at, verify_note)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                [r + ("ok",) if len(r) == 36 else r for r in rows],
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                rows,
             )
         lb = mi.get_daily_model_leaderboard(horizon="T+1_close", window_days=5)
         ridge_row = next(r for r in lb["rows"] if r["model_name"] == "ridge")

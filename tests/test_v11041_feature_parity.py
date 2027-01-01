@@ -33,7 +33,10 @@ def _gen_bars(n: int = 120, end_date: str = "2026-12-29", base: float = 15.0, se
         hi = round(max(px, op) * 1.015, 2)
         lo = round(min(px, op) * 0.985, 2)
         vol = 40000.0 + ((i * 3137 + seed_offset * 97) % 50000)
-        out.append({"date": ds, "open": op, "high": hi, "low": lo, "close": px, "volume": vol, "confirmed_close": True})
+        out.append({
+            "date": ds, "open": op, "high": hi, "low": lo, "close": px, "volume": vol,
+            "confirmed_close": True, "price_basis": md.PRICE_BASIS_RAW, "source": "tencent_day_raw",
+        })
     return out
 
 

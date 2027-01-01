@@ -164,12 +164,13 @@ def _verify_all_pending_daily_models(clock_or_now, actions: dict, extra_codes: l
         try:
             fresh_res = md.load_stock_bars_for_forecast(c, limit=120, now_bj=cur_now, for_verification=True)
             bars = fresh_res.get("bars") or []
-            if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis") or not bars:
+            if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis", "unverified_basis_source") or not bars:
                 continue
             ver = model_inference.verify_matured_predictions(
                 c, bars, now_bj=cur_now,
                 data_source_error=bool(fresh_res.get("data_source_error")),
                 price_basis=fresh_res.get("price_basis"),
+                price_basis_source=fresh_res.get("price_basis_source"),
             )
             actions["daily_model_verified"] += int(ver.get("verified", 0)) + int(ver.get("legacy_verified", 0))
             actions["daily_model_verified_official"] += int(ver.get("verified_official", 0))
@@ -440,21 +441,21 @@ def run_forecast_cycle(
         fresh_res = md.load_stock_bars_for_forecast(code, limit=200, now_bj=cur_stock_now)
         bars = fresh_res.get("bars") or []
         exp_sig = str(fresh_res.get("expected_date") or exp_sig_cycle)
-        if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis") or len(bars) < 62:
+        if fresh_res.get("is_demo") or fresh_res.get("status") in ("basis_mismatch", "unknown_basis", "unverified_basis_source") or len(bars) < 62:
             actions["daily_model_insufficient_data"] += 1
             model_inference.record_stock_forecast_events(
                 code,
                 signal_date=exp_sig,
                 failure_outcome="failed_missing_data",
                 reason_code=str(fresh_res.get("status") or ("demo_rejected" if fresh_res.get("is_demo") else "insufficient_data")),
-                reason=str(fresh_res.get("reason") or "日线不足62根或价格口径未确认"),
+                reason=str(fresh_res.get("reason") or "日线不足62根或价格口径来源未证实"),
                 now_bj=cur_stock_now,
             )
             continue
         sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
         stock_name = (umap.get(code) or {}).get("name") or code
 
-        # 0) P0-1/P0-2/P0-6 & v1.10.4.4: Freshness-gated automatic Daily T+1/T+2/T+3 Model Freeze with REAL per-forecast clock & deduplicated events!
+        # 0) P0-1/P0-2/P0-6 & v1.10.4.4/v1.10.4.5: Freshness-gated automatic Daily T+1/T+2/T+3 Model Freeze with REAL per-forecast clock & deduplicated events!
         if not fresh_res.get("fresh"):
             actions["daily_model_stale_data"] += 1
             model_inference.record_stock_forecast_events(
@@ -477,6 +478,8 @@ def run_forecast_cycle(
                     persist_frozen=True,
                     enforce_fresh_daily=True,
                     price_basis=fresh_res.get("price_basis"),
+                    price_basis_source=fresh_res.get("price_basis_source"),
+                    price_basis_evidence=fresh_res.get("price_basis_evidence"),
                     corporate_action_flag=bool(fresh_res.get("corporate_action_detected")),
                 )
                 n_new = int(dm_res.get("new_frozen_count", 0))
