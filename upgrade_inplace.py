@@ -71,6 +71,7 @@ HASHED_TABLES = (
     ("daily_model_predictions", "code, signal_date, horizon, model_name, bundle_version"),
     ("daily_model_forecasts", "prediction_id"),
     ("daily_forecast_audit", "prediction_id"),
+    ("daily_forecast_events", "event_id"),
     ("v1_research_signal_states", "trade_date, code, source"),
     ("minute_bars", "code, trade_date, minute_time, bar_kind"),
     ("minute_monitor_windows", "code, trade_date"),
@@ -78,7 +79,7 @@ HASHED_TABLES = (
     ("forecast_outcomes", "code, day, version"),
 )
 
-# Tables guaranteed to exist AFTER v1.10.4.2 ensure_schema migrations run (never silently skipped!)
+# Tables guaranteed to exist AFTER v1.10.4.3 ensure_schema migrations run (never silently skipped!)
 EXPECTED_POST_UPGRADE_TABLES = (
     "trades",
     "watchlist",
@@ -91,6 +92,7 @@ EXPECTED_POST_UPGRADE_TABLES = (
     "daily_model_predictions",
     "daily_model_forecasts",
     "daily_forecast_audit",
+    "daily_forecast_events",
     "v1_research_signal_states",
     "minute_bars",
     "minute_monitor_windows",

@@ -304,13 +304,20 @@ def api_quant_research(artifact: str):
 
 
 @app.get("/api/models/leaderboard")
-def api_models_leaderboard(horizon: str = "", window_days: int | None = None, breakdown_by: str = "", feature_mode: str = ""):
+def api_models_leaderboard(
+    horizon: str = "",
+    window_days: int | None = None,
+    breakdown_by: str = "",
+    feature_mode: str = "",
+    cohort: str = "all",
+):
     from backend import model_inference
     return model_inference.get_daily_model_leaderboard(
         horizon=horizon.strip() or None,
         window_days=window_days,
         breakdown_by=breakdown_by.strip() or None,
         feature_mode=feature_mode.strip() or None,
+        cohort=cohort.strip() or "all",
     )
 
 
@@ -343,15 +350,18 @@ def api_models_predict(code: str):
     c6 = _clean_code6(code)
     now_bj = now_beijing()
     fresh_res = market_data.load_stock_bars_for_forecast(c6, now_bj=now_bj)
-    if fresh_res.get("is_demo") or not fresh_res.get("bars"):
+    if fresh_res.get("is_demo") or fresh_res.get("status") == "basis_mismatch" or not fresh_res.get("bars"):
         return {
             "ok": False, "code": c6,
             "reason_code": fresh_res.get("status", "demo_rejected"),
-            "reason": fresh_res.get("reason") or "缺少真实历史日线，拒绝预测",
+            "price_basis": fresh_res.get("price_basis"),
+            "reason": fresh_res.get("reason") or "缺少真实原始未复权历史日线，拒绝预测",
         }
     bars = fresh_res["bars"]
     ver = model_inference.verify_matured_predictions(
-        c6, bars, now_bj=now_bj, data_source_error=bool(fresh_res.get("data_source_error")),
+        c6, bars, now_bj=now_beijing(),
+        data_source_error=bool(fresh_res.get("data_source_error")),
+        price_basis=fresh_res.get("price_basis"),
     )
     idx_b, idx_demo = market_data.load_index_bars()
     fmap = market_data.load_fundamentals_map() or {}
@@ -364,14 +374,18 @@ def api_models_predict(code: str):
         index_bars=None if idx_demo else idx_b,
         sector=sec,
         stock_name=nm,
-        now_bj=now_bj,
+        clock_fn=now_beijing,
         persist_frozen=True,
         enforce_fresh_daily=not fresh_res.get("fresh", True),
+        price_basis=fresh_res.get("price_basis"),
+        corporate_action_flag=bool(fresh_res.get("corporate_action_detected")),
     )
     res["data_freshness"] = {
         "fresh": bool(fresh_res.get("fresh")),
         "status": fresh_res.get("status"),
         "source": fresh_res.get("source"),
+        "price_basis": fresh_res.get("price_basis"),
+        "confirmed_close_phase": fresh_res.get("confirmed_close_phase"),
         "last_date": fresh_res.get("last_date"),
         "expected_date": fresh_res.get("expected_date"),
         "reason": fresh_res.get("reason"),

@@ -30,6 +30,46 @@ from backend.storage import TEST, store
 
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
 
+# v1.10.4.3 Item 2: Explicit price-basis constants (strict raw vs adjusted isolation)
+PRICE_BASIS_RAW = "raw_unadjusted"
+PRICE_BASIS_QFQ = "qfq_forward_adjusted"
+PRICE_BASIS_HFQ = "hfq_backward_adjusted"
+PRICE_BASIS_UNKNOWN = "unknown"
+
+
+def normalize_price_basis(val: str | None, default: str = PRICE_BASIS_UNKNOWN) -> str:
+    """Normalize any price-adjustment tag into a canonical PRICE_BASIS_* constant."""
+    s = str(val or "").strip().lower()
+    if s in ("none", "raw", "raw_unadjusted", "unadjusted", "actual", "day"):
+        return PRICE_BASIS_RAW
+    if s in ("qfq", "qfq_forward_adjusted", "forward_adjusted", "qfqday"):
+        return PRICE_BASIS_QFQ
+    if s in ("hfq", "hfq_backward_adjusted", "backward_adjusted", "hfqday"):
+        return PRICE_BASIS_HFQ
+    return default
+
+
+def infer_bars_price_basis(bars: list[dict], default: str = PRICE_BASIS_UNKNOWN) -> str:
+    """Inspect explicit price_basis tags across a bar sequence.
+    Returns 'mixed_basis' if multiple incompatible bases coexist within one list."""
+    if not bars:
+        return default
+    seen: set[str] = set()
+    for b in bars:
+        if not isinstance(b, dict):
+            continue
+        raw_tag = b.get("price_basis") or b.get("adjust")
+        if raw_tag:
+            norm = normalize_price_basis(str(raw_tag), default=PRICE_BASIS_UNKNOWN)
+            if norm != PRICE_BASIS_UNKNOWN:
+                seen.add(norm)
+    if not seen:
+        return default
+    if len(seen) > 1:
+        return "mixed_basis"
+    return next(iter(seen))
+
+
 LOCAL_DATA_DIR = os.path.join(STORAGE_DIR, "data")
 UNIVERSE_CSV = os.path.join(STORAGE_DIR, "universe.csv")
 FUNDAMENTALS_CSV = os.path.join(STORAGE_DIR, "fundamentals_cache.csv")
@@ -497,6 +537,13 @@ def _read_csv_bars(path: str) -> list[dict]:
                 a = round(raw_a, 2) if (raw_a is not None and raw_a > 0 and not est_flag) else None
                 raw_t = _parse_optional_float(r.get("turnover") if "turnover" in r else r.get("换手率"))
                 t = round(raw_t, 2) if (raw_t is not None and raw_t > 0) else None
+                raw_basis = str(r.get("price_basis") or r.get("adjust") or "").strip().lower()
+                if raw_basis in ("qfq", "qfq_forward_adjusted", "forward_adjusted"):
+                    p_basis = PRICE_BASIS_QFQ
+                elif raw_basis in ("hfq", "hfq_backward_adjusted", "backward_adjusted"):
+                    p_basis = PRICE_BASIS_HFQ
+                else:
+                    p_basis = PRICE_BASIS_RAW
                 if d_str and c > 0 and v >= 0:
                     bars.append(
                         {
@@ -509,6 +556,8 @@ def _read_csv_bars(path: str) -> list[dict]:
                             "amount": a,
                             "amount_estimated": a is None,
                             "turnover": t,
+                            "price_basis": p_basis,
+                            "source": "local_csv",
                         }
                     )
             except Exception:
@@ -1199,20 +1248,152 @@ _FORECAST_DAILY_REFRESH_TS: dict[str, float] = {}
 _FORECAST_DAILY_REFRESH_COOLDOWN_SEC = 180.0
 
 
-def _bars_price_basis_compatible(local_bars: list[dict], remote_bars: list[dict]) -> bool:
-    """Reject mixing raw vs adjusted prices if overlapping historical close diverges by > 2%."""
+def validate_price_basis_compatibility(
+    local_bars: list[dict],
+    remote_bars: list[dict],
+    *,
+    required_basis: str = PRICE_BASIS_RAW,
+) -> dict:
+    """v1.10.4.3 Item 2: Strict raw vs adjusted price-basis & ex-dividend/recalc check.
+
+    - FORBIDS treating overlapping close diff <= 2.5% as proof of identical adjustment basis.
+    - Rejects any explicit qfq/hfq/mixed basis when raw_unadjusted is required (even if overlap diff is 0.0%).
+    - Rejects overlapping historical price divergence > 0.1% (and > 0.015 CNY), flagging potential
+      ex-dividend / split / historical price recalculation instead of silently merging.
+    """
+    local_basis = infer_bars_price_basis(local_bars, default=PRICE_BASIS_UNKNOWN)
+    remote_basis = infer_bars_price_basis(remote_bars, default=PRICE_BASIS_UNKNOWN)
+
+    if local_basis == "mixed_basis" or remote_basis == "mixed_basis":
+        return {
+            "compatible": False,
+            "status": "basis_mismatch",
+            "local_basis": local_basis,
+            "remote_basis": remote_basis,
+            "corporate_action_detected": False,
+            "max_rel_diff": None,
+            "overlap_count": 0,
+            "reason": f"行情序列内部混用多种复权口径(local={local_basis}, remote={remote_basis})，拒绝使用",
+        }
+
+    if required_basis == PRICE_BASIS_RAW:
+        if remote_basis in (PRICE_BASIS_QFQ, PRICE_BASIS_HFQ):
+            return {
+                "compatible": False,
+                "status": "basis_mismatch",
+                "local_basis": local_basis,
+                "remote_basis": remote_basis,
+                "corporate_action_detected": False,
+                "max_rel_diff": None,
+                "overlap_count": 0,
+                "reason": f"远端日线为复权口径({remote_basis})，严禁混入原始未复权({PRICE_BASIS_RAW})预测与核验链路",
+            }
+        if local_basis in (PRICE_BASIS_QFQ, PRICE_BASIS_HFQ):
+            return {
+                "compatible": False,
+                "status": "basis_mismatch",
+                "local_basis": local_basis,
+                "remote_basis": remote_basis,
+                "corporate_action_detected": False,
+                "max_rel_diff": None,
+                "overlap_count": 0,
+                "reason": f"本地日线为复权口径({local_basis})，与原始未复权({PRICE_BASIS_RAW})要求冲突",
+            }
+
+    if (
+        local_basis != PRICE_BASIS_UNKNOWN
+        and remote_basis != PRICE_BASIS_UNKNOWN
+        and local_basis != remote_basis
+    ):
+        return {
+            "compatible": False,
+            "status": "basis_mismatch",
+            "local_basis": local_basis,
+            "remote_basis": remote_basis,
+            "corporate_action_detected": False,
+            "max_rel_diff": None,
+            "overlap_count": 0,
+            "reason": f"本地口径({local_basis})与远端口径({remote_basis})不一致，拒绝混用",
+        }
+
     if not local_bars or not remote_bars:
-        return True
-    l_map = {str(b.get("date") or "")[:10]: float(b["close"]) for b in local_bars[-30:] if float(b.get("close") or 0) > 0}
-    overlaps = []
-    for rb in remote_bars[-30:]:
+        return {
+            "compatible": True,
+            "status": "ok",
+            "local_basis": local_basis,
+            "remote_basis": remote_basis,
+            "corporate_action_detected": False,
+            "max_rel_diff": 0.0,
+            "overlap_count": 0,
+            "reason": "",
+        }
+
+    l_map = {
+        str(b.get("date") or "")[:10]: (float(b.get("open") or 0), float(b.get("close") or 0))
+        for b in local_bars[-60:]
+        if float(b.get("close") or 0) > 0
+    }
+    overlaps: list[tuple[str, float, float, float]] = []
+    for rb in remote_bars[-60:]:
         d = str(rb.get("date") or "")[:10]
         rc = float(rb.get("close") or 0)
+        ro = float(rb.get("open") or 0)
         if d in l_map and rc > 0:
-            overlaps.append(abs(rc / l_map[d] - 1.0))
+            lo, lc = l_map[d]
+            rel_c = abs(rc / lc - 1.0)
+            abs_c = abs(rc - lc)
+            rel_o = abs(ro / lo - 1.0) if (lo > 0 and ro > 0) else 0.0
+            abs_o = abs(ro - lo) if (lo > 0 and ro > 0) else 0.0
+            overlaps.append((d, max(rel_c, rel_o), max(abs_c, abs_o), rc / lc))
+
     if not overlaps:
-        return True
-    return max(overlaps) <= 0.025
+        return {
+            "compatible": True,
+            "status": "ok",
+            "local_basis": local_basis,
+            "remote_basis": remote_basis,
+            "corporate_action_detected": False,
+            "max_rel_diff": 0.0,
+            "overlap_count": 0,
+            "reason": "",
+        }
+
+    max_rel = max(x[1] for x in overlaps)
+    diverged = [x for x in overlaps if x[1] > 0.001 and x[2] > 0.015]
+    if diverged:
+        # Even a 0.2%–2.4% overlap shift (e.g., cash dividend qfq recalc) MUST NOT be silently merged!
+        ratios = [x[3] for x in diverged]
+        is_recalc_shift = len(diverged) >= 1 and (max(ratios) - min(ratios) <= 0.02 or max_rel >= 0.003)
+        return {
+            "compatible": False,
+            "status": "basis_mismatch",
+            "local_basis": local_basis,
+            "remote_basis": remote_basis,
+            "corporate_action_detected": bool(is_recalc_shift),
+            "max_rel_diff": round(max_rel, 6),
+            "overlap_count": len(overlaps),
+            "diverged_dates": [x[0] for x in diverged[:5]],
+            "reason": (
+                f"重叠历史日线价格存在偏差(最大{max_rel*100:.2f}%，涉及{len(diverged)}日，"
+                f"疑似除权除息重算或复权口径不一致)，严禁静默混用"
+            ),
+        }
+
+    return {
+        "compatible": True,
+        "status": "ok",
+        "local_basis": local_basis,
+        "remote_basis": remote_basis,
+        "corporate_action_detected": False,
+        "max_rel_diff": round(max_rel, 6),
+        "overlap_count": len(overlaps),
+        "reason": "",
+    }
+
+
+def _bars_price_basis_compatible(local_bars: list[dict], remote_bars: list[dict]) -> bool:
+    """Backward-compatible boolean wrapper around strict validate_price_basis_compatibility()."""
+    return bool(validate_price_basis_compatibility(local_bars, remote_bars, required_basis=PRICE_BASIS_RAW)["compatible"])
 
 
 def load_stock_bars_for_forecast(
@@ -1222,13 +1403,16 @@ def load_stock_bars_for_forecast(
     limit: int = 160,
     allow_remote_refresh: bool = True,
     now_bj: dt.datetime | None = None,
+    required_basis: str = PRICE_BASIS_RAW,
+    for_verification: bool = False,
 ) -> dict:
-    """P0-2: Dedicated daily-bar loader for forecast generation & verification.
+    """P0-2 / v1.10.4.3 Item 2: Dedicated daily-bar loader for forecast generation & verification.
 
     - Strictly rejects demo bars (never feeds synthetic data into prediction or scoring).
-    - Checks latest confirmed trading date against `required_date`.
-    - When local CSV is stale, performs rate-limited remote refresh via Tencent daily (yielding to active holding patrol)
-      and verifies price-adjustment consistency before accepting.
+    - Strictly enforces raw_unadjusted price basis (rejects qfq/hfq/mixed/recalc bars; never treats <2.5% diff as same basis).
+    - Checks latest confirmed trading date against `required_date`; post-close refresh bypasses pre-close cache.
+    - When local CSV is stale, performs rate-limited remote refresh via Tencent RAW daily (`adjust="none"`,
+      yielding to active holding patrol) and validates strict price-basis compatibility before accepting.
     - Explicitly distinguishes: `fresh`, `refreshed_live`, `stale_data`, `source_error`, `demo_rejected`, `basis_mismatch`.
     """
     from . import db as _db, model_inference as _mi
@@ -1237,14 +1421,60 @@ def load_stock_bars_for_forecast(
     exp_date = required_date or _mi.expected_latest_completed_trading_day(ref_now)
     today_str = ref_now.date().isoformat()
     allow_today_close = (ref_now.hour, ref_now.minute) >= (15, 5)
+    confirmed_phase = "post_close" if allow_today_close else "pre_close"
 
     bars, is_demo = load_stock_bars(c, limit=limit)
     if is_demo or not bars:
         return {
             "ok": False, "fresh": False, "status": "demo_rejected", "is_demo": True,
             "data_source_error": False, "source": "demo", "last_date": "",
-            "expected_date": exp_date, "bars": [], "reason": "仅存在演示数据或无真实日线，禁止参与预测与评分",
+            "expected_date": exp_date, "bars": [], "price_basis": PRICE_BASIS_UNKNOWN,
+            "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+            "reason": "仅存在演示数据或无真实日线，禁止参与预测与评分",
         }
+
+    # Check if local/fallback bars already carry an incompatible price_basis (e.g. load_stock_bars fell back to QFQ)
+    local_basis = infer_bars_price_basis(bars, default=PRICE_BASIS_RAW)
+    if required_basis == PRICE_BASIS_RAW and local_basis in (PRICE_BASIS_QFQ, PRICE_BASIS_HFQ, "mixed_basis"):
+        if not allow_remote_refresh:
+            return {
+                "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
+                "data_source_error": True, "source": "conflict", "last_date": "",
+                "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": f"行情口径为 {local_basis}，与预测/核验要求的原始未复权({PRICE_BASIS_RAW})冲突",
+            }
+        # Re-fetch explicitly using raw unadjusted endpoint
+        _db.yield_if_patrol_active(max_wait=0.02)
+        try:
+            raw_live = fetch_tencent_raw_daily_bars(c, count=limit, bypass_cache=allow_today_close, now_bj=ref_now)
+        except Exception as exc:
+            return {
+                "ok": False, "fresh": False, "status": "source_error", "is_demo": False,
+                "data_source_error": True, "source": "tencent_raw_error", "last_date": "",
+                "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": f"原始未复权日线拉取异常({type(exc).__name__})",
+            }
+        if not raw_live:
+            return {
+                "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
+                "data_source_error": True, "source": "conflict", "last_date": "",
+                "expected_date": exp_date, "bars": [], "price_basis": local_basis,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": f"仅获取到复权口径({local_basis})且原始未复权接口返回空，拒绝混用",
+            }
+        raw_basis = infer_bars_price_basis(raw_live, default=PRICE_BASIS_RAW)
+        if raw_basis != PRICE_BASIS_RAW:
+            return {
+                "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
+                "data_source_error": True, "source": "conflict", "last_date": "",
+                "expected_date": exp_date, "bars": [], "price_basis": raw_basis,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": f"远端接口返回非原始口径({raw_basis})，拒绝用于预测或核验",
+            }
+        bars = raw_live[-limit:]
+        local_basis = PRICE_BASIS_RAW
 
     def _confirmed_last(blist: list[dict]) -> str:
         ds = [
@@ -1260,11 +1490,13 @@ def load_stock_bars_for_forecast(
     if last_d >= exp_date:
         return {
             "ok": True, "fresh": True, "status": "fresh", "is_demo": False,
-            "data_source_error": False, "source": "local_csv", "last_date": last_d,
-            "expected_date": exp_date, "bars": bars, "reason": "",
+            "data_source_error": False, "source": str(bars[-1].get("source") or "local_csv"),
+            "last_date": last_d, "expected_date": exp_date, "bars": bars,
+            "price_basis": local_basis, "corporate_action_detected": False,
+            "confirmed_close_phase": confirmed_phase, "reason": "",
         }
 
-    # Local data is stale -> try rate-limited remote refresh without blocking holding patrol!
+    # Local data is stale -> try rate-limited remote refresh via RAW unadjusted feed without blocking holding patrol!
     if allow_remote_refresh:
         now_m = time.monotonic()
         last_try = _FORECAST_DAILY_REFRESH_TS.get(c, 0.0)
@@ -1272,54 +1504,69 @@ def load_stock_bars_for_forecast(
             _FORECAST_DAILY_REFRESH_TS[c] = now_m
             _db.yield_if_patrol_active(max_wait=0.02)
             try:
-                live = fetch_tencent_daily_bars(c, count=limit)
+                live = fetch_tencent_raw_daily_bars(
+                    c, count=limit, bypass_cache=allow_today_close, now_bj=ref_now
+                )
             except Exception as exc:
                 return {
                     "ok": True, "fresh": False, "status": "source_error", "is_demo": False,
                     "data_source_error": True, "source": "local_csv_stale", "last_date": last_d,
-                    "expected_date": exp_date, "bars": bars,
-                    "reason": f"本地日线过期({last_d}<{exp_date})且远端补采异常({type(exc).__name__})",
+                    "expected_date": exp_date, "bars": bars, "price_basis": local_basis,
+                    "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                    "reason": f"本地日线过期({last_d}<{exp_date})且远端原始日线补采异常({type(exc).__name__})",
                 }
             if live:
-                if not _bars_price_basis_compatible(bars, live):
+                compat = validate_price_basis_compatibility(bars, live, required_basis=required_basis)
+                if not compat["compatible"]:
                     return {
                         "ok": False, "fresh": False, "status": "basis_mismatch", "is_demo": False,
                         "data_source_error": True, "source": "conflict", "last_date": last_d,
                         "expected_date": exp_date, "bars": [],
-                        "reason": f"本地CSV与远端日线复权口径不一致（重叠收盘偏差>2.5%），拒绝混用",
+                        "price_basis": compat.get("remote_basis") or PRICE_BASIS_UNKNOWN,
+                        "corporate_action_detected": bool(compat.get("corporate_action_detected")),
+                        "confirmed_close_phase": confirmed_phase,
+                        "basis_check": compat,
+                        "reason": compat.get("reason") or "本地CSV与远端日线价格口径不一致，拒绝混用",
                     }
+                live_basis = infer_bars_price_basis(live, default=PRICE_BASIS_RAW)
                 live_last = _confirmed_last(live)
                 if live_last >= exp_date:
                     return {
                         "ok": True, "fresh": True, "status": "refreshed_live", "is_demo": False,
-                        "data_source_error": False, "source": "tencent_daily", "last_date": live_last,
-                        "expected_date": exp_date, "bars": live[-limit:], "reason": "",
+                        "data_source_error": False, "source": str(live[-1].get("source") or "tencent_day_raw"),
+                        "last_date": live_last, "expected_date": exp_date, "bars": live[-limit:],
+                        "price_basis": live_basis, "corporate_action_detected": False,
+                        "confirmed_close_phase": confirmed_phase, "reason": "",
                     }
-                # Remote succeeded cleanly, yet still < exp_date -> stale_data (possibly suspended or upstream not settled)
+                # Remote succeeded cleanly, yet still < exp_date -> stale_data (do NOT assume suspension!)
                 chosen = live[-limit:] if live_last > last_d else bars
                 return {
                     "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
-                    "data_source_error": False, "source": "tencent_daily_stale", "last_date": max(live_last, last_d),
-                    "expected_date": exp_date, "bars": chosen,
-                    "reason": f"日线最新为 {max(live_last, last_d)}，尚未达到应完成交易日 {exp_date}（可能停牌或数据源未更新）",
+                    "data_source_error": False, "source": "tencent_day_raw_stale",
+                    "last_date": max(live_last, last_d), "expected_date": exp_date, "bars": chosen,
+                    "price_basis": live_basis if live_last > last_d else local_basis,
+                    "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                    "reason": f"日线最新为 {max(live_last, last_d)}，尚未达到应完成交易日 {exp_date}（待补采，不直接判停牌）",
                 }
             return {
                 "ok": True, "fresh": False, "status": "source_error", "is_demo": False,
                 "data_source_error": True, "source": "local_csv_stale", "last_date": last_d,
-                "expected_date": exp_date, "bars": bars,
-                "reason": f"本地日线过期({last_d}<{exp_date})且远端补采返回空",
+                "expected_date": exp_date, "bars": bars, "price_basis": local_basis,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": f"本地日线过期({last_d}<{exp_date})且远端原始日线补采返回空",
             }
 
     return {
         "ok": True, "fresh": False, "status": "stale_data", "is_demo": False,
         "data_source_error": False, "source": "local_csv_stale", "last_date": last_d,
-        "expected_date": exp_date, "bars": bars,
+        "expected_date": exp_date, "bars": bars, "price_basis": local_basis,
+        "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
         "reason": f"本地日线过期({last_d}<{exp_date})，限流期内等待补采，拒绝冒充今日最新预测",
     }
 
 
 def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
-    """二级日线兜底源：新浪财经免费日线接口（不含真实成交额与换手率，明确标记 amount=None, amount_estimated=True）"""
+    """二级日线兜底源：新浪财经免费原始日线接口（不含真实成交额与换手率，明确标记 amount=None, price_basis=raw_unadjusted）"""
     c = str(code).zfill(6)
     sym = f"{get_code_exchange(c)}{c}"
     url = f"https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={sym}&scale=240&ma=no&datalen={count}"
@@ -1349,6 +1596,8 @@ def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
                     "amount": None,
                     "amount_estimated": True,
                     "turnover": None,
+                    "price_basis": PRICE_BASIS_RAW,
+                    "source": "sina_day_raw",
                 }
             )
         return bars
@@ -1361,32 +1610,71 @@ def fetch_tencent_daily_bars(
     count: int = 120,
     allow_sina_fallback: bool = True,
     bypass_cache: bool = False,
+    adjust: str = "qfq",
+    now_bj: dt.datetime | None = None,
 ) -> list[dict]:
-    """直连腾讯新版 newfqkline 免费前复权日线接口（含真实换手率与成交额），缺原始成交额时严禁按收盘价伪造"""
+    """直连腾讯新版 newfqkline 免费日线接口（含真实换手率与成交额）。
+    v1.10.4.3 Item 2:
+    - 显式区分 adjust='qfq'(前复权，看图展示默认) 与 adjust='none'/'raw_unadjusted'(原始未复权，预测与核验专用)。
+    - 收盘前(15:05前)与收盘后(15:05起)缓存键严格隔离，收盘后刷新绝不复用收盘前未确认缓存。
+    - 每根 K 线显式附带 price_basis、source、fetched_at、confirmed_close 标记。
+    """
     c = str(code).zfill(6)
-    cache_key = f"day_{c}_{count}"
+    ref_now = now_bj or now_beijing()
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=BJ_TZ)
+    today_str = ref_now.date().isoformat()
+    after_close = (ref_now.hour, ref_now.minute) >= (15, 5)
+    cache_phase = f"{today_str}_postclose" if after_close else f"{today_str}_intraday"
+
+    norm_adj = normalize_price_basis(adjust, default=PRICE_BASIS_QFQ)
+    want_raw = norm_adj == PRICE_BASIS_RAW
+    req_mode = "raw" if want_raw else "qfq"
+
+    cache_key = f"day_{c}_{count}_{req_mode}_{cache_phase}"
     if not bypass_cache:
         cached = _cache_get(cache_key, ttl=300.0)
         if cached is not None:
             return cached
+
     sym = f"{get_code_exchange(c)}{c}"
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={sym},day,,,{count},qfq"
+    if want_raw:
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={sym},day,,,{count},"
+    else:
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={sym},day,,,{count},qfq"
+
+    fetched_ts = ref_now.strftime("%Y-%m-%d %H:%M:%S")
     for attempt in range(2):
         try:
             txt = _http_get(url, timeout=5.5 if attempt == 0 else 7.5)
             obj = json.loads(txt)
             node = obj.get("data", {}).get(sym, {})
-            raw_bars = node.get("qfqday") or node.get("day") or []
+            if want_raw:
+                # Strict: NEVER fall back to qfqday when raw unadjusted is requested!
+                raw_bars = node.get("day") or []
+                p_basis = PRICE_BASIS_RAW
+                src_tag = "tencent_day_raw"
+            else:
+                if node.get("qfqday"):
+                    raw_bars = node.get("qfqday") or []
+                    p_basis = PRICE_BASIS_QFQ
+                    src_tag = "tencent_day_qfq"
+                else:
+                    raw_bars = node.get("day") or []
+                    p_basis = PRICE_BASIS_RAW
+                    src_tag = "tencent_day_raw"
             bars = []
             for item in raw_bars:
                 if len(item) >= 6:
+                    d_str = str(item[0])[:10]
                     o, cl, hi, lo, vol = float(item[1]), float(item[2]), float(item[3]), float(item[4]), float(item[5])
                     turn = _parse_optional_float(item[7]) if len(item) > 7 else None
                     amt_wan = _parse_optional_float(item[8]) if len(item) > 8 else None
                     has_real_amt = amt_wan is not None and amt_wan > 0
+                    is_confirmed = bool(d_str < today_str or (d_str == today_str and after_close))
                     bars.append(
                         {
-                            "date": str(item[0])[:10],
+                            "date": d_str,
                             "open": round(o, 2),
                             "close": round(cl, 2),
                             "high": round(hi, 2),
@@ -1395,6 +1683,10 @@ def fetch_tencent_daily_bars(
                             "amount": round(amt_wan * 10000.0, 2) if has_real_amt else None,
                             "amount_estimated": not has_real_amt,
                             "turnover": round(turn, 2) if (turn is not None and turn > 0) else None,
+                            "price_basis": p_basis,
+                            "source": src_tag,
+                            "fetched_at": fetched_ts,
+                            "confirmed_close": is_confirmed,
                         }
                     )
             if bars:
@@ -1405,8 +1697,30 @@ def fetch_tencent_daily_bars(
     if allow_sina_fallback:
         sina_bars = _fetch_sina_daily_bars(c, count=count)
         if sina_bars:
+            for sb in sina_bars:
+                d_str = str(sb.get("date") or "")[:10]
+                sb["fetched_at"] = fetched_ts
+                sb["confirmed_close"] = bool(d_str < today_str or (d_str == today_str and after_close))
             return _cache_set(cache_key, sina_bars)
     return []
+
+
+def fetch_tencent_raw_daily_bars(
+    code: str,
+    count: int = 120,
+    bypass_cache: bool = False,
+    now_bj: dt.datetime | None = None,
+    allow_sina_fallback: bool = False,
+) -> list[dict]:
+    """v1.10.4.3 Item 2: 预测与核验专用的原始未复权日线接口（严禁返回 qfq 前复权价格）。"""
+    return fetch_tencent_daily_bars(
+        code,
+        count=count,
+        allow_sina_fallback=allow_sina_fallback,
+        bypass_cache=bypass_cache,
+        adjust="none",
+        now_bj=now_bj,
+    )
 
 
 def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[str, dict]:
@@ -2446,7 +2760,7 @@ def _save_bars_csv(path: str, bars: list[dict]):
     with open(path, "w", encoding="utf-8", newline="") as f:
         w = csv.DictWriter(
             f,
-            fieldnames=["date", "open", "high", "low", "close", "volume", "amount", "turnover", "amount_estimated"],
+            fieldnames=["date", "open", "high", "low", "close", "volume", "amount", "turnover", "amount_estimated", "price_basis"],
             extrasaction="ignore",
         )
         w.writeheader()
@@ -2461,6 +2775,7 @@ def _save_bars_csv(path: str, bars: list[dict]):
                 "amount": "" if b.get("amount") is None else b["amount"],
                 "turnover": "" if b.get("turnover") is None else b["turnover"],
                 "amount_estimated": "1" if (b.get("amount_estimated") or b.get("amount") is None) else "0",
+                "price_basis": str(b.get("price_basis") or PRICE_BASIS_RAW),
             }
             w.writerow(row)
 
