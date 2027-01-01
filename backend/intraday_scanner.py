@@ -2142,6 +2142,39 @@ def run_discovery_round(
                          "formal_allowed": False, "observation_window": obs_bucket}
                     )
 
+        # P0-1: Wire persistent 6-stage V1 5d-low research signal chain into full-market dynamic discovery
+        # (strictly observation-only, zero formal quota/cash, clearly separated from official V1, rejects demo/stale!)
+        if (in_win or in_obs_win) and (not rate_limited) and coverage_pct >= 85.0 and mkt_scannable and stage2_slice and not SCANNER_STATE.get("needs_reverify"):
+            try:
+                from . import market_data as _md, minute_archive as _ma, notifier as _ntf, v1_research_chain as _v1r
+                for cand in stage2_slice[:8]:
+                    cc = cand["code"]
+                    raw_b = _md.load_stock_bars(cc)
+                    d_bars, is_demo_b = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
+                    if is_demo_b or not d_bars or len(d_bars) < 23:
+                        continue
+                    q_c = quotes.get(cc)
+                    if not q_c or q_c.get("is_demo"):
+                        continue
+                    _m1_c = _ma.get_bars(cc, today_str)
+                    r_sig = _v1r.process_and_dispatch_v1_research_signal(
+                        cc, cand.get("name", cc), d_bars, _m1_c, q_c,
+                        source="dynamic",
+                        market_level=str(mkt_live.get("level") or "unknown"),
+                        market_light=str(mkt_live.get("light") or ""),
+                        now_bj=now_dt,
+                        dispatch_fn=_ntf.dispatch_external_notification,
+                    )
+                    if r_sig.get("dispatched"):
+                        dispatched_results.append({
+                            "code": cc, "ok": True, "status": "v1_research_obs",
+                            "strategy_id": _v1r.V1_5D_RESEARCH_ID,
+                            "stage": r_sig["signal_state"]["stage"],
+                            "formal_allowed": r_sig["signal_state"]["formal_allowed"],
+                        })
+            except Exception:
+                pass
+
         if (not rate_limited) and coverage_pct >= 85.0 and in_win and mkt_scannable and not SCANNER_STATE.get("needs_reverify"):
             for cand in stage2_slice:
                 c = cand["code"]

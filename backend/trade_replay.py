@@ -35,88 +35,226 @@ def _window_touch_summary(bars, level):
     }
 
 
-def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_review=False, hard_stop=None, slippage_yuan=0.01):
-    """Observe the three legal post-buy dates, never claim a fill at a historical high."""
-    r=dict(row)
-    qty,basis=r["qty"],r["cost"]
-    if qty<=0 or basis<=0:
+def _is_limit_down_locked(bar, limit_down):
+    """Conservative A-share limit-down lock check: entire 1m bar stuck at limit-down has no bid above limit."""
+    if limit_down is None or limit_down <= 0:
+        return False
+    return float(bar["high"]) <= float(limit_down) + 1e-6 and float(bar["low"]) <= float(limit_down) + 1e-6
+
+
+def _limit_down_px(prev_close, limit_pct=0.10):
+    if prev_close is None or float(prev_close) <= 0:
+        return None
+    return round(float(prev_close) * (1.0 - float(limit_pct)), 2)
+
+
+def _gap_label(pct):
+    if pct is None:
+        return "unknown"
+    if pct > 0.5:
+        return "high_open"
+    if pct < -0.5:
+        return "low_open"
+    return "flat_open"
+
+
+def _stop_fill_price(bar, stop_px, slip, limit_down=None, from_lock=False):
+    """Never fill a stop-loss above bar open on a gap-down; apply conservative slippage."""
+    open_p = float(bar["open"])
+    if from_lock or open_p < float(stop_px) - 1e-9:
+        raw = open_p - slip
+    else:
+        raw = min(float(stop_px), open_p) - slip
+    if limit_down is not None and limit_down > 0 and open_p > limit_down:
+        raw = max(limit_down, raw)
+    return max(0.01, round(raw, 2))
+
+
+def replay_allocation(
+    row,
+    days,
+    day_bars,
+    cfg,
+    *,
+    corporate=False,
+    incomplete_review=False,
+    hard_stop=None,
+    hard_stop_source=None,
+    prev_closes=None,
+    limit_pct=0.10,
+    sellable_qty=None,
+    slippage_yuan=0.01,
+):
+    """Observe the three legal post-buy dates with realistic gap-down/limit-down & T+1 execution constraints."""
+    r = dict(row)
+    qty, basis = int(r["qty"]), int(r["cost"])
+    if qty <= 0 or basis <= 0:
         raise ValueError("成交数量或成本无效")
-    break_even=ledger.breakeven(qty,basis,cfg)
-    actual=ledger.money(r["realized"])
-    buy_px=ledger.money(r["buy_price"])
-    stop_px=float(hard_stop) if hard_stop and float(hard_stop)>0 else round(buy_px*(1.0-float(cfg.get("hard_stop_pct",7.5))/100.0),2)
-    result=dict(code=r["code"],buy_date=r["buy_day"],sell_date=r["sell_day"],
-                shares=qty,buy_price=buy_px,sell_price=ledger.money(r["sell_price"]),
-                realized_net=actual,breakeven_estimate=break_even,hard_stop_ref=stop_px,
-                buy_id=r["buy_id"],sell_id=r["sell_id"],
-                fee_basis=r.get("fee_basis"),status="data_insufficient",days=[],first_touch=None,
-                after_sell_touch=None,same_day_after_sell_touch=None,same_day_after_sell_status="unknown",all_three_touch=None,
-                mfe_net_estimate=None,mae_net_estimate=None,mfe_pct=None,mae_pct=None,
-                first_barrier_outcome="data_insufficient",rule_simulations={},
-                rebound_vs_rule_note="区分「卖出后曾触及保本」与「按事先因果规则持有可获得更高扣费净收益」；已触发风险止损后的反弹不证明原卖出错误。")
+    eff_sellable = qty if sellable_qty is None else max(0, min(qty, int(sellable_qty)))
+    break_even = ledger.breakeven(qty, basis, cfg)
+    actual = ledger.money(r["realized"])
+    buy_px = ledger.money(r["buy_price"])
+    if hard_stop is not None and float(hard_stop) > 0:
+        stop_px = round(float(hard_stop), 2)
+        stop_source = hard_stop_source or "frozen_lot"
+        stop_assumed = stop_source == "assumed_account_default"
+    else:
+        stop_px = round(buy_px * (1.0 - float(cfg.get("hard_stop_pct", 7.5)) / 100.0), 2)
+        stop_source = "assumed_account_default"
+        stop_assumed = True
+    stop_note = (
+        "原交易缺少冻结硬止损记录，以下止损对照系按现行账户参数假设，不代表历史事实。"
+        if stop_assumed
+        else f"采用历史原始冻结保护价（来源：{stop_source}）。"
+    )
+    prev_close_map = dict(prev_closes or {})
+
+    result = dict(
+        code=r["code"],
+        buy_date=r["buy_day"],
+        sell_date=r["sell_day"],
+        shares=qty,
+        sellable_shares=eff_sellable,
+        buy_price=buy_px,
+        sell_price=ledger.money(r["sell_price"]),
+        realized_net=actual,
+        breakeven_estimate=break_even,
+        hard_stop_ref=stop_px,
+        hard_stop_source=stop_source,
+        hard_stop_assumed=stop_assumed,
+        hard_stop_note=stop_note,
+        buy_id=r["buy_id"],
+        sell_id=r["sell_id"],
+        fee_basis=r.get("fee_basis"),
+        status="data_insufficient",
+        days=[],
+        first_touch=None,
+        after_sell_touch=None,
+        same_day_after_sell_touch=None,
+        same_day_after_sell_status="unknown",
+        all_three_touch=None,
+        mfe_net_estimate=None,
+        mae_net_estimate=None,
+        mfe_pct=None,
+        mae_pct=None,
+        first_barrier_outcome="data_insufficient",
+        rule_simulations={},
+        rebound_vs_rule_note="区分「卖出后曾触及保本」与「按事先因果规则持有可获得更高扣费净收益」；已触发风险止损后的反弹不证明原卖出错误。",
+    )
     if corporate or incomplete_review:
-        result["status"]="ledger_review_required"
-        result["reason"]="涉及公司行动、未核成交或非有效 T+1 成交，暂停价格路径比较"
+        result["status"] = "ledger_review_required"
+        result["reason"] = "涉及公司行动、未核成交或非有效 T+1 成交，暂停价格路径比较"
         return result
-    verified=0
-    known_first=None
+
+    verified = 0
+    known_first = None
     all_highs, all_lows = [], []
-    seq_bars = []
-    for i,day in enumerate(days,1):
-        bars=minute_study.validate_day(day_bars.get(day,[]),day) if day else None
+    seq_bars = []  # tuples of (day, bar, prev_close, limit_down)
+    last_verified_close = prev_close_map.get(days[0]) if days else None
+    if last_verified_close is None and r.get("buy_day") in day_bars:
+        buy_day_valid = minute_study.validate_day(day_bars.get(r["buy_day"], []), r["buy_day"])
+        if buy_day_valid:
+            last_verified_close = buy_day_valid[-1]["close"]
+
+    for i, day in enumerate(days, 1):
+        bars = minute_study.validate_day(day_bars.get(day, []), day) if day else None
         if bars is None:
-            result["days"].append(dict(day=day,offset=i,status="missing_or_incomplete",touch=None))
+            result["days"].append(dict(day=day, offset=i, status="missing_or_incomplete", touch=None))
+            last_verified_close = None
             continue
-        verified+=1
-        high=max(b["high"] for b in bars)
-        low=min(b["low"] for b in bars)
+        verified += 1
+        high = max(b["high"] for b in bars)
+        low = min(b["low"] for b in bars)
         all_highs.append(high)
         all_lows.append(low)
-        seq_bars.extend((day, b) for b in bars)
-        t=_touch(bars,break_even)
-        open_p=bars[0]["open"]
-        gap_pct=round((open_p/buy_px-1.0)*100.0,3) if buy_px>0 else None
-        gap_kind="high_open" if (gap_pct is not None and gap_pct>0.5) else ("low_open" if (gap_pct is not None and gap_pct<-0.5) else "flat_open")
-        result["days"].append(dict(day=day,offset=i,status="complete",open=open_p,close=bars[-1]["close"],
-             high=high,low=low,gap_vs_buy_pct=gap_pct,gap_kind=gap_kind,
-             high_time=next(b["time"] for b in bars if b["high"]==high),first_touch_time=t,
-             touch=bool(t),high_net_estimate=ledger.money(_net_at(high,qty,basis,cfg)),
-             low_net_estimate=ledger.money(_net_at(low,qty,basis,cfg)),
-             first_wave_local_peak=_causal_first_wave_peak(bars),
-             window_touches=_window_touch_summary(bars, break_even)))
-        if t and known_first is None and all(x["status"]=="complete" for x in result["days"]):
-            known_first=f"{day} {t}"
-        if day==r["sell_day"]:
+        day_prev_close = prev_close_map.get(day)
+        if day_prev_close is None and i > 1 and last_verified_close is not None:
+            day_prev_close = last_verified_close
+        elif day_prev_close is None and i == 1 and last_verified_close is not None:
+            day_prev_close = last_verified_close
+        ld_px = _limit_down_px(day_prev_close, limit_pct)
+        seq_bars.extend((day, b, day_prev_close, ld_px) for b in bars)
+        t = _touch(bars, break_even)
+        open_p = bars[0]["open"]
+        gap_vs_buy_pct = round((open_p / buy_px - 1.0) * 100.0, 3) if buy_px > 0 else None
+        gap_vs_prev_close_pct = (
+            round((open_p / float(day_prev_close) - 1.0) * 100.0, 3)
+            if day_prev_close is not None and float(day_prev_close) > 0
+            else None
+        )
+        gap_vs_breakeven_pct = (
+            round((open_p / float(break_even) - 1.0) * 100.0, 3)
+            if break_even is not None and float(break_even) > 0
+            else None
+        )
+        gap_vs_prev_close_kind = _gap_label(gap_vs_prev_close_pct)
+        gap_vs_breakeven_kind = (
+            "above_breakeven" if (gap_vs_breakeven_pct is not None and gap_vs_breakeven_pct >= 0) else "below_breakeven"
+        )
+        limit_down_locked_bars = sum(1 for b in bars if _is_limit_down_locked(b, ld_px))
+        result["days"].append(
+            dict(
+                day=day,
+                offset=i,
+                status="complete",
+                open=open_p,
+                close=bars[-1]["close"],
+                high=high,
+                low=low,
+                prev_close_ref=round(float(day_prev_close), 2) if day_prev_close is not None else None,
+                limit_down_ref=ld_px,
+                limit_down_locked_bars=limit_down_locked_bars,
+                gap_vs_prev_close_pct=gap_vs_prev_close_pct,
+                gap_vs_prev_close_kind=gap_vs_prev_close_kind,
+                gap_vs_breakeven_pct=gap_vs_breakeven_pct,
+                gap_vs_breakeven_kind=gap_vs_breakeven_kind,
+                gap_vs_buy_pct=gap_vs_buy_pct,
+                gap_kind=gap_vs_prev_close_kind if gap_vs_prev_close_pct is not None else _gap_label(gap_vs_buy_pct),
+                high_time=next(b["time"] for b in bars if b["high"] == high),
+                first_touch_time=t,
+                touch=bool(t),
+                high_net_estimate=ledger.money(_net_at(high, qty, basis, cfg)),
+                low_net_estimate=ledger.money(_net_at(low, qty, basis, cfg)),
+                first_wave_local_peak=_causal_first_wave_peak(bars),
+                window_touches=_window_touch_summary(bars, break_even),
+            )
+        )
+        last_verified_close = bars[-1]["close"]
+        if t and known_first is None and all(x["status"] == "complete" for x in result["days"]):
+            known_first = f"{day} {t}"
+        if day == r["sell_day"]:
             # An end-labelled minute may contain trades before the fill. Discard its
             # entire minute and the following partial minute, never infer order within a bar.
             try:
-                clock=dt.time.fromisoformat(r.get("sell_clock",""))
-                cutoff=clock.hour*60+clock.minute+1
-                continuous=(570<=clock.hour*60+clock.minute<690 or 780<=clock.hour*60+clock.minute<900)
-                later=[b for b in bars if int(b["time"][:2])*60+int(b["time"][3:])>cutoff]
+                clock = dt.time.fromisoformat(r.get("sell_clock", ""))
+                cutoff = clock.hour * 60 + clock.minute + 1
+                continuous = 570 <= clock.hour * 60 + clock.minute < 690 or 780 <= clock.hour * 60 + clock.minute < 900
+                later = [b for b in bars if int(b["time"][:2]) * 60 + int(b["time"][3:]) > cutoff]
                 if continuous and later:
-                    result["same_day_after_sell_touch"]=_touch(later,break_even)
-                    result["same_day_after_sell_status"]="verified"
-            except (TypeError,ValueError):
+                    result["same_day_after_sell_touch"] = _touch(later, break_even)
+                    result["same_day_after_sell_status"] = "verified"
+            except (TypeError, ValueError):
                 pass
-        if result["after_sell_touch"] is None and r["sell_day"]<day and t:
+        if result["after_sell_touch"] is None and r["sell_day"] < day and t:
             # Strictly later date; not ambiguous inside an unknown sale-minute.
-            result["after_sell_touch"]=f"{day} {t}"
-    result["first_touch"]=known_first
-    result["covered_days"]=verified
+            result["after_sell_touch"] = f"{day} {t}"
+
+    result["first_touch"] = known_first
+    result["covered_days"] = verified
     if all_highs and all_lows:
         max_h, min_l = max(all_highs), min(all_lows)
-        result["mfe_net_estimate"]=ledger.money(_net_at(max_h,qty,basis,cfg))
-        result["mae_net_estimate"]=ledger.money(_net_at(min_l,qty,basis,cfg))
-        result["mfe_pct"]=round((max_h/buy_px-1.0)*100.0,3) if buy_px>0 else None
-        result["mae_pct"]=round((min_l/buy_px-1.0)*100.0,3) if buy_px>0 else None
-    if len(days)==3 and verified==3:
-        result["status"]="complete"
-        result["all_three_touch"]=any(x["touch"] for x in result["days"])
+        result["mfe_net_estimate"] = ledger.money(_net_at(max_h, qty, basis, cfg))
+        result["mae_net_estimate"] = ledger.money(_net_at(min_l, qty, basis, cfg))
+        result["mfe_pct"] = round((max_h / buy_px - 1.0) * 100.0, 3) if buy_px > 0 else None
+        result["mae_pct"] = round((min_l / buy_px - 1.0) * 100.0, 3) if buy_px > 0 else None
+
+    if len(days) == 3 and verified == 3:
+        result["status"] = "complete"
+        result["all_three_touch"] = any(x["touch"] for x in result["days"])
         # First-hit barrier order strictly across T+1..T+3 sequential completed 1m bars
-        bar_outcome="neither"
-        bar_time=None
-        for d_str, b in seq_bars:
+        bar_outcome = "neither"
+        bar_time = None
+        for d_str, b, _, _ in seq_bars:
             hu = b["high"] >= break_even - 1e-9
             hl = b["low"] <= stop_px + 1e-9
             if hu and hl:
@@ -128,95 +266,363 @@ def replay_allocation(row, days, day_bars, cfg, *, corporate=False, incomplete_r
             if hl:
                 bar_outcome, bar_time = "hit_stop_first", f"{d_str} {b['time']}"
                 break
-        result["first_barrier_outcome"]=bar_outcome
-        result["first_barrier_time"]=bar_time
+        result["first_barrier_outcome"] = bar_outcome
+        result["first_barrier_time"] = bar_time
 
-        # Pre-defined causal exit-rule simulations (fees + conservative slippage, never filling at future peak!)
-        slip=max(0.0, float(slippage_yuan or 0.0))
-        d1_close=max(0.01, round(result["days"][0]["close"]-slip, 2))
-        d3_close=max(0.01, round(result["days"][2]["close"]-slip, 2))
-        t1_net=ledger.money(_net_at(d1_close, qty, basis, cfg))
-        # Rule 2: breakeven limit (conservative: requires bar high >= breakeven + 0.01 so resting limit clears, else T+3 close)
-        be_fill_px=None
-        be_fill_at=None
-        for d_str, b in seq_bars:
-            if b["low"] <= stop_px + 1e-9:
-                be_fill_px = max(0.01, round(stop_px - slip, 2))
-                be_fill_at = f"{d_str} {b['time']} (硬止损先触发)"
-                break
-            if b["high"] >= break_even + 0.01 - 1e-9:
-                be_fill_px = break_even
-                be_fill_at = f"{d_str} {b['time']} (限价保本穿价成交估算)"
-                break
-        if be_fill_px is None:
-            be_fill_px = d3_close
-            be_fill_at = f"{result['days'][2]['day']} 15:00 (T+3收盘退出)"
-        be_rule_net=ledger.money(_net_at(be_fill_px, qty, basis, cfg))
-        result["rule_simulations"]={
+        slip = max(0.0, float(slippage_yuan or 0.0))
+
+        # Helper to check if a day's closing exit is blocked by limit-down lock or zero sellable shares
+        def _close_exit_sim(day_idx, label):
+            d_obj = result["days"][day_idx]
+            day_bars_list = [(d, b, pc, ld) for d, b, pc, ld in seq_bars if d == d_obj["day"]]
+            last_bar = day_bars_list[-1][1]
+            last_ld = day_bars_list[-1][3]
+            if eff_sellable <= 0:
+                return {
+                    "exit_price": None,
+                    "net_pnl": None,
+                    "vs_actual": None,
+                    "better_than_actual": False,
+                    "exit_status": "sellable_zero_blocked",
+                    "note": "可卖股数为 0（如受 T+1 或冻结限制），无法卖出",
+                }
+            if _is_limit_down_locked(last_bar, last_ld):
+                mtm = ledger.money(_net_at(last_bar["close"], qty, basis, cfg))
+                return {
+                    "exit_price": last_bar["close"],
+                    "net_pnl": mtm,
+                    "vs_actual": round(mtm - actual, 2),
+                    "better_than_actual": False,
+                    "exit_status": "unfillable_limit_down",
+                    "limit_down_blocked": True,
+                    "note": f"{label}尾盘跌停封死，无法保证成交（仅按收盘价做未成交盯市估算）",
+                }
+            px = max(0.01, round(d_obj["close"] - slip, 2))
+            if last_ld is not None and d_obj["close"] > last_ld:
+                px = max(last_ld, px)
+            pnl = ledger.money(_net_at(px, qty, basis, cfg))
+            return {
+                "exit_price": px,
+                "net_pnl": pnl,
+                "vs_actual": round(pnl - actual, 2),
+                "better_than_actual": pnl > actual + 0.005,
+                "exit_status": "filled",
+                "limit_down_blocked": False,
+            }
+
+        t1_sim = _close_exit_sim(0, "T+1")
+        t3_sim = _close_exit_sim(2, "T+3")
+
+        # Rule 2: Stop-loss or Breakeven Limit (strictly respecting gap-down below stop & limit-down lock!)
+        be_fill_px = None
+        be_fill_at = None
+        be_exit_status = "filled"
+        gap_through_stop = False
+        locked_bars_count = 0
+        pending_stop_exit = False
+
+        if eff_sellable <= 0:
+            be_exit_status = "sellable_zero_blocked"
+            be_fill_at = "可卖股数为 0，无法卖出"
+        else:
+            for d_str, b, pc, ld in seq_bars:
+                locked = _is_limit_down_locked(b, ld)
+                if pending_stop_exit:
+                    if locked:
+                        locked_bars_count += 1
+                        continue
+                    be_fill_px = _stop_fill_price(b, stop_px, slip, limit_down=ld, from_lock=True)
+                    be_fill_at = f"{d_str} {b['time']} (跌停开板后按实际开盘/滑点止损成交，此前锁仓 {locked_bars_count} 分钟)"
+                    gap_through_stop = True
+                    be_exit_status = "filled_after_limit_down_lock"
+                    break
+                if b["low"] <= stop_px + 1e-9:
+                    if locked:
+                        pending_stop_exit = True
+                        locked_bars_count += 1
+                        continue
+                    be_fill_px = _stop_fill_price(b, stop_px, slip, limit_down=ld, from_lock=False)
+                    if b["open"] < stop_px - 1e-9:
+                        gap_through_stop = True
+                        be_fill_at = f"{d_str} {b['time']} (跳空跌破硬止损，按实际开盘 {b['open']:.2f} 扣滑点成交)"
+                        be_exit_status = "filled_gap_below_stop"
+                    else:
+                        be_fill_at = f"{d_str} {b['time']} (硬止损先触发)"
+                    break
+                if b["high"] >= break_even + 0.01 - 1e-9:
+                    be_fill_px = break_even
+                    be_fill_at = f"{d_str} {b['time']} (限价保本穿价成交估算)"
+                    break
+            if be_fill_px is None:
+                if pending_stop_exit:
+                    last_c = seq_bars[-1][1]["close"]
+                    be_fill_px = last_c
+                    be_exit_status = "unfillable_limit_down"
+                    be_fill_at = f"{result['days'][2]['day']} 15:00 (触及止损后连续跌停封死至T+3收盘，未成交仅盯市估算)"
+                    gap_through_stop = True
+                elif t3_sim.get("limit_down_blocked"):
+                    be_fill_px = t3_sim["exit_price"]
+                    be_exit_status = "unfillable_limit_down"
+                    be_fill_at = f"{result['days'][2]['day']} 15:00 (T+3尾盘跌停封死，未成交仅盯市估算)"
+                else:
+                    be_fill_px = t3_sim["exit_price"]
+                    be_fill_at = f"{result['days'][2]['day']} 15:00 (T+3收盘退出)"
+
+        be_rule_net = ledger.money(_net_at(be_fill_px, qty, basis, cfg)) if be_fill_px is not None else None
+
+        # Rule 3: Causal profit-protection trailing exit (arms strictly AFTER bar closes >= breakeven*1.02)
+        trail_armed = False
+        trail_peak = 0.0
+        trail_stop = stop_px
+        trail_px = None
+        trail_at = None
+        trail_status = "filled"
+        trail_pending = False
+        trail_locked = 0
+        if eff_sellable <= 0:
+            trail_status = "sellable_zero_blocked"
+        else:
+            for d_str, b, pc, ld in seq_bars:
+                locked = _is_limit_down_locked(b, ld)
+                if trail_pending:
+                    if locked:
+                        trail_locked += 1
+                        continue
+                    trail_px = _stop_fill_price(b, trail_stop, slip, limit_down=ld, from_lock=True)
+                    trail_at = f"{d_str} {b['time']} (跌停开板后移动止盈/止损成交)"
+                    trail_status = "filled_after_limit_down_lock"
+                    break
+                if b["low"] <= trail_stop + 1e-9:
+                    if locked:
+                        trail_pending = True
+                        trail_locked += 1
+                        continue
+                    trail_px = _stop_fill_price(b, trail_stop, slip, limit_down=ld, from_lock=False)
+                    tag = "利润保护回撤触发" if trail_armed else "硬止损触发"
+                    trail_at = f"{d_str} {b['time']} ({tag})"
+                    if b["open"] < trail_stop - 1e-9:
+                        trail_status = "filled_gap_below_stop"
+                    break
+                # Update trailing state ONLY after bar completes (strictly causal for NEXT bar!)
+                if b["close"] >= round(break_even * 1.02, 2):
+                    trail_armed = True
+                    trail_peak = max(trail_peak, b["close"])
+                    trail_stop = max(trail_stop, break_even, round(trail_peak * 0.99, 2))
+            if trail_px is None:
+                if trail_pending or t3_sim.get("limit_down_blocked"):
+                    trail_px = seq_bars[-1][1]["close"]
+                    trail_status = "unfillable_limit_down"
+                    trail_at = f"{result['days'][2]['day']} 15:00 (跌停封死未成交，仅盯市估算)"
+                else:
+                    trail_px = t3_sim["exit_price"]
+                    trail_at = f"{result['days'][2]['day']} 15:00 (T+3收盘退出)"
+        trail_net = ledger.money(_net_at(trail_px, qty, basis, cfg)) if trail_px is not None else None
+
+        # Rule 4: Hypothetical bounded +100 share add-on at T+1 14:45 (strictly enforcing T+1 lock on added lot!)
+        addon_sim = {"triggered": False, "note": "未满足 T+1 尾盘企稳在硬止损上方且非跌停的条件，保持不加仓。"}
+        d1_bars = [(d, b, pc, ld) for d, b, pc, ld in seq_bars if d == result["days"][0]["day"]]
+        bar_1445 = next((item for item in d1_bars if item[1]["time"] == "14:45"), None)
+        if bar_1445 and not _is_limit_down_locked(bar_1445[1], bar_1445[3]) and bar_1445[1]["close"] > stop_px and eff_sellable > 0:
+            add_qty = 100
+            add_px = round(bar_1445[1]["close"] + slip, 2)
+            add_gross = ledger.cents(add_px) * add_qty
+            add_basis = add_gross + ledger.fee(add_gross, False, cfg)
+            # Base lot can exit anytime from T+2 onward; added lot is T+1 locked on T+1 and sellable from T+2 onward
+            comb_qty = qty + add_qty
+            comb_basis = basis + add_basis
+            if t3_sim.get("exit_price") is not None:
+                comb_net = ledger.money(_net_at(t3_sim["exit_price"], comb_qty, comb_basis, cfg))
+                addon_sim = {
+                    "triggered": True,
+                    "addon_at": f"{result['days'][0]['day']} 14:45",
+                    "addon_shares": add_qty,
+                    "addon_price": add_px,
+                    "addon_t1_unlock_day": result["days"][1]["day"],
+                    "t3_close_net_pnl": comb_net,
+                    "vs_no_addon_t3": round(comb_net - t3_sim["net_pnl"], 2) if t3_sim.get("net_pnl") is not None else None,
+                    "exit_status": t3_sim.get("exit_status"),
+                    "note": "情景假设：T+1 14:45 有限加仓100股（加仓筹码严格遵守T+1，至T+2起可卖），按T+3收盘含往返税费与滑点估算，绝不作为自动补仓建议。",
+                }
+
+        result["rule_simulations"] = {
             "actual_realized_net": actual,
-            "hold_t1_close": {"exit_price": d1_close, "net_pnl": t1_net, "vs_actual": round(t1_net - actual, 2), "better_than_actual": t1_net > actual + 0.005},
-            "stop_or_breakeven_limit_t3": {"exit_price": be_fill_px, "exit_at": be_fill_at, "net_pnl": be_rule_net, "vs_actual": round(be_rule_net - actual, 2), "better_than_actual": be_rule_net > actual + 0.005},
+            "hold_t1_close": t1_sim,
+            "hold_t3_close": t3_sim,
+            "stop_or_breakeven_limit_t3": {
+                "exit_price": be_fill_px,
+                "exit_at": be_fill_at,
+                "net_pnl": be_rule_net,
+                "vs_actual": round(be_rule_net - actual, 2) if be_rule_net is not None else None,
+                "better_than_actual": bool(be_rule_net is not None and be_exit_status not in ("unfillable_limit_down", "sellable_zero_blocked") and be_rule_net > actual + 0.005),
+                "exit_status": be_exit_status,
+                "gap_through_stop": gap_through_stop,
+                "limit_down_locked_bars": locked_bars_count,
+                "hard_stop_assumed": stop_assumed,
+            },
+            "causal_profit_protection_t3": {
+                "exit_price": trail_px,
+                "exit_at": trail_at,
+                "net_pnl": trail_net,
+                "vs_actual": round(trail_net - actual, 2) if trail_net is not None else None,
+                "better_than_actual": bool(trail_net is not None and trail_status not in ("unfillable_limit_down", "sellable_zero_blocked") and trail_net > actual + 0.005),
+                "exit_status": trail_status,
+                "profit_protection_armed": trail_armed,
+                "hard_stop_assumed": stop_assumed,
+            },
+            "hypothetical_bounded_addon_t3": addon_sim,
             "slippage_yuan_assumed": slip,
-            "caveat": "情景对照基于固定因果规则+保守滑点+往返税费，未包含真实盘口深度与跌停流动性冲击，仅作事后复盘参考。",
+            "hard_stop_source": stop_source,
+            "hard_stop_assumed": stop_assumed,
+            "caveat": "情景对照基于固定因果规则+保守滑点+往返税费，已纳入跳空破止损按实际开盘成交与跌停封死不可成交约束；未含真实逐笔盘口深度，仅作事后复盘参考。",
         }
     elif any(x.get("touch") is True for x in result["days"]):
-        result["observed_touch_partial"]=True
+        result["observed_touch_partial"] = True
     return result
 
 
-def review(*,limit=100,account_type="real",now=None):
-    if account_type not in ("real","paper"):
+def review(*, limit=100, account_type="real", now=None):
+    if account_type not in ("real", "paper"):
         raise ValueError("账本类型无效")
-    limit=min(200,max(1,int(limit)))
-    now=now or ledger.now_beijing()
-    today=now.date().isoformat()
-    cfg=db.get_settings()["account"]
-    out=[]
+    limit = min(200, max(1, int(limit)))
+    now = now or ledger.now_beijing()
+    today = now.date().isoformat()
+    cfg = db.get_settings()["account"]
+    out = []
     with db.get_conn() as c:
         # Single read snapshot; no network, writes, or schema changes.
         c.execute("PRAGMA query_only=ON")
         c.execute("BEGIN")
-        # No fallback to trades projections: each economic lot uses actual allocated cost and realized result.
-        sales=[dict(r) for r in c.execute("""SELECT a.buy_id,a.sell_id,a.qty,a.cost,a.realized,a.closed_id,
-                   b.code,b.day AS buy_day,b.price AS buy_price,b.basis AS fee_basis,
-                   s.day AS sell_day,s.clock AS sell_clock,s.price AS sell_price,b.account,b.account_type
-            FROM allocations a JOIN current_fills b ON b.id=a.buy_id JOIN current_fills s ON s.id=a.sell_id
+        has_trades = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'").fetchone())
+        if has_trades:
+            sales_sql = """SELECT a.buy_id,a.sell_id,a.qty,a.cost,a.realized,a.closed_id,
+                   b.code,b.day AS buy_day,b.price AS buy_price,b.basis AS fee_basis,b.legacy_id AS buy_legacy_id,
+                   s.day AS sell_day,s.clock AS sell_clock,s.price AS sell_price,b.account,b.account_type,
+                   t.hard_stop AS frozen_hard_stop, t.soft_stop AS frozen_soft_stop
+            FROM allocations a
+            JOIN current_fills b ON b.id=a.buy_id
+            JOIN current_fills s ON s.id=a.sell_id
+            LEFT JOIN trades t ON t.id=b.legacy_id
             WHERE b.account_type=? AND b.side='buy' AND s.side='sell'
              AND b.account=s.account AND b.code=s.code AND b.account_type=s.account_type
-            ORDER BY b.day DESC,a.sell_id DESC,a.buy_id DESC LIMIT ?""",(account_type,limit))]
-        has_minutes=bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='minute_bars'").fetchone())
-        cache={}
+            ORDER BY b.day DESC,a.sell_id DESC,a.buy_id DESC LIMIT ?"""
+        else:
+            sales_sql = """SELECT a.buy_id,a.sell_id,a.qty,a.cost,a.realized,a.closed_id,
+                   b.code,b.day AS buy_day,b.price AS buy_price,b.basis AS fee_basis,b.legacy_id AS buy_legacy_id,
+                   s.day AS sell_day,s.clock AS sell_clock,s.price AS sell_price,b.account,b.account_type,
+                   NULL AS frozen_hard_stop, NULL AS frozen_soft_stop
+            FROM allocations a
+            JOIN current_fills b ON b.id=a.buy_id
+            JOIN current_fills s ON s.id=a.sell_id
+            WHERE b.account_type=? AND b.side='buy' AND s.side='sell'
+             AND b.account=s.account AND b.code=s.code AND b.account_type=s.account_type
+            ORDER BY b.day DESC,a.sell_id DESC,a.buy_id DESC LIMIT ?"""
+        sales = [dict(r) for r in c.execute(sales_sql, (account_type, limit))]
+        has_minutes = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='minute_bars'").fetchone())
+        has_plans = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_plan_versions'").fetchone())
+        cache = {}
+        daily_close_cache = {}
         for row in sales:
-            days=[]
-            last=row["buy_day"]
+            days = []
+            last = row["buy_day"]
             for _ in range(3):
-                last=ledger.next_day(last) if last and ledger.trading(last) else None
+                last = ledger.next_day(last) if last and ledger.trading(last) else None
                 days.append(last)
-            end=max([d for d in days if d] or [row["sell_day"]])
-            corp=bool(c.execute("""SELECT 1 FROM corporate_actions
+            end = max([d for d in days if d] or [row["sell_day"]])
+            corp = bool(
+                c.execute(
+                    """SELECT 1 FROM corporate_actions
                 WHERE account_type=? AND account=? AND code=? AND day BETWEEN ? AND ? LIMIT 1""",
-                (account_type,row["account"],row["code"],row["buy_day"],end)).fetchone())
-            unsolved=bool(c.execute("""SELECT 1 FROM ledger_review WHERE resolved=0 AND
+                    (account_type, row["account"], row["code"], row["buy_day"], end),
+                ).fetchone()
+            )
+            unsolved = bool(
+                c.execute(
+                    """SELECT 1 FROM ledger_review WHERE resolved=0 AND
                 trade_id IN (SELECT legacy_id FROM current_fills WHERE id IN (?,?)) LIMIT 1""",
-                (row["buy_id"],row["sell_id"])).fetchone())
-            invalid=unsolved or not ledger.trading(row["buy_day"]) or not ledger.trading(row["sell_day"]) or row["sell_day"]<=row["buy_day"]
-            data={}
-            for day in days:
-                if not day or day>today or (day==today and (now.hour,now.minute)<(15,5)) or not has_minutes:
+                    (row["buy_id"], row["sell_id"]),
+                ).fetchone()
+            )
+            invalid = (
+                unsolved
+                or not ledger.trading(row["buy_day"])
+                or not ledger.trading(row["sell_day"])
+                or row["sell_day"] <= row["buy_day"]
+            )
+            # Determine original frozen hard stop (prefer lot trades.hard_stop, then trade_plan_versions, else mark assumed!)
+            orig_stop = None
+            orig_stop_source = None
+            if row.get("frozen_hard_stop") is not None and float(row["frozen_hard_stop"]) > 0:
+                orig_stop = float(row["frozen_hard_stop"])
+                orig_stop_source = "frozen_lot"
+            elif has_plans:
+                plan_row = c.execute(
+                    """SELECT hard_stop FROM trade_plan_versions
+                       WHERE code=? AND trade_date=? AND hard_stop IS NOT NULL AND hard_stop > 0
+                       ORDER BY version ASC LIMIT 1""",
+                    (row["code"], row["buy_day"]),
+                ).fetchone()
+                if plan_row and plan_row["hard_stop"]:
+                    orig_stop = ledger.money(plan_row["hard_stop"])
+                    orig_stop_source = "frozen_plan"
+
+            data = {}
+            for day in [row["buy_day"], *days]:
+                if not day or day > today or (day == today and (now.hour, now.minute) < (15, 5)) or not has_minutes:
                     continue
-                key=(row["code"],day)
+                key = (row["code"], day)
                 if key not in cache:
-                    cache[key]=[dict(r) for r in c.execute("""SELECT minute_time AS time,open,high,low,close,complete,source,trade_date,bar_kind
-                        FROM minute_bars WHERE code=? AND trade_date=? AND bar_kind='minute_ohlc'""",key)
-                        if r["time"] in minute_study.MINUTE_SET]
-                data[day]=cache[key]
-            out.append(replay_allocation(row,days,data,cfg,corporate=corp,incomplete_review=invalid))
-    complete=[r for r in out if r["status"]=="complete"]
-    touched=sum(r["all_three_touch"] is True for r in complete)
-    return dict(account_type=account_type,allocation_count=len(out),complete_count=len(complete),
-                incomplete_count=len(out)-len(complete),touch_count=touched,
-                touch_rate=None if not complete else touched/len(complete),
-                independent_buy_dates=len({r["buy_date"] for r in complete}),
-                distinct_buys=len({r["buy_id"] for r in complete}),
-                status_counts=dict(Counter(r["status"] for r in out)),rows=out,
-                note="同一买入被分批卖出时可有多条 FIFO 分配，不能当独立交易样本。仅统计买入次日起连续三个已归档完整交易日；收益按现有费率估算，真实净盈亏取成交分配。触价不保证成交，卖出后行情是反事实观察，不代表卖错；当日卖出时刻缺失或同根分钟内的先后均不猜测。未登记公司行动仍可能影响比较。")
+                    cache[key] = [
+                        dict(r)
+                        for r in c.execute(
+                            """SELECT minute_time AS time,open,high,low,close,complete,source,trade_date,bar_kind
+                        FROM minute_bars WHERE code=? AND trade_date=? AND bar_kind='minute_ohlc'""",
+                            key,
+                        )
+                        if r["time"] in minute_study.MINUTE_SET
+                    ]
+                data[day] = cache[key]
+
+            # Build real prev_close map from local daily bars (non-demo only) as fallback for gap_vs_prev_close & limit_down
+            code_str = row["code"]
+            if code_str not in daily_close_cache:
+                daily_close_cache[code_str] = {}
+                try:
+                    from . import market_data
+                    d_bars, is_demo = market_data.load_stock_bars(code_str)
+                    if not is_demo and d_bars:
+                        for idx_b in range(1, len(d_bars)):
+                            daily_close_cache[code_str][str(d_bars[idx_b]["date"])[:10]] = float(d_bars[idx_b - 1]["close"])
+                except Exception:
+                    pass
+            prev_closes = {d: daily_close_cache[code_str][d] for d in days if d and d in daily_close_cache[code_str]}
+
+            out.append(
+                replay_allocation(
+                    row,
+                    days,
+                    data,
+                    cfg,
+                    corporate=corp,
+                    incomplete_review=invalid,
+                    hard_stop=orig_stop,
+                    hard_stop_source=orig_stop_source,
+                    prev_closes=prev_closes,
+                )
+            )
+    complete = [r for r in out if r["status"] == "complete"]
+    touched = sum(r["all_three_touch"] is True for r in complete)
+    assumed_stop_count = sum(1 for r in out if r.get("hard_stop_assumed"))
+    return dict(
+        account_type=account_type,
+        allocation_count=len(out),
+        complete_count=len(complete),
+        incomplete_count=len(out) - len(complete),
+        assumed_stop_count=assumed_stop_count,
+        touch_count=touched,
+        touch_rate=None if not complete else touched / len(complete),
+        independent_buy_dates=len({r["buy_date"] for r in complete}),
+        distinct_buys=len({r["buy_id"] for r in complete}),
+        status_counts=dict(Counter(r["status"] for r in out)),
+        rows=out,
+        note="同一买入被分批卖出时可有多条 FIFO 分配，不能当独立交易样本。仅统计买入次日起连续三个已归档完整交易日；高低开分别计算「相对昨收」与「相对扣费保本价」；原硬止损缺失时已显式标注为现行参数假设。止损仿真已约束跳空破止损按开盘扣滑点、跌停封死不假定成交。",
+    )

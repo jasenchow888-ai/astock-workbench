@@ -1532,18 +1532,28 @@ async function loadTradeReplay() {
     if (request !== replayRequest || acct !== (state.journalAccountType || "real")) return;
     summary.textContent = `FIFO 分配 ${data.allocation_count} 条，完整三日 ${data.complete_count} 条（${data.distinct_buys} 次买入 / ${data.independent_buy_dates} 个买入日），完整样本触价 ${data.touch_count} 条；待核 ${data.incomplete_count} 条。 ${data.note}`;
     const px = v => Number.isFinite(v) ? v.toFixed(2) : "—";
-    const dayCell = d => d?.status === "complete"
-      ? esc(d.day) + "<br>高 " + px(d.high) + " (" + esc(d.high_time) + ") / 低 " + px(d.low) + "<br>" +
-        (d.touch ? "触价 " + esc(d.first_touch_time) : "未触及") + "<br>高点净益估算 " + px(d.high_net_estimate) + " / 低点 " + px(d.low_net_estimate)
-      : "数据待核";
+    const dayCell = d => {
+      if (d?.status !== "complete") return "数据待核";
+      const gp = d.gap_vs_prev_close_pct != null ? `${d.gap_vs_prev_close_pct >= 0 ? "+" : ""}${d.gap_vs_prev_close_pct.toFixed(2)}%` : "未知";
+      const gb = d.gap_vs_breakeven_pct != null ? `${d.gap_vs_breakeven_pct >= 0 ? "+" : ""}${d.gap_vs_breakeven_pct.toFixed(2)}%` : "未知";
+      const ld = d.limit_down_locked_bars > 0 ? `<br><span style="color:#dc2626">跌停锁仓 ${d.limit_down_locked_bars}m</span>` : "";
+      return esc(d.day) + `<br>开vs昨收 ${gp} / vs保本 ${gb}<br>高 ` + px(d.high) + " (" + esc(d.high_time) + ") / 低 " + px(d.low) + "<br>" +
+        (d.touch ? "触价 " + esc(d.first_touch_time) : "未触及") + "<br>高点净益估算 " + px(d.high_net_estimate) + " / 低点 " + px(d.low_net_estimate) + ld;
+    };
     const bLbl = { hit_breakeven_first: "先触保本", hit_stop_first: "先触硬止损", both_same_bar_unknown: "同根未知", neither: "均未触及", data_insufficient: "待核" };
     const simCell = r => {
       const s = r.rule_simulations || {};
       const lines = [];
+      if (r.hard_stop_assumed) lines.push(`<span style="color:#b45309">⚠ 原保护价缺失(按现行假设 ${px(r.hard_stop_ref)})</span>`);
+      else if (r.hard_stop_ref) lines.push(`冻结止损 ${px(r.hard_stop_ref)}`);
       if (r.mfe_pct != null && r.mae_pct != null) lines.push(`MFE ${r.mfe_pct >= 0 ? "+" : ""}${r.mfe_pct.toFixed(2)}% / MAE ${r.mae_pct.toFixed(2)}%`);
       if (r.first_barrier_outcome && r.first_barrier_outcome !== "data_insufficient") lines.push(`先碰：${bLbl[r.first_barrier_outcome] || r.first_barrier_outcome}`);
-      if (s.hold_t1_close) lines.push(`T+1收：${px(s.hold_t1_close.net_pnl)}元(${s.hold_t1_close.vs_actual >= 0 ? "+" : ""}${px(s.hold_t1_close.vs_actual)})`);
-      if (s.stop_or_breakeven_limit_t3) lines.push(`保本/止损规则：${px(s.stop_or_breakeven_limit_t3.net_pnl)}元`);
+      if (s.hold_t1_close && s.hold_t1_close.net_pnl != null) lines.push(`T+1收：${px(s.hold_t1_close.net_pnl)}元${s.hold_t1_close.limit_down_blocked ? "(跌停未成)" : ""}`);
+      if (s.stop_or_breakeven_limit_t3 && s.stop_or_breakeven_limit_t3.net_pnl != null) {
+        const stTag = s.stop_or_breakeven_limit_t3.exit_status === "unfillable_limit_down" ? " [跌停未成]" : (s.stop_or_breakeven_limit_t3.gap_through_stop ? " [跳空破止损]" : "");
+        lines.push(`保本/止损：${px(s.stop_or_breakeven_limit_t3.net_pnl)}元${stTag}`);
+      }
+      if (s.causal_profit_protection_t3 && s.causal_profit_protection_t3.net_pnl != null) lines.push(`利润保护：${px(s.causal_profit_protection_t3.net_pnl)}元`);
       return lines.join("<br>");
     };
     body.innerHTML = data.rows.map(r => `<tr><td>${esc(r.code)}<br>${r.shares} 股</td><td>${esc(r.buy_date)} @ ${px(r.buy_price)}<br>${esc(r.sell_date)} @ ${px(r.sell_price)}</td><td>${px(r.realized_net)} 元</td><td>${px(r.breakeven_estimate)}</td>${r.status === "ledger_review_required" ? '<td colspan="3">成交或公司行动待核</td>' : [0,1,2].map(i => "<td>" + dayCell(r.days[i]) + "</td>").join("")}<td>当日：${esc(r.same_day_after_sell_status === "verified" ? (r.same_day_after_sell_touch || "未观察到") : "待核")}<br>后续：${esc(r.after_sell_touch || (r.status === "complete" ? "未观察到" : "待核"))}${simCell(r) ? "<br><span class='muted' style='font-size:11px'>" + simCell(r) + "</span>" : ""}</td></tr>`).join("");
@@ -2697,16 +2707,25 @@ function bindEvents() {
         const st = d.structure || {};
         const hLines = ["5", "15", "30"].map(h => {
           const item = (d.short_horizon_5_15_30m || {})[h] || {};
-          return item.pred_price != null
-            ? `${h}分：中位 ${f(item.pred_price)}（${f(item.pred_low)}~${f(item.pred_high)}，未校准研究）`
-            : `${h}分：${esc(item.reason || "待真实1m数据")}`;
+          if (item.status === "active_research" && item.pred_price != null) {
+            return `${h}分：中位 <b>${f(item.pred_price)}</b>（${f(item.pred_low)}~${f(item.pred_high)}）· 发出 ${esc(item.generated_at || "--")} · 截止 ${esc(item.data_cutoff_time || "--")} → 目标 ${esc(item.target_time || "--")} · ${esc(item.model_status || "--")} · 可信度 ${esc(item.credibility || "--")}`;
+          }
+          return `${h}分：<span class="muted">失效/不可用</span>（${esc(item.invalidation_reason || item.reason || "待真实1m数据")}）`;
         }).join("<br>");
+        const f3 = d.future_t1_t3_distribution || {};
+        const f3Lines = f3.status === "ok"
+          ? ["T+1", "T+2", "T+3"].map(k => {
+              const x = (f3.horizons || {})[k];
+              return x ? `${k}(${esc(x.target_date || "--")})：中位 ${f(x.p50)}(${x.median_chg_pct >= 0 ? "+" : ""}${x.median_chg_pct}%) · P10~P90 ${f(x.p10)}~${f(x.p90)}` : `${k}：未知`;
+            }).join("<br>") + `<br><span class="muted">样本 ${f3.sample_count} / ESS ${f3.ess} · 截至 ${esc(f3.data_as_of || "--")} · ${esc(f3.note || "")}</span>`
+          : `<span class="muted">未知（${esc(f3.reason || "样本不足")}）</span>`;
         out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">
-          <b>持仓条件风险观察 · ${esc(d.code)}</b>（仅观察，不放宽硬保护）<br>
+          <b>持仓条件风险观察 · ${esc(d.code)}（${d.account_type === "paper" ? "模拟盘" : "实盘"}）</b>（仅观察，不放宽硬保护）<br>
           总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）· 保本 ${f(a.breakeven)} · 最严硬止损 ${f(a.strictest_hard_stop)}<br>
           参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)}<br>
           结构：前5日低 ${f(st.prior_l5)} · 日K黄线MA20 ${f(st.daily_ma20)} · 分时VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>
-          <b>短周期研究区间</b>：<br>${hLines}<br>
+          <b>短周期 5/15/30 分条件观察</b>：<br>${hLines}<br>
+          <b>未来 T+1 / T+2 / T+3 条件价格分布（非当日V0/V1/V2）</b>：<br>${f3Lines}<br>
           <span class="muted" style="font-size:11px">${esc((d.audit_notes || []).join("；"))} ${esc(d.disclaimer || "")}</span>
         </div>`;
       } catch (e) {

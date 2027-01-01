@@ -24,7 +24,27 @@ THRESHOLDS = (0.01, 0.03, 0.05, 0.10)
 MINUTES = tuple(f"{m//60:02d}:{m%60:02d}" for a,b in ((571,690),(781,900)) for m in range(a,b+1))
 MINUTE_SET = set(MINUTES)
 FAMILIES = ("persistence", "momentum_reversion", "kalman_local_trend", "ridge")
+EXTENDED_FAMILIES = ("persistence", "ewma_drift", "momentum_reversion", "kalman_local_trend", "ridge")
 MINUTES_BY_SESSION = (MINUTES[:120], MINUTES[120:])
+
+
+def ewma_drift(closes, horizon, alpha=0.25):
+    """Causal exponentially-weighted log-return drift projection (strictly past prefix only)."""
+    if len(closes) < 16:
+        return None
+    recent = closes[-16:]
+    rets = [math.log(b / a) for a, b in zip(recent, recent[1:])]
+    val = rets[0]
+    for r in rets[1:]:
+        val = alpha * r + (1.0 - alpha) * val
+    damped = sum(0.85 ** i for i in range(horizon)) * val
+    return max(-0.10, min(0.10, damped))
+
+
+def _builtin_family_est(family, seen, horizon):
+    if family == "ewma_drift":
+        return ewma_drift(seen, horizon)
+    return rolling_models.MODELS[family](seen, horizon)
 
 
 def validate_day(rows, day):
@@ -97,35 +117,127 @@ def sample_rows(sessions,horizon):
             for i in range(15,120-horizon,horizon):
                 seen=closes[:i+1]
                 yield (day,code,bars[start+i]["time"],seen[-1],closes[i+horizon],
-                       features(seen), {f: rolling_models.MODELS[f](seen,horizon) for f in FAMILIES if f not in ("ridge","persistence")})
+                       features(seen), {f: _builtin_family_est(f, seen, horizon) for f in EXTENDED_FAMILIES if f not in ("ridge","persistence")})
+
+
+def _solve_gauss_jordan(a, k):
+    for i in range(k):
+        pivot = max(range(i, k), key=lambda j: abs(a[j][i]))
+        a[i], a[pivot] = a[pivot], a[i]
+        scale = a[i][i]
+        if abs(scale) < 1e-12:
+            return None
+        a[i] = [v / scale for v in a[i]]
+        for j in range(k):
+            if j != i:
+                factor = a[j][i]
+                a[j] = [v - factor * w for v, w in zip(a[j], a[i])]
+    return [row[-1] for row in a]
+
+
+class StreamingRidgeAccumulator:
+    """Exact O(K^2) constant-memory online ridge sufficient statistics accumulator."""
+
+    def __init__(self, k=6):
+        self.k = k
+        self.n = 0
+        self.dates = set()
+        self.x_sum = [0.0] * k
+        self.x_sq = [0.0] * k
+        self.y_sum = 0.0
+        self.xtx = [[0.0] * k for _ in range(k)]
+        self.xty = [0.0] * k
+
+    def add(self, day, x_vec, ref_px, target_px):
+        y = math.log(target_px / ref_px)
+        self.n += 1
+        self.dates.add(day)
+        self.y_sum += y
+        k = self.k
+        for i in range(k):
+            xi = x_vec[i]
+            self.x_sum[i] += xi
+            self.x_sq[i] += xi * xi
+            self.xty[i] += xi * y
+            row_i = self.xtx[i]
+            for j in range(i, k):
+                row_i[j] += xi * x_vec[j]
+
+    def solve(self, penalty=10.0):
+        if self.n < 30:
+            return None
+        k = self.k
+        n = float(self.n)
+        means = [self.x_sum[j] / n for j in range(k)]
+        scales = [max(1e-8, math.sqrt(max(0.0, self.x_sq[j] / n - means[j] * means[j]))) for j in range(k)]
+        ymean = self.y_sum / n
+        a = [[0.0] * (k + 1) for _ in range(k)]
+        for i in range(k):
+            for j in range(k):
+                raw_ij = self.xtx[i][j] if j >= i else self.xtx[j][i]
+                cov_ij = (raw_ij - n * means[i] * means[j]) / (scales[i] * scales[j])
+                a[i][j] = cov_ij + (penalty if i == j else 0.0)
+            a[i][k] = (self.xty[i] - n * means[i] * ymean) / scales[i]
+        weights = _solve_gauss_jordan(a, k)
+        if weights is None:
+            return None
+        return (means, scales, ymean, weights)
+
+
+class BoundedQuantileReservoir:
+    """Exact quantile up to max_items; deterministic Vitter reservoir above cap for strict O(M) RAM."""
+
+    def __init__(self, max_items=50000, seed=20261231):
+        self.max_items = max(100, int(max_items))
+        self.total = 0
+        self.items = []
+        self._state = int(seed) & 0xFFFFFFFF
+
+    def _next_u32(self):
+        # Deterministic xorshift32 PRNG (no global random state side effects)
+        x = self._state or 1
+        x ^= (x << 13) & 0xFFFFFFFF
+        x ^= (x >> 17) & 0xFFFFFFFF
+        x ^= (x << 5) & 0xFFFFFFFF
+        self._state = x & 0xFFFFFFFF
+        return self._state
+
+    def add(self, value):
+        self.total += 1
+        if len(self.items) < self.max_items:
+            self.items.append(float(value))
+        else:
+            idx = self._next_u32() % self.total
+            if idx < self.max_items:
+                self.items[idx] = float(value)
+
+    @property
+    def is_exact(self):
+        return self.total <= self.max_items
+
+    def conformal_band(self, coverage):
+        if not self.items:
+            return None
+        arr = sorted(self.items)
+        rank = math.ceil((len(arr) + 1) * coverage)
+        return arr[rank - 1] if rank <= len(arr) else None
+
+    def quantile(self, q):
+        if not self.items:
+            return None
+        arr = sorted(self.items)
+        idx = min(len(arr) - 1, max(0, math.ceil(len(arr) * q) - 1))
+        return round(arr[idx], 6)
 
 
 def fit_ridge(rows, penalty=10.0):
     """Standardization and fixed ridge penalty fitted only on training dates."""
-    n=len(rows)
-    if n < 30:
+    if len(rows) < 30:
         return None
-    x=[r[5] for r in rows]
-    means=[fmean(v[j] for v in x) for j in range(len(x[0]))]
-    scales=[max(1e-8,math.sqrt(fmean((v[j]-means[j])**2 for v in x))) for j in range(len(means))]
-    ys=[math.log(r[4]/r[3]) for r in rows]
-    ymean=fmean(ys)
-    z=[[(v[j]-means[j])/scales[j] for j in range(len(means))] for v in x]
-    k=len(means)
-    a=[[sum(v[i]*v[j] for v in z)+(penalty if i==j else 0) for j in range(k)] +
-       [sum(v[i]*(y-ymean) for v,y in zip(z,ys))] for i in range(k)]
-    for i in range(k):
-        pivot=max(range(i,k),key=lambda j:abs(a[j][i]))
-        a[i],a[pivot]=a[pivot],a[i]
-        scale=a[i][i]
-        if abs(scale)<1e-12:
-            return None
-        a[i]=[v/scale for v in a[i]]
-        for j in range(k):
-            if j!=i:
-                factor=a[j][i]
-                a[j]=[v-factor*w for v,w in zip(a[j],a[i])]
-    return means,scales,ymean,[row[-1] for row in a]
+    acc = StreamingRidgeAccumulator(k=len(rows[0][5]))
+    for r in rows:
+        acc.add(r[0], r[5], r[3], r[4])
+    return acc.solve(penalty=penalty)
 
 
 def predict(row,family,model):
@@ -270,35 +382,159 @@ def study(sessions,rejected=(),*,train_end=None,cal_end=None,include_60m=False):
     return result
 
 
-def stream_partitioned_study(conn, start, end, codes, *, batch_size=25, train_end=None, cal_end=None, include_60m=False):
-    """P1-A #2: Streaming/partitioned reproducible study for large multi-stock / multi-year archives.
+class _StreamingEvalAccumulator:
+    """Bounded-memory per-day scalar evaluator + bounded quantile reservoir (never retains test rows)."""
 
-    Reads fixed code-batches cleanly without hitting the 1200 stock-day single-batch memory cap,
-    enforces identical date splits across all batches, and combines date-grouped forecasts on the exact
-    shared test dates (never averaging mismatched sample sets).
+    def __init__(self, family, coverage, band, max_quantile_samples=50000):
+        self.family = family
+        self.coverage = coverage
+        self.alpha = 1.0 - coverage
+        self.band = band
+        self.samples = 0
+        self.expected = 0
+        # per-day scalar sums: [count, mae, base, sq_err, rel_mae, hit01, hit03, hit05, hit10, hit05p, dir_ok, cov_ok, width, iscore]
+        self.by_day = {}
+        self.abs_errs = BoundedQuantileReservoir(max_items=max_quantile_samples)
+
+    def add(self, day, pred, actual, ref):
+        self.expected += 1
+        if pred is None or self.band is None:
+            return
+        self.samples += 1
+        lo = max(0.01, math.floor(pred * math.exp(-self.band) * 100 + 1e-9) / 100)
+        hi = math.ceil(pred * math.exp(self.band) * 100 - 1e-9) / 100
+        ae = abs(pred - actual)
+        be = abs(ref - actual)
+        self.abs_errs.add(ae)
+        d_pred = 1 if round(pred - ref, 2) > 0.0 else (-1 if round(pred - ref, 2) < 0.0 else 0)
+        d_act = 1 if round(actual - ref, 2) > 0.0 else (-1 if round(actual - ref, 2) < 0.0 else 0)
+        cov_hit = 1.0 if (lo <= actual <= hi) else 0.0
+        w = hi - lo
+        iscore = w + (2.0 / self.alpha) * max(0.0, lo - actual) + (2.0 / self.alpha) * max(0.0, actual - hi)
+        rec = self.by_day.get(day)
+        if rec is None:
+            rec = [0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            self.by_day[day] = rec
+        rec[0] += 1
+        rec[1] += ae
+        rec[2] += be
+        rec[3] += (pred - actual) ** 2
+        rec[4] += 100.0 * ae / max(0.01, ref)
+        rec[5] += 1.0 if ae <= THRESHOLDS[0] + 1e-9 else 0.0
+        rec[6] += 1.0 if ae <= THRESHOLDS[1] + 1e-9 else 0.0
+        rec[7] += 1.0 if ae <= THRESHOLDS[2] + 1e-9 else 0.0
+        rec[8] += 1.0 if ae <= THRESHOLDS[3] + 1e-9 else 0.0
+        rec[9] += 1.0 if ae / max(0.01, ref) <= 0.005 + 1e-12 else 0.0
+        rec[10] += 1.0 if d_pred == d_act else 0.0
+        rec[11] += cov_hit
+        rec[12] += w
+        rec[13] += iscore
+
+    def finalize(self):
+        if self.band is None or self.samples == 0 or self.samples != self.expected or not self.by_day:
+            return None
+        days_vals = list(self.by_day.values())
+        def _dm(idx):
+            return fmean(v[idx] / v[0] for v in days_vals)
+        mae = _dm(1)
+        base = _dm(2)
+        return dict(
+            model=self.family,
+            lifecycle_status="baseline" if self.family == "persistence" else "candidate",
+            samples=self.samples,
+            days=len(self.by_day),
+            mae=mae,
+            baseline_mae=base,
+            skill=None if base <= 1e-12 else 1.0 - mae / base,
+            rmse=math.sqrt(_dm(3)),
+            rel_mae_pct=_dm(4),
+            p50_abs_err=self.abs_errs.quantile(0.50),
+            p90_abs_err=self.abs_errs.quantile(0.90),
+            p95_abs_err=self.abs_errs.quantile(0.95),
+            quantile_exact=self.abs_errs.is_exact,
+            hit_yuan={
+                str(THRESHOLDS[0]): _dm(5),
+                str(THRESHOLDS[1]): _dm(6),
+                str(THRESHOLDS[2]): _dm(7),
+                str(THRESHOLDS[3]): _dm(8),
+            },
+            hit_rel_05pct=_dm(9),
+            direction_accuracy=_dm(10),
+            coverage=_dm(11),
+            width=_dm(12),
+            interval_score=_dm(13),
+            target_coverage=self.coverage,
+            residual_quantile=self.band,
+        )
+
+
+def _load_ckpt(path):
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _save_ckpt(path, data):
+    if not path:
+        return
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def stream_partitioned_study(
+    conn,
+    start,
+    end,
+    codes,
+    *,
+    batch_size=25,
+    train_end=None,
+    cal_end=None,
+    include_60m=False,
+    max_quantile_samples=50000,
+    checkpoint_path=None,
+):
+    """P1-11: Truly bounded-memory streaming/partitioned study with resumable checkpoints.
+
+    NEVER retains full train_rows / cal_rows / test_rows in RAM:
+      - Pass 0: Discover valid dates & compute archive SHA256 (O(dates) RAM).
+      - Pass 1: Stream exact O(K^2) online Ridge sufficient statistics for all horizons simultaneously.
+      - Pass 2: Stream calibration residuals into BoundedQuantileReservoir (O(max_quantile_samples) RAM).
+      - Pass 3: Stream test evaluations into per-day scalar accumulators (O(days) RAM).
+    Supports JSON checkpoint resume across phases for multi-year archive jobs.
     """
     codes_clean = sorted(set(str(c).zfill(6) for c in codes if str(c).strip()))
     if not codes_clean:
         raise ValueError("必须提供至少 1 只股票代码")
     batch_size = max(1, min(25, int(batch_size)))
+    max_quantile_samples = max(200, int(max_quantile_samples))
     horizons = HORIZONS + (60,) if include_60m else HORIZONS
-
-    # Pass 1: discover valid dates across all batches (streaming one code-batch at a time)
-    all_dates: set[str] = set()
-    total_accepted = 0
-    total_rejected = 0
-    accepted_codes: set[str] = set()
-    digest = hashlib.sha256()
+    req_sig = hashlib.sha256(
+        json.dumps([start, end, codes_clean, batch_size, train_end, cal_end, list(horizons), max_quantile_samples]).encode()
+    ).hexdigest()
 
     def _iter_batches():
         for i in range(0, len(codes_clean), batch_size):
             yield codes_clean[i : i + batch_size]
 
-    def _read_batch_unlimited(batch_codes):
-        sql = """SELECT code,trade_date,minute_time,open,high,low,close,complete,source,bar_kind
+    def _read_batch_range(batch_codes, d_start, d_end):
+        sql = (
+            """SELECT code,trade_date,minute_time,open,high,low,close,complete,source,bar_kind
                  FROM minute_bars WHERE bar_kind='minute_ohlc' AND trade_date BETWEEN ? AND ?
-                 AND code IN (""" + ",".join("?" for _ in batch_codes) + ") ORDER BY trade_date,code,minute_time"
-        cur = conn.execute(sql, [start, end, *batch_codes])
+                 AND code IN ("""
+            + ",".join("?" for _ in batch_codes)
+            + ") ORDER BY trade_date,code,minute_time"
+        )
+        cur = conn.execute(sql, [d_start, d_end, *batch_codes])
         val, rej = {}, []
         for key, records in groupby(cur, key=lambda r: (r["trade_date"], r["code"])):
             reg = [dict(r) for r in records if r["minute_time"] in MINUTE_SET]
@@ -309,19 +545,58 @@ def stream_partitioned_study(conn, start, end, codes, *, batch_size=25, train_en
                 val[key] = acc
         return val, rej
 
-    for b_codes in _iter_batches():
-        val, rej = _read_batch_unlimited(b_codes)
-        total_accepted += len(val)
-        total_rejected += len(rej)
-        for (d, c), rows in sorted(val.items()):
-            all_dates.add(d)
-            accepted_codes.add(c)
-            digest.update(json.dumps([d, c, [(r["time"], r["open"], r["high"], r["low"], r["close"]) for r in rows]], separators=(",", ":")).encode())
+    ckpt = _load_ckpt(checkpoint_path)
+    resumed_from = None
+    if ckpt.get("req_sig") != req_sig:
+        ckpt = {"req_sig": req_sig}
+    else:
+        if "phase2_bands" in ckpt:
+            resumed_from = "phase2_bands"
+        elif "phase1_models" in ckpt:
+            resumed_from = "phase1_models"
+        elif "phase0_dates" in ckpt:
+            resumed_from = "phase0_dates"
 
-    dates = sorted(all_dates)
+    # Pass 0: Discover valid dates & archive digest
+    if "phase0_dates" in ckpt:
+        p0 = ckpt["phase0_dates"]
+        dates = p0["dates"]
+        accepted_codes = set(p0["accepted_codes"])
+        total_accepted = p0["total_accepted"]
+        total_rejected = p0["total_rejected"]
+        archive_sha = p0["archive_sha256"]
+    else:
+        all_dates: set[str] = set()
+        total_accepted = 0
+        total_rejected = 0
+        accepted_codes: set[str] = set()
+        digest = hashlib.sha256()
+        for b_codes in _iter_batches():
+            val, rej = _read_batch_range(b_codes, start, end)
+            total_accepted += len(val)
+            total_rejected += len(rej)
+            for (d, c), rows in sorted(val.items()):
+                all_dates.add(d)
+                accepted_codes.add(c)
+                digest.update(json.dumps([d, c, [(r["time"], r["open"], r["high"], r["low"], r["close"]) for r in rows]], separators=(",", ":")).encode())
+        dates = sorted(all_dates)
+        archive_sha = digest.hexdigest()
+        ckpt["phase0_dates"] = {
+            "dates": dates,
+            "accepted_codes": sorted(accepted_codes),
+            "total_accepted": total_accepted,
+            "total_rejected": total_rejected,
+            "archive_sha256": archive_sha,
+        }
+        _save_ckpt(checkpoint_path, ckpt)
+
     out = {
         "protocol": PROTOCOL,
         "streaming_partitioned": True,
+        "bounded_memory": True,
+        "max_quantile_samples": max_quantile_samples,
+        "checkpoint_enabled": bool(checkpoint_path),
+        "resumed_from_phase": resumed_from,
         "batch_size": batch_size,
         "batches": math.ceil(len(codes_clean) / batch_size),
         "research_only": True,
@@ -334,8 +609,8 @@ def stream_partitioned_study(conn, start, end, codes, *, batch_size=25, train_en
         "date_range": [dates[0], dates[-1]] if dates else [],
         "horizons": {},
         "requirements": {"train_days": MIN_TRAIN, "calibration_days": MIN_CAL, "test_days": MIN_TEST},
-        "archive_sha256": digest.hexdigest(),
-        "note": "流式分批复核（同日期分割、同样本基准对齐），仅作研究对照，非自动实盘准入。",
+        "archive_sha256": archive_sha,
+        "note": "真正有界内存流式分批复核（在线充分统计量岭回归+有界分位数水库+按日标量归约，支持断点续传），仅作研究对照。",
     }
     if (train_end is None) != (cal_end is None):
         raise ValueError("训练与校准截止日期必须同时指定")
@@ -353,38 +628,107 @@ def stream_partitioned_study(conn, start, end, codes, *, batch_size=25, train_en
     if len(train_d) < MIN_TRAIN or len(cal_d) < MIN_CAL or len(test_d) < MIN_TEST:
         return out
 
-    # Pass 2: stream feature rows per horizon (only compact tuples retained, raw 240-bar sessions freed per batch!)
-    out["status"] = "retrospective_holdout"
-    for h in horizons:
-        train_rows, cal_rows, test_rows = [], [], []
+    # Pass 1: Online streaming Ridge fit across all horizons simultaneously (O(H*K^2) RAM)
+    if "phase1_models" in ckpt:
+        p1 = ckpt["phase1_models"]
+        models = {int(k): (tuple(v) if v is not None else None) for k, v in p1["models"].items()}
+        train_counts = {int(k): int(v) for k, v in p1["train_counts"].items()}
+        train_day_counts = {int(k): int(v) for k, v in p1["train_day_counts"].items()}
+    else:
+        accs = {h: StreamingRidgeAccumulator(k=6) for h in horizons}
         for b_codes in _iter_batches():
-            val, _ = _read_batch_unlimited(b_codes)
+            val, _ = _read_batch_range(b_codes, train_d[0], train_d[-1])
+            for h in horizons:
+                acc = accs[h]
+                for r in sample_rows(val, h):
+                    if all(v is not None for v in r[6].values()):
+                        acc.add(r[0], r[5], r[3], r[4])
+        models = {h: accs[h].solve() for h in horizons}
+        train_counts = {h: accs[h].n for h in horizons}
+        train_day_counts = {h: len(accs[h].dates) for h in horizons}
+        ckpt["phase1_models"] = {
+            "models": {str(h): (list(m) if m is not None else None) for h, m in models.items()},
+            "train_counts": {str(h): c for h, c in train_counts.items()},
+            "train_day_counts": {str(h): c for h, c in train_day_counts.items()},
+        }
+        _save_ckpt(checkpoint_path, ckpt)
+
+    # Pass 2: Bounded-memory streaming calibration across all horizons & families simultaneously
+    if "phase2_bands" in ckpt:
+        p2 = ckpt["phase2_bands"]
+        bands = {(int(k.split("|")[0]), k.split("|")[1], float(k.split("|")[2])): v for k, v in p2["bands"].items()}
+        cal_counts = {int(k): int(v) for k, v in p2["cal_counts"].items()}
+        cal_day_counts = {int(k): int(v) for k, v in p2["cal_day_counts"].items()}
+    else:
+        cal_res = {(h, f): BoundedQuantileReservoir(max_items=max_quantile_samples) for h in horizons for f in EXTENDED_FAMILIES}
+        cal_counts = {h: 0 for h in horizons}
+        cal_days = {h: set() for h in horizons}
+        for b_codes in _iter_batches():
+            val, _ = _read_batch_range(b_codes, cal_d[0], cal_d[-1])
+            for h in horizons:
+                m = models[h]
+                for r in sample_rows(val, h):
+                    if not all(v is not None for v in r[6].values()):
+                        continue
+                    cal_counts[h] += 1
+                    cal_days[h].add(r[0])
+                    for f in EXTENDED_FAMILIES:
+                        p = predict(r, f, m)
+                        if p is not None:
+                            cal_res[(h, f)].add(abs(math.log(r[4] / p)))
+        bands = {}
+        for h in horizons:
+            for f in EXTENDED_FAMILIES:
+                for cov in (0.8, 0.9):
+                    bands[(h, f, cov)] = cal_res[(h, f)].conformal_band(cov)
+        cal_day_counts = {h: len(cal_days[h]) for h in horizons}
+        ckpt["phase2_bands"] = {
+            "bands": {f"{h}|{f}|{cov}": v for (h, f, cov), v in bands.items()},
+            "cal_counts": {str(h): c for h, c in cal_counts.items()},
+            "cal_day_counts": {str(h): c for h, c in cal_day_counts.items()},
+        }
+        _save_ckpt(checkpoint_path, ckpt)
+
+    # Pass 3: Bounded-memory streaming test evaluation (per-day scalar accumulators only)
+    eval_accs = {
+        (h, f, cov): _StreamingEvalAccumulator(f, cov, bands.get((h, f, cov)), max_quantile_samples=max_quantile_samples)
+        for h in horizons
+        for f in EXTENDED_FAMILIES
+        for cov in (0.8, 0.9)
+    }
+    test_counts = {h: 0 for h in horizons}
+    test_days = {h: set() for h in horizons}
+    for b_codes in _iter_batches():
+        val, _ = _read_batch_range(b_codes, test_d[0], test_d[-1])
+        for h in horizons:
+            m = models[h]
             for r in sample_rows(val, h):
                 if not all(v is not None for v in r[6].values()):
                     continue
-                if r[0] <= train_end:
-                    train_rows.append(r)
-                elif r[0] <= cal_end:
-                    cal_rows.append(r)
-                else:
-                    test_rows.append(r)
-        if any(len({r[0] for r in rs}) < m for rs, m in ((train_rows, MIN_TRAIN), (cal_rows, MIN_CAL), (test_rows, MIN_TEST))):
+                test_counts[h] += 1
+                test_days[h].add(r[0])
+                for f in EXTENDED_FAMILIES:
+                    p = predict(r, f, m)
+                    for cov in (0.8, 0.9):
+                        eval_accs[(h, f, cov)].add(r[0], p, r[4], r[3])
+
+    out["status"] = "retrospective_holdout"
+    for h in horizons:
+        if train_day_counts[h] < MIN_TRAIN or cal_day_counts[h] < MIN_CAL or len(test_days[h]) < MIN_TEST:
             out["horizons"][str(h)] = {"status": "data_insufficient", "results": []}
             continue
-        model = fit_ridge(train_rows)
         metrics = []
-        for f in FAMILIES:
+        for f in EXTENDED_FAMILIES:
             for cov in (0.8, 0.9):
-                band = calibrate(cal_rows, f, model, cov)
-                sc = evaluate(test_rows, f, model, band, cov)
+                sc = eval_accs[(h, f, cov)].finalize()
                 if sc is not None:
                     metrics.append(sc)
         out["horizons"][str(h)] = {
             "status": "research",
             "results": metrics,
-            "train_samples": len(train_rows),
-            "calibration_samples": len(cal_rows),
-            "test_samples": len(test_rows),
+            "train_samples": train_counts[h],
+            "calibration_samples": cal_counts[h],
+            "test_samples": test_counts[h],
         }
     return out
 
@@ -398,8 +742,10 @@ def main():
     parser.add_argument("--train-end")
     parser.add_argument("--cal-end")
     parser.add_argument("--codes",required=True,help="预先固定股票代码，逗号分隔（单批最多25只，加 --streaming 支持分批大样本）")
-    parser.add_argument("--streaming",action="store_true",help="启用流式分批评估以突破 1200 股票日内存上限")
+    parser.add_argument("--streaming",action="store_true",help="启用真正有界内存流式分批评估")
     parser.add_argument("--batch-size",type=int,default=25,help="流式分批每批股票数(1-25)")
+    parser.add_argument("--max-quantile-samples",type=int,default=50000,help="分位数水库上限（控制峰值内存）")
+    parser.add_argument("--checkpoint",type=Path,help="可选断点续传 JSON 路径")
     parser.add_argument("--include-60m",action="store_true",help="包含可选 60 分钟研究周期")
     args=parser.parse_args()
     codes=sorted(set(c.strip() for c in args.codes.split(",") if c.strip()))
@@ -417,7 +763,8 @@ def main():
         conn.execute("PRAGMA query_only=ON")
         if args.streaming:
             result=stream_partitioned_study(conn,args.start,args.end,codes,batch_size=args.batch_size,
-                                            train_end=args.train_end,cal_end=args.cal_end,include_60m=args.include_60m)
+                                            train_end=args.train_end,cal_end=args.cal_end,include_60m=args.include_60m,
+                                            max_quantile_samples=args.max_quantile_samples,checkpoint_path=args.checkpoint)
             rejected=[]
         else:
             sessions,rejected=read_sessions(conn,args.start,args.end,codes)
