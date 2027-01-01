@@ -314,9 +314,14 @@ def ensure_schema(conn=None) -> None:
             event_id TEXT PRIMARY KEY,
             event_date TEXT NOT NULL,
             signal_date TEXT NOT NULL DEFAULT '',
+            horizon TEXT NOT NULL DEFAULT '',
             target_date TEXT NOT NULL DEFAULT '',
             code TEXT NOT NULL,
+            model_name TEXT NOT NULL DEFAULT '',
             outcome TEXT NOT NULL,
+            first_outcome TEXT NOT NULL DEFAULT '',
+            recovered_from_failure INTEGER NOT NULL DEFAULT 0,
+            attempt_count INTEGER NOT NULL DEFAULT 1,
             reason_code TEXT NOT NULL DEFAULT '',
             reason TEXT NOT NULL DEFAULT '',
             new_frozen_count INTEGER NOT NULL DEFAULT 0,
@@ -325,15 +330,32 @@ def ensure_schema(conn=None) -> None:
             late_forecast_count INTEGER NOT NULL DEFAULT 0,
             write_failed_count INTEGER NOT NULL DEFAULT 0,
             protocol_version TEXT NOT NULL DEFAULT '2027-forward-protocol-v1',
+            first_recorded_at TEXT NOT NULL DEFAULT '',
             recorded_at TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS daily_forecast_scheduler_runs (
+            run_id TEXT PRIMARY KEY,
+            run_date TEXT NOT NULL,
+            signal_date TEXT NOT NULL DEFAULT '',
+            target_date TEXT NOT NULL DEFAULT '',
+            protocol_version TEXT NOT NULL DEFAULT '2027-forward-protocol-v1',
+            codes_attempted INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL
         )
         """,
         "CREATE INDEX IF NOT EXISTS idx_dmf_code_status ON daily_model_forecasts(code, verify_status)",
         "CREATE INDEX IF NOT EXISTS idx_dmf_target_status ON daily_model_forecasts(target_date, verify_status)",
         "CREATE INDEX IF NOT EXISTS idx_dmf_horizon_model ON daily_model_forecasts(horizon, model_name, verify_status)",
         "CREATE INDEX IF NOT EXISTS idx_dfe_date_code ON daily_forecast_events(event_date, code, outcome)",
+        "CREATE INDEX IF NOT EXISTS idx_dfsr_date ON daily_forecast_scheduler_runs(run_date, target_date)",
     )
     extra_cols = (
+        ("price_tier", "TEXT NOT NULL DEFAULT ''"),
+        ("vol_bucket", "TEXT NOT NULL DEFAULT ''"),
+        ("market_regime", "TEXT NOT NULL DEFAULT ''"),
+        ("sector", "TEXT NOT NULL DEFAULT ''"),
         ("record_class", "TEXT NOT NULL DEFAULT 'official_forward'"),
         ("forward_eligible", "INTEGER NOT NULL DEFAULT 1"),
         ("audit_status", "TEXT NOT NULL DEFAULT 'clean'"),
@@ -346,7 +368,8 @@ def ensure_schema(conn=None) -> None:
         ("frozen_at", "TEXT NOT NULL DEFAULT ''"),
         ("protocol_version", "TEXT NOT NULL DEFAULT '2027-forward-protocol-v1'"),
         ("model_available_at", "TEXT NOT NULL DEFAULT ''"),
-        ("price_basis", "TEXT NOT NULL DEFAULT 'raw_unadjusted'"),
+        # v1.10.4.4 Item 1: Pre-existing legacy tables upgraded via ALTER TABLE MUST mark old rows 'unknown', NEVER 'raw_unadjusted'!
+        ("price_basis", "TEXT NOT NULL DEFAULT 'unknown'"),
         ("verify_price_basis", "TEXT NOT NULL DEFAULT ''"),
         ("corporate_action_flag", "INTEGER NOT NULL DEFAULT 0"),
         ("fixed_low80", "REAL"),
@@ -357,6 +380,14 @@ def ensure_schema(conn=None) -> None:
         ("fixed_in_90", "INTEGER"),
         ("fixed_interval_score_80", "REAL"),
     )
+    event_extra_cols = (
+        ("horizon", "TEXT NOT NULL DEFAULT ''"),
+        ("model_name", "TEXT NOT NULL DEFAULT ''"),
+        ("first_outcome", "TEXT NOT NULL DEFAULT ''"),
+        ("recovered_from_failure", "INTEGER NOT NULL DEFAULT 0"),
+        ("attempt_count", "INTEGER NOT NULL DEFAULT 1"),
+        ("first_recorded_at", "TEXT NOT NULL DEFAULT ''"),
+    )
 
     def _apply(c):
         for s in stmts:
@@ -365,6 +396,10 @@ def ensure_schema(conn=None) -> None:
         for col_name, col_def in extra_cols:
             if col_name not in existing_cols:
                 c.execute(f"ALTER TABLE daily_model_forecasts ADD COLUMN {col_name} {col_def}")
+        ev_cols = {r[1] for r in c.execute("PRAGMA table_info(daily_forecast_events)")}
+        for col_name, col_def in event_extra_cols:
+            if col_name not in ev_cols:
+                c.execute(f"ALTER TABLE daily_forecast_events ADD COLUMN {col_name} {col_def}")
 
     if conn is not None:
         _apply(conn)
@@ -373,12 +408,78 @@ def ensure_schema(conn=None) -> None:
         _apply(c)
 
 
+_FAILURE_EVENT_OUTCOMES = frozenset({
+    "failed_missing_data", "failed_missing_model", "failed_write_error",
+    "stale_data", "basis_mismatch", "unknown_basis", "demo_rejected",
+    "source_error", "insufficient_data", "model_inactive",
+})
+
+
+def _canonical_event_outcome(outcome: str) -> str:
+    o = str(outcome or "").strip()
+    if o in ("stale_data", "basis_mismatch", "unknown_basis", "demo_rejected", "source_error", "insufficient_data", "failed_missing_data"):
+        return "failed_missing_data"
+    if o in ("model_inactive", "failed_missing_model"):
+        return "failed_missing_model"
+    if o == "failed_write_error":
+        return "failed_write_error"
+    if o in ("frozen", "late_only", "expired_rejected", "reused"):
+        return o
+    return "failed_missing_data"
+
+
+def build_forecast_event_id(
+    code: str,
+    signal_date: str,
+    horizon: str,
+    target_date: str,
+    model_name: str,
+    protocol_version: str = FORWARD_PROTOCOL_VERSION,
+) -> str:
+    """v1.10.4.4 Item 2: Deterministic stable event identity keyed by (protocol, code, signal_date, horizon, target_date, model)."""
+    c6 = db.valid_code(code) if code else ""
+    return f"{protocol_version}|{c6}|{str(signal_date or '')}|{str(horizon or '')}|{str(target_date or '')}|{str(model_name or '')}"
+
+
+def record_scheduler_run(
+    run_date: str,
+    *,
+    signal_date: str = "",
+    target_date: str = "",
+    codes_attempted: int = 0,
+    now_bj: dt.datetime | None = None,
+) -> str:
+    """v1.10.4.4 Item 2: Record each scheduler cycle separately from unique expected forecast events."""
+    ref_now = _bj_now(now_bj)
+    rid = f"run:{run_date}:{ref_now.strftime('%H%M%S')}:{uuid.uuid4().hex[:8]}"
+    tgt = target_date or (ledger.next_day(signal_date) if (signal_date and ledger.trading(signal_date)) else "") or run_date
+    try:
+        with db.get_conn() as c:
+            ensure_schema(c)
+            c.execute(
+                """INSERT OR IGNORE INTO daily_forecast_scheduler_runs (
+                    run_id, run_date, signal_date, target_date, protocol_version, codes_attempted, started_at
+                ) VALUES (?,?,?,?,?,?,?)""",
+                (
+                    rid, str(run_date or ref_now.date().isoformat()), str(signal_date or ""),
+                    str(tgt), FORWARD_PROTOCOL_VERSION, int(codes_attempted),
+                    ref_now.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+            )
+    except Exception as exc:
+        _log_forecast_error("", f"记录调度运行次数失败: {exc}", ref_now)
+    return rid
+
+
 def record_forecast_event(
     code: str,
     outcome: str,
     *,
     signal_date: str = "",
+    horizon: str = "",
     target_date: str = "",
+    model_name: str = "",
+    protocol_version: str = FORWARD_PROTOCOL_VERSION,
     reason_code: str = "",
     reason: str = "",
     new_frozen_count: int = 0,
@@ -388,30 +489,206 @@ def record_forecast_event(
     write_failed_count: int = 0,
     now_bj: dt.datetime | None = None,
 ) -> None:
-    """v1.10.4.3 Item 5: Record expected forecast scheduling event outcome for truthful coverage denominators."""
+    """v1.10.4.4 Item 2: Upsert unique expected forecast event by deterministic identity.
+
+    - Repeated scheduler patrols / read-backs increment `attempt_count` WITHOUT inflating `expected_events`!
+    - A `late_only` or `expired_rejected` event can NEVER be promoted to `frozen` by subsequent read-backs!
+    - A `failed_*` event MAY recover to `frozen` (`recovered_from_failure=1`, preserving `first_outcome`),
+      still counted ONCE in `expected_events` (zero double-counting)!
+    """
     ref_now = _bj_now(now_bj)
+    now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
     c6 = db.valid_code(code) if code else ""
-    ev_date = target_date or (ledger.next_day(signal_date) if (signal_date and ledger.trading(signal_date)) else "") or ref_now.date().isoformat()
-    ev_id = f"{ev_date}:{c6}:{outcome}:{uuid.uuid4().hex[:8]}"
+    sig_d = str(signal_date or "")
+    tgt_d = str(target_date or "") or (ledger.next_day(sig_d) if (sig_d and ledger.trading(sig_d)) else "") or ref_now.date().isoformat()
+    h_str = str(horizon or "")
+    m_str = str(model_name or "")
+    proto = str(protocol_version or FORWARD_PROTOCOL_VERSION)
+    ev_id = build_forecast_event_id(c6, sig_d, h_str, tgt_d, m_str, proto)
+    canon_new = _canonical_event_outcome(outcome)
+    rc_str = str(reason_code or (outcome if outcome != canon_new else ""))
+    rsn_str = str(reason or "")[:240]
+
     try:
         with db.get_conn() as c:
             ensure_schema(c)
+            ex = c.execute(
+                """SELECT outcome, first_outcome, recovered_from_failure, attempt_count,
+                          new_frozen_count, reused_frozen_count, expired_rejected_count,
+                          late_forecast_count, write_failed_count, first_recorded_at
+                   FROM daily_forecast_events WHERE event_id=?""",
+                (ev_id,),
+            ).fetchone()
+            if ex is None:
+                # Never insert a brand-new event purely as ambiguous 'reused': default only official if not late
+                init_out = "frozen" if canon_new == "reused" else canon_new
+                c.execute(
+                    """INSERT INTO daily_forecast_events (
+                        event_id, event_date, signal_date, horizon, target_date, code, model_name,
+                        outcome, first_outcome, recovered_from_failure, attempt_count,
+                        reason_code, reason,
+                        new_frozen_count, reused_frozen_count, expired_rejected_count, late_forecast_count,
+                        write_failed_count, protocol_version, first_recorded_at, recorded_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ev_id, tgt_d, sig_d, h_str, tgt_d, c6, m_str,
+                        init_out, init_out, 0, 1,
+                        rc_str, rsn_str,
+                        int(new_frozen_count), int(reused_frozen_count), int(expired_rejected_count),
+                        int(late_forecast_count), int(write_failed_count),
+                        proto, now_str, now_str,
+                    ),
+                )
+                return
+
+            prev_out = _canonical_event_outcome(str(ex["outcome"] or ""))
+            first_out = str(ex["first_outcome"] or prev_out)
+            recov = int(ex["recovered_from_failure"] or 0)
+            att = int(ex["attempt_count"] or 1) + 1
+
+            # Strict monotonic state transitions:
+            if prev_out == "frozen":
+                next_out = "frozen"
+            elif prev_out == "late_only":
+                # HARD RULE: A late forecast MUST NEVER become officially 'frozen' on subsequent read-back!
+                next_out = "late_only"
+            elif prev_out == "expired_rejected":
+                next_out = "expired_rejected"
+            elif prev_out in _FAILURE_EVENT_OUTCOMES:
+                if canon_new == "frozen":
+                    next_out = "frozen"
+                    recov = 1
+                elif canon_new == "reused":
+                    # Ambiguous read-back never blindly overrides failure unless explicitly 'frozen'
+                    next_out = prev_out
+                elif canon_new in ("late_only", "expired_rejected"):
+                    next_out = canon_new
+                else:
+                    next_out = canon_new
+            else:
+                next_out = prev_out if canon_new == "reused" else canon_new
+
             c.execute(
-                """INSERT OR IGNORE INTO daily_forecast_events (
-                    event_id, event_date, signal_date, target_date, code, outcome, reason_code, reason,
-                    new_frozen_count, reused_frozen_count, expired_rejected_count, late_forecast_count,
-                    write_failed_count, protocol_version, recorded_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                """UPDATE daily_forecast_events
+                   SET outcome=?, first_outcome=?, recovered_from_failure=?, attempt_count=?,
+                       reason_code=CASE WHEN ?!='' THEN ? ELSE reason_code END,
+                       reason=CASE WHEN ?!='' THEN ? ELSE reason END,
+                       new_frozen_count=MAX(new_frozen_count, ?),
+                       reused_frozen_count=reused_frozen_count + ?,
+                       expired_rejected_count=MAX(expired_rejected_count, ?),
+                       late_forecast_count=MAX(late_forecast_count, ?),
+                       write_failed_count=MAX(write_failed_count, ?),
+                       recorded_at=?
+                   WHERE event_id=?""",
                 (
-                    ev_id, ev_date, str(signal_date or ""), str(target_date or ev_date), c6,
-                    str(outcome), str(reason_code or ""), str(reason or "")[:240],
-                    int(new_frozen_count), int(reused_frozen_count), int(expired_rejected_count),
-                    int(late_forecast_count), int(write_failed_count),
-                    FORWARD_PROTOCOL_VERSION, ref_now.strftime("%Y-%m-%d %H:%M:%S"),
+                    next_out, first_out, recov, att,
+                    rc_str, rc_str, rsn_str, rsn_str,
+                    int(new_frozen_count), int(reused_frozen_count),
+                    int(expired_rejected_count), int(late_forecast_count),
+                    int(write_failed_count), now_str, ev_id,
                 ),
             )
     except Exception as exc:
         _log_forecast_error(c6, f"记录预测事件统计失败: {exc}", ref_now)
+
+
+def record_stock_forecast_events(
+    code: str,
+    *,
+    signal_date: str = "",
+    dm_res: dict[str, Any] | None = None,
+    failure_outcome: str | None = None,
+    reason_code: str = "",
+    reason: str = "",
+    expected_models: list[str] | None = None,
+    now_bj: dt.datetime | None = None,
+) -> int:
+    """v1.10.4.4 Item 2: Record deduplicated per-(code, signal_date, horizon, target_date, model, protocol) events."""
+    ref_now = _bj_now(now_bj)
+    sig_d = str((dm_res or {}).get("signal_date") or signal_date or expected_latest_completed_trading_day(ref_now))
+    if not expected_models:
+        if dm_res and dm_res.get("per_model_status"):
+            expected_models = [k for k, v in dm_res["per_model_status"].items() if isinstance(v, dict) and v.get("active")]
+        if not expected_models:
+            bs = get_bundle_status()
+            expected_models = list(bs.get("active_models") or ["naive_persistence", "ridge"])
+    horizons_spec = ("T+1_open", "T+1_close", "T+2_close", "T+3_close")
+    recorded = 0
+
+    if failure_outcome is not None or (dm_res is not None and not dm_res.get("ok")):
+        rc_val = reason_code or str((dm_res or {}).get("reason_code") or failure_outcome or "")
+        rsn_val = reason or str((dm_res or {}).get("reason") or "; ".join((dm_res or {}).get("runtime_errors") or []))
+        if failure_outcome is not None:
+            out_val = failure_outcome
+        elif int((dm_res or {}).get("write_failed_count", 0)) > 0:
+            out_val = "failed_write_error"
+        elif rc_val == "model_inactive":
+            out_val = "failed_missing_model"
+        else:
+            out_val = "failed_missing_data"
+        for h_key in horizons_spec:
+            tgt_d, _ = _expected_horizon_target(sig_d, h_key)
+            if not tgt_d:
+                continue
+            for m_name in expected_models:
+                record_forecast_event(
+                    code, out_val,
+                    signal_date=sig_d, horizon=h_key, target_date=tgt_d, model_name=m_name,
+                    reason_code=rc_val, reason=rsn_val,
+                    write_failed_count=1 if out_val == "failed_write_error" else 0,
+                    now_bj=ref_now,
+                )
+                recorded += 1
+        return recorded
+
+    if not dm_res:
+        return 0
+
+    hz_map = dm_res.get("horizons") or {}
+    for h_key in horizons_spec:
+        h_obj = hz_map.get(h_key) or {}
+        tgt_d = str(h_obj.get("target_date") or "")
+        if not tgt_d:
+            tgt_d, _ = _expected_horizon_target(sig_d, h_key)
+            tgt_d = tgt_d or ""
+        if not tgt_d:
+            continue
+        models_map = h_obj.get("models") or {}
+        all_models = list(dict.fromkeys([*expected_models, *models_map.keys()]))
+        for m_name in all_models:
+            m_info = models_map.get(m_name)
+            if isinstance(m_info, dict):
+                rc_m = str(m_info.get("record_class") or "official_forward")
+                fwd_m = bool(m_info.get("forward_eligible", True))
+                from_db = bool(m_info.get("frozen_from_db", False))
+                # Determine TRUE event outcome from the frozen/generated record's actual class (NEVER promote late on read-back!)
+                if rc_m == "official_forward" and fwd_m:
+                    ev_out = "frozen"
+                elif rc_m == "late_forecast":
+                    ev_out = "late_only"
+                else:
+                    ev_out = "expired_rejected"
+                record_forecast_event(
+                    code, ev_out,
+                    signal_date=sig_d, horizon=h_key, target_date=tgt_d, model_name=m_name,
+                    reason_code=rc_m, reason=str(m_info.get("audit_reason") or ""),
+                    new_frozen_count=0 if from_db else (1 if ev_out == "frozen" else 0),
+                    reused_frozen_count=1 if from_db else 0,
+                    late_forecast_count=1 if ev_out == "late_only" else 0,
+                    now_bj=ref_now,
+                )
+            else:
+                h_rc = str(h_obj.get("record_class") or "expired_target")
+                ev_out = "expired_rejected" if h_rc in ("expired_target", "invalid_clock", "pre_freeze_unconfirmed", "pre_model_available") else "failed_missing_model"
+                record_forecast_event(
+                    code, ev_out,
+                    signal_date=sig_d, horizon=h_key, target_date=tgt_d, model_name=m_name,
+                    reason_code=h_rc, reason="; ".join(h_obj.get("rejected_models") or [])[:200],
+                    expired_rejected_count=1 if ev_out == "expired_rejected" else 0,
+                    now_bj=ref_now,
+                )
+            recorded += 1
+    return recorded
 
 
 def _row_effective_freeze_ts(r: dict | Any) -> str:
@@ -423,22 +700,36 @@ def _row_effective_freeze_ts(r: dict | Any) -> str:
     return f or g
 
 
+def _is_basis_unverified(r: dict | Any) -> tuple[bool, str]:
+    """v1.10.4.4 Item 1: Check whether a historical prediction's price_basis / verify_price_basis is unverified."""
+    keys = r.keys() if hasattr(r, "keys") else ()
+    pb = str(r["price_basis"] or "").strip().lower() if "price_basis" in keys else ""
+    vpb = str(r["verify_price_basis"] or "").strip().lower() if "verify_price_basis" in keys else ""
+    if pb != "raw_unadjusted":
+        return True, f"历史预测输入价格口径无法证实(price_basis={pb or 'empty'})，标注待审计并排除严格前向成绩"
+    if vpb and vpb != "raw_unadjusted":
+        return True, f"历史预测核验价格口径非原始未复权(verify_price_basis={vpb})，标注待审计并排除严格前向成绩"
+    return False, ""
+
+
 def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) -> dict[str, int]:
-    """P0-1.7 / v1.10.4.3 Item 1: Non-destructively audit pre-existing rows in `daily_model_forecasts`
+    """P0-1.7 / v1.10.4.3 / v1.10.4.4 Item 1: Non-destructively audit pre-existing rows in `daily_model_forecasts`
     into `daily_forecast_audit`. NEVER deletes or mutates original prediction numbers/timestamps!
+    Marks both time-inadmissible rows AND rows whose price_basis cannot be verified as raw_unadjusted.
     """
     ts = _bj_now(now_bj).strftime("%Y-%m-%d %H:%M:%S")
     flagged = 0
+    basis_flagged = 0
 
     def _run(c):
-        nonlocal flagged
+        nonlocal flagged, basis_flagged
         if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_model_forecasts'").fetchone():
             return
         ensure_schema(c)
         rows = c.execute(
             """SELECT f.prediction_id, f.data_source_date, f.generated_at, f.frozen_at,
                       f.info_cutoff, f.horizon, f.target_date, f.target_time,
-                      f.record_class, f.model_available_at
+                      f.record_class, f.model_available_at, f.price_basis, f.verify_price_basis
                FROM daily_model_forecasts f
                LEFT JOIN daily_forecast_audit a ON a.prediction_id = f.prediction_id
                WHERE a.prediction_id IS NULL"""
@@ -458,6 +749,11 @@ def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) ->
             )
             if not elig:
                 to_audit.append((r["prediction_id"], f"excluded_{rc}", reason, ts))
+                continue
+            unver_b, b_reason = _is_basis_unverified(r)
+            if unver_b:
+                to_audit.append((r["prediction_id"], "pending_audit_unverified_basis", b_reason, ts))
+                basis_flagged += 1
         if to_audit:
             c.executemany(
                 "INSERT OR IGNORE INTO daily_forecast_audit(prediction_id, audit_status, reason, audited_at) VALUES (?,?,?,?)",
@@ -470,7 +766,7 @@ def audit_existing_forecasts(conn=None, *, now_bj: dt.datetime | None = None) ->
     else:
         with db.get_conn() as c:
             _run(c)
-    return {"newly_audited": flagged}
+    return {"newly_audited": flagged, "basis_pending_audit": basis_flagged}
 
 
 def _pkg_version(name: str) -> str | None:
@@ -1198,15 +1494,16 @@ def predict_parallel_t1_t3(
             "write_failed_count": 0,
         }
 
-    # Item 2: Strict raw price-basis guard on prediction inputs
+    # Item 2 / v1.10.4.4 Item 1: Strict raw price-basis guard on prediction inputs (reject qfq/hfq/mixed AND explicit unknown!)
     default_basis = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_RAW)
     input_basis = _md.infer_bars_price_basis(stock_bars, default=default_basis)
-    if input_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis"):
+    if input_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis", _md.PRICE_BASIS_UNKNOWN):
+        rc_b = "unknown_price_basis" if input_basis == _md.PRICE_BASIS_UNKNOWN else "basis_mismatch"
         return {
             "ok": False,
             "code": c6,
-            "reason_code": "basis_mismatch",
-            "reason": f"输入日线价格口径为 {input_basis}，日线预测仅允许原始未复权({_md.PRICE_BASIS_RAW})口径",
+            "reason_code": rc_b,
+            "reason": f"输入日线价格口径为 {input_basis}，日线预测仅允许经确认的原始未复权({_md.PRICE_BASIS_RAW})口径",
             "price_basis": input_basis,
             "bundle_status": get_bundle_status(model_dir),
             "horizons": {},
@@ -1863,10 +2160,10 @@ def verify_matured_predictions(
     c6 = db.valid_code(code)
     now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Item 2: Check price basis of verification bars BEFORE verifying!
+    # Item 2 / v1.10.4.4 Item 1: Check price basis of verification bars BEFORE verifying (reject qfq/hfq/mixed/unknown!)
     default_vb = _md.normalize_price_basis(price_basis, default=_md.PRICE_BASIS_RAW)
     verify_basis = _md.infer_bars_price_basis(stock_bars, default=default_vb)
-    if verify_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis"):
+    if verify_basis in (_md.PRICE_BASIS_QFQ, _md.PRICE_BASIS_HFQ, "mixed_basis", _md.PRICE_BASIS_UNKNOWN):
         rejected_n = 0
         with db.get_conn() as c:
             ensure_schema(c)
@@ -2171,23 +2468,35 @@ def get_daily_model_leaderboard(
         "cohort": norm_cohort,
         "window_days": window_days,
         "window_date_range": [],
+        "scheduler_run_count": 0,
+        "total_attempt_count": 0,
         "expected_events": 0,
         "frozen_events": 0,
+        "late_events": 0,
+        "expired_rejected_events": 0,
         "failed_missing_data": 0,
         "failed_missing_model": 0,
         "failed_write_error": 0,
+        "recovered_from_failure_events": 0,
         "matured_verifiable": 0,
         "verified_success": 0,
         "suspended_count": 0,
         "corporate_action_count": 0,
         "missing_data_retry_count": 0,
         "excluded_late_or_backfill": 0,
+        "pending_audit_unverified_basis_count": 0,
+        "actual_forecast_coverage_pct": None,
         "freeze_rate_pct": None,
         "verification_coverage_pct": None,
     }
     empty_cohorts = {
         "forward_2027": {"label": "2027正式前向研究", "frozen_n": 0, "verified_n": 0, "pending_n": 0, "missing_retry_n": 0, "suspended_n": 0, "excluded_n": 0, "distinct_days": 0},
         "historical_2026": {"label": "2026历史复核", "frozen_n": 0, "verified_n": 0, "pending_n": 0, "missing_retry_n": 0, "suspended_n": 0, "excluded_n": 0, "distinct_days": 0},
+    }
+    empty_excl = {
+        "late_forecast": 0, "research_backfill": 0, "expired_target": 0,
+        "pre_freeze_unconfirmed": 0, "pre_model_available": 0,
+        "pending_audit_unverified_basis": 0, "invalid_clock": 0, "audited_table": 0,
     }
 
     with db.get_conn() as c:
@@ -2199,7 +2508,7 @@ def get_daily_model_leaderboard(
                 "cohorts_summary": empty_cohorts,
                 "coverage_summary": empty_cov,
                 "rows": [],
-                "excluded_counts": {"late_forecast": 0, "research_backfill": 0, "expired_target": 0, "pre_freeze_unconfirmed": 0, "pre_model_available": 0, "invalid_clock": 0, "audited_table": 0},
+                "excluded_counts": dict(empty_excl),
                 "window_days": window_days,
                 "supported_windows": [5, 10, 20, 30, 60, None],
                 "counts": counts,
@@ -2208,13 +2517,15 @@ def get_daily_model_leaderboard(
                 "dependency_check": dep_check,
             }
         has_audit_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_forecast_audit'").fetchone())
-        audited_ids = (
-            {r[0] for r in c.execute("SELECT prediction_id FROM daily_forecast_audit").fetchall()}
+        audited_map = (
+            {r[0]: str(r[1] or "audited_table") for r in c.execute("SELECT prediction_id, audit_status FROM daily_forecast_audit").fetchall()}
             if has_audit_tbl
-            else set()
+            else {}
         )
         has_events_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_forecast_events'").fetchone())
         event_rows = [dict(r) for r in c.execute("SELECT * FROM daily_forecast_events").fetchall()] if has_events_tbl else []
+        has_runs_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily_forecast_scheduler_runs'").fetchone())
+        run_rows = [dict(r) for r in c.execute("SELECT * FROM daily_forecast_scheduler_runs").fetchall()] if has_runs_tbl else []
         where = []
         params: list[Any] = []
         if horizon:
@@ -2238,20 +2549,25 @@ def get_daily_model_leaderboard(
         excl_reason = ""
         if int(r.get("forward_eligible", 1) or 0) != 1 or rc_saved != "official_forward":
             excl_reason = rc_saved
-        elif r["prediction_id"] in audited_ids:
-            excl_reason = "audited_table"
+        elif r["prediction_id"] in audited_map:
+            ast = audited_map[r["prediction_id"]]
+            excl_reason = "pending_audit_unverified_basis" if ast == "pending_audit_unverified_basis" else "audited_table"
         else:
-            eff_ts = _row_effective_freeze_ts(r)
-            rc_chk, elig_chk, _ = classify_forecast_timeliness(
-                str(r.get("data_source_date") or ""), eff_ts,
-                str(r.get("target_date") or ""), str(r.get("target_time") or "15:00"),
-                run_mode="live",
-                horizon=str(r.get("horizon") or "") or None,
-                info_cutoff=str(r.get("info_cutoff") or "") or None,
-                model_available_at=str(r.get("model_available_at") or "") or None,
-            )
-            if not elig_chk:
-                excl_reason = rc_chk
+            unver_b, _ = _is_basis_unverified(r)
+            if unver_b:
+                excl_reason = "pending_audit_unverified_basis"
+            else:
+                eff_ts = _row_effective_freeze_ts(r)
+                rc_chk, elig_chk, _ = classify_forecast_timeliness(
+                    str(r.get("data_source_date") or ""), eff_ts,
+                    str(r.get("target_date") or ""), str(r.get("target_time") or "15:00"),
+                    run_mode="live",
+                    horizon=str(r.get("horizon") or "") or None,
+                    info_cutoff=str(r.get("info_cutoff") or "") or None,
+                    model_available_at=str(r.get("model_available_at") or "") or None,
+                )
+                if not elig_chk:
+                    excl_reason = rc_chk
         is_elig = not bool(excl_reason)
         classified_rows.append((r, is_elig, excl_reason))
 
@@ -2281,7 +2597,12 @@ def get_daily_model_leaderboard(
     ]
     cohort_events = [
         ev for ev in event_rows
-        if norm_cohort == "all" or _row_cohort(str(ev.get("target_date") or ev.get("event_date") or "")) == norm_cohort
+        if (norm_cohort == "all" or _row_cohort(str(ev.get("target_date") or ev.get("event_date") or "")) == norm_cohort)
+        and (not horizon or not ev.get("horizon") or ev.get("horizon") == horizon)
+    ]
+    cohort_runs = [
+        rr for rr in run_rows
+        if norm_cohort == "all" or _row_cohort(str(rr.get("target_date") or rr.get("run_date") or "")) == norm_cohort
     ]
 
     eligible_rows = [r for (r, is_elig, _) in cohort_items if is_elig]
@@ -2290,12 +2611,11 @@ def get_daily_model_leaderboard(
     # Exact shared date window applied to BOTH numerator AND denominator (Item 5!)
     matured_dates = sorted({r["target_date"] for r in eligible_rows if r["verify_status"] != "pending"})
     all_cohort_dates = matured_dates if matured_dates else sorted({r["target_date"] for r in eligible_rows})
+    if not all_cohort_dates and cohort_events:
+        all_cohort_dates = sorted({str(ev.get("target_date") or ev.get("event_date") or "") for ev in cohort_events if (ev.get("target_date") or ev.get("event_date"))})
     allowed_dates = set(all_cohort_dates[-int(window_days):]) if (window_days and int(window_days) > 0 and all_cohort_dates) else None
 
-    excluded_counts = {
-        "late_forecast": 0, "research_backfill": 0, "expired_target": 0,
-        "pre_freeze_unconfirmed": 0, "pre_model_available": 0, "invalid_clock": 0, "audited_table": 0,
-    }
+    excluded_counts = dict(empty_excl)
     for r, reason in excluded_rows:
         if allowed_dates is not None and r["target_date"] not in allowed_dates:
             continue
@@ -2303,13 +2623,50 @@ def get_daily_model_leaderboard(
         excluded_counts[k_ex] += 1
 
     win_eligible = [r for r in eligible_rows if (allowed_dates is None or r["target_date"] in allowed_dates)]
-    win_events = [
+    win_events_raw = [
         ev for ev in cohort_events
         if allowed_dates is None or str(ev.get("target_date") or ev.get("event_date") or "") in allowed_dates
     ]
+    win_runs = [
+        rr for rr in cohort_runs
+        if allowed_dates is None or str(rr.get("target_date") or rr.get("run_date") or "") in allowed_dates
+    ]
 
-    # Compute exact window-matched coverage_summary (all 7 required metrics!)
-    win_frozen_n = len(win_eligible)
+    # v1.10.4.4 Item 2: Deduplicate events strictly by stable (protocol, code, signal_date, horizon, target_date, model_name)!
+    dedup_events: dict[tuple[str, str, str, str, str, str], dict] = {}
+    total_attempts = 0
+    for ev in win_events_raw:
+        k_ev = (
+            str(ev.get("protocol_version") or FORWARD_PROTOCOL_VERSION),
+            str(ev.get("code") or ""),
+            str(ev.get("signal_date") or ""),
+            str(ev.get("horizon") or ""),
+            str(ev.get("target_date") or ev.get("event_date") or ""),
+            str(ev.get("model_name") or ""),
+        )
+        att_i = max(1, int(ev.get("attempt_count") or 1))
+        total_attempts += att_i
+        out_i = _canonical_event_outcome(str(ev.get("outcome") or ""))
+        if k_ev not in dedup_events:
+            dedup_events[k_ev] = {
+                "outcome": "frozen" if out_i == "reused" else out_i,
+                "recovered": int(ev.get("recovered_from_failure") or 0),
+                "write_failed_count": int(ev.get("write_failed_count") or 0),
+            }
+        else:
+            prev = dedup_events[k_ev]
+            p_out = prev["outcome"]
+            if p_out in ("frozen", "late_only", "expired_rejected"):
+                # Never promote late_only or expired_rejected on read-back!
+                pass
+            elif p_out in _FAILURE_EVENT_OUTCOMES:
+                if out_i == "frozen":
+                    prev["outcome"] = "frozen"
+                    prev["recovered"] = 1
+                elif out_i in ("late_only", "expired_rejected"):
+                    prev["outcome"] = out_i
+
+    # Compute exact window-matched coverage_summary (all metrics deduplicated!)
     win_verified_n = sum(1 for r in win_eligible if r["verify_status"] == "verified")
     win_susp_n = sum(1 for r in win_eligible if r["verify_status"] == "unobservable_suspended")
     win_corp_n = sum(1 for r in win_eligible if r["verify_status"] == "unobservable_corporate_action")
@@ -2317,35 +2674,47 @@ def get_daily_model_leaderboard(
     win_matured_verifiable = win_verified_n + win_retry_n
     win_excl_total = sum(excluded_counts.values())
 
-    ev_failed_data = sum(1 for ev in win_events if ev.get("outcome") in ("failed_missing_data", "stale_data", "basis_mismatch", "demo_rejected", "source_error"))
-    ev_failed_model = sum(1 for ev in win_events if ev.get("outcome") in ("failed_missing_model", "model_inactive"))
-    ev_failed_write = sum(1 for ev in win_events if ev.get("outcome") == "failed_write_error" or int(ev.get("write_failed_count") or 0) > 0)
-    ev_frozen_events = sum(1 for ev in win_events if ev.get("outcome") in ("frozen", "reused"))
-    if win_events:
-        expected_ev = len(win_events)
+    uniq_ev_vals = list(dedup_events.values())
+    ev_failed_data = sum(1 for ev in uniq_ev_vals if ev["outcome"] == "failed_missing_data")
+    ev_failed_model = sum(1 for ev in uniq_ev_vals if ev["outcome"] == "failed_missing_model")
+    ev_failed_write = sum(1 for ev in uniq_ev_vals if ev["outcome"] == "failed_write_error")
+    ev_frozen_events = sum(1 for ev in uniq_ev_vals if ev["outcome"] == "frozen")
+    ev_late_events = sum(1 for ev in uniq_ev_vals if ev["outcome"] == "late_only")
+    ev_expired_events = sum(1 for ev in uniq_ev_vals if ev["outcome"] == "expired_rejected")
+    ev_recovered = sum(1 for ev in uniq_ev_vals if ev["recovered"] == 1)
+
+    if uniq_ev_vals:
+        expected_ev = len(uniq_ev_vals)
         frozen_ev = ev_frozen_events
     else:
-        # When no scheduler event rows exist (e.g. direct unit-test DB inserts), count distinct forecast events
-        distinct_ev_keys = {(r["code"], r["info_cutoff"], r["target_date"]) for r in win_eligible}
+        distinct_ev_keys = {(r["code"], r["info_cutoff"], r["horizon"], r["target_date"], r["model_name"]) for r in win_eligible}
         frozen_ev = len(distinct_ev_keys)
         expected_ev = frozen_ev + ev_failed_data + ev_failed_model + ev_failed_write
 
+    actual_cov_pct = round(100.0 * frozen_ev / expected_ev, 2) if expected_ev > 0 else None
     coverage_summary = {
         "cohort": norm_cohort,
         "window_days": window_days,
         "window_date_range": ([min(allowed_dates), max(allowed_dates)] if allowed_dates else ([all_cohort_dates[0], all_cohort_dates[-1]] if all_cohort_dates else [])),
+        "scheduler_run_count": len(win_runs),
+        "total_attempt_count": total_attempts,
         "expected_events": expected_ev,
         "frozen_events": frozen_ev,
+        "late_events": ev_late_events,
+        "expired_rejected_events": ev_expired_events,
         "failed_missing_data": ev_failed_data,
         "failed_missing_model": ev_failed_model,
         "failed_write_error": ev_failed_write,
+        "recovered_from_failure_events": ev_recovered,
         "matured_verifiable": win_matured_verifiable,
         "verified_success": win_verified_n,
         "suspended_count": win_susp_n,
         "corporate_action_count": win_corp_n,
         "missing_data_retry_count": win_retry_n,
         "excluded_late_or_backfill": win_excl_total,
-        "freeze_rate_pct": round(100.0 * frozen_ev / expected_ev, 2) if expected_ev > 0 else None,
+        "pending_audit_unverified_basis_count": excluded_counts["pending_audit_unverified_basis"],
+        "actual_forecast_coverage_pct": actual_cov_pct,
+        "freeze_rate_pct": actual_cov_pct,
         "verification_coverage_pct": round(100.0 * win_verified_n / win_matured_verifiable, 2) if win_matured_verifiable > 0 else None,
     }
 
