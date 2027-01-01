@@ -541,6 +541,54 @@ def delivery_results(alert_id):
         return dict(c.execute("SELECT channel,outcome FROM alert_delivery WHERE alert_id=?", (alert_id,)).fetchall())
 
 
+def enqueue_external_alert(
+    alert_id: int | None,
+    title: str,
+    msg: str,
+    *,
+    sig_id: str | None = None,
+    is_red: bool = False,
+) -> dict:
+    """Non-blocking external notification enqueue across enabled DingTalk/Feishu/Email pools.
+    Never blocks holding risk patrol or full-market scanner even when webhooks time out.
+    """
+    chs = _enabled_external_channels()
+    if not chs:
+        return {"ok": False, "outcome": "local_only", "channels": [], "queued": False}
+    queued_chs = []
+    for ch in chs:
+        if alert_id is not None:
+            if _enqueue(alert_id, ch, title, msg):
+                queued_chs.append(ch)
+        else:
+            if _SLOTS[ch].acquire(False):
+                def _run_one(_c=ch):
+                    try:
+                        res = dispatch_external_notification(title, msg, return_detail=True, only_channel=_c)
+                        det = next((d for d in (res.get("details") or []) if d.get("channel") == _c), {}) if isinstance(res, dict) else {}
+                        if det.get("outcome") == "unknown" or (isinstance(res, dict) and res.get("has_unknown")):
+                            out = "unknown"
+                        elif det.get("ok") or (isinstance(res, dict) and _c in _normalize_channel_list(res.get("channels"))):
+                            out = "platform_accepted"
+                        else:
+                            out = "failed"
+                        event(_c, {"platform_accepted": "PLATFORM_ACCEPTED", "failed": "DELIVERY_FAILED"}.get(out, "DELIVERY_UNKNOWN"))
+                        if sig_id:
+                            try:
+                                if out == "platform_accepted":
+                                    update_opportunity_delivery(sig_id, status="countertrend_sent" if is_red else "pattern_obs_sent", delivery_status="platform_accepted")
+                                elif out == "unknown":
+                                    update_opportunity_delivery(sig_id, status="countertrend_unknown" if is_red else "unknown", delivery_status="unknown")
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        event(_c, "DELIVERY_FAILED", correlation=str(exc)[:120])
+                    finally:
+                        _SLOTS[_c].release()
+                _POOLS[ch].submit(_run_one)
+                queued_chs.append(ch)
+    return {"ok": bool(queued_chs), "outcome": "queued" if queued_chs else "busy_skipped", "channels": queued_chs, "queued": bool(queued_chs)}
+
 
 def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = None) -> dict:
     """v1.6.2 严格风控盘中巡检引擎（执行 03 / 04 / 10 / Q5 / Q6 / 4-A）：
@@ -1164,25 +1212,47 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
                 msg = f"价格接近：{name}({c})接近计划买价 {buy_plan:.2f} 元（阈值≤{near_pct*100:.1f}%），现价 {price:.2f} 元。{red_note}"
                 _emit(c, name, entity, "buy_near", f"{buy_plan:.2f}", "buy_near", f"{red_tag}接近计划买价", msg, price)
 
-            # P0-1: Wire persistent 6-stage V1 5d-low research signal chain for research-tagged star items (never replaces official V1!)
-            if w.get("strategy_id") == "v1_5d_low_research" or (settings.get("schedule") or {}).get("v1_research_signal_watch"):
+        # C. P0-4 (v1.10.4): Independent V1 5-day-low research watchlist state machine!
+        # Runs in its OWN loop over focus_items so legacy buy_plan<=0 / old void / high_open / morning_guard /
+        # after_buy_cutoff / old dedup `continue` statements can NEVER prematurely silence research observations.
+        # Still enforces its own quote freshness, non-demo daily history, lunch-break guard, and async non-blocking push.
+        is_lunch_now = (11 * 60 + 30) < mins_now < (13 * 60)
+        if not is_lunch_now and mkt.get("level") != "unconfirmed":
+            v1r_watch_all = bool((settings.get("schedule") or {}).get("v1_research_signal_watch", False))
+            for w in focus_items:
+                if not (w.get("strategy_id") == "v1_5d_low_research" or v1r_watch_all):
+                    continue
+                c = w["code"]
+                name = w["name"]
+                q = quotes.get(c)
+                q_ok, _ = is_quote_fresh_for_live(q, now_bj=now_dt, require_afternoon_fresh=True)
+                if not q_ok:
+                    continue
                 try:
                     from . import minute_archive as _ma, v1_research_chain as _v1r
                     d_bars = local_holding_bars(c)
-                    if d_bars and len(d_bars) >= 23:
-                        _m1 = _ma.get_bars(c, today_str)
-                        _v1r.process_and_dispatch_v1_research_signal(
-                            c, name, d_bars, _m1, q,
-                            source="watchlist",
-                            market_level=str(mkt.get("level") or "unknown"),
-                            market_light=str(mkt.get("light") or ""),
-                            hard_stop=hard_stop or None,
-                            target_price=float(w.get("target_price") or 0) or None,
-                            now_bj=now_dt,
-                            dispatch_fn=dispatch_external_notification,
-                        )
-                except Exception:
-                    pass
+                    if not d_bars or len(d_bars) < 23:
+                        continue
+                    _m1 = _ma.get_bars(c, today_str)
+                    r_star = _v1r.process_and_dispatch_v1_research_signal(
+                        c, name, d_bars, _m1, q,
+                        source="watchlist",
+                        market_level=str(mkt.get("level") or "unknown"),
+                        market_light=str(mkt.get("light") or ""),
+                        hard_stop=float(w.get("hard_stop_price") or 0) or None,
+                        target_price=float(w.get("target_price") or 0) or None,
+                        now_bj=now_dt,
+                        dispatch_fn=None,  # Async per-channel pool -> NEVER blocks holding patrol!
+                    )
+                    if r_star.get("dispatched"):
+                        new_alerts.append({
+                            "code": c, "name": name,
+                            "title": r_star.get("title", ""),
+                            "message": r_star.get("message", ""),
+                            "strategy_id": _v1r.V1_5D_RESEARCH_ID,
+                        })
+                except Exception as exc:
+                    event("star", "FAILED", c, at=now_dt, correlation=f"{type(exc).__name__}: {exc}"[:120])
 
         if state_dirty:
             _save_delivery_state(today_str)

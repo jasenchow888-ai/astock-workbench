@@ -457,7 +457,7 @@ function renderDiscoveryStatusBar(disc) {
   if (modeBadge) {
     modeBadge.style.cursor = "";
     modeBadge.onclick = null;
-    const labels = {paused:"监控已暂停",error:"自动扫描异常",idle_closed:"休市待机",healthy:"监控可达池中",starting:"等待首次自动扫描",degraded:"扫描降级"};
+    const labels = {paused:"监控已暂停",error:"自动扫描异常",idle_closed:"休市待机",idle_lunch:"午间休市",healthy:"监控可达池中",starting:"等待首次自动扫描",degraded:"扫描降级"};
     modeBadge.className = "badge badge-" + (autoHealth==="healthy" ? "green" : autoHealth==="error" ? "red" : ["degraded","starting"].includes(autoHealth) ? "yellow" : "gray");
     modeBadge.textContent = (labels[autoHealth] || "状态待核") + (pushLive ? " · 手机推送已启用" : " · 仅本地观察");
     if (pushLive && !extChs.length) {
@@ -475,8 +475,13 @@ function renderDiscoveryStatusBar(disc) {
     const autoOk = disc.last_auto_success_at || "--";
     const manOk = disc.last_manual_success_at ? ` / 手动 ${disc.last_manual_success_at}` : "";
     const backlogTxt = (disc.stage2_backlog_count || 0) > 0 ? ` ｜ 积压轮转 ${disc.stage2_backlog_count}` : "";
+    const rp = disc.v1_research_pool || null;
+    const rpTxt = rp && (rp.pool_total > 0 || rp.scanned_this_round > 0 || rp.last_error)
+      ? ` ｜ 五日低点池 ${rp.scanned_this_round ?? 0}/${rp.pool_total ?? 0}(覆盖 ${rp.cumulative_coverage_pct ?? 0}% · 候选 ${rp.candidate_count ?? 0}${rp.last_error ? " · ⚠异常" : ""})`
+      : "";
+    const nextTxt = disc.next_scan_at ? ` ｜ 下次 ${disc.next_scan_at}` : "";
     $("discPoolStats").textContent =
-      `末轮 ${disc.last_round_date || "--"} ${disc.last_round_at || "--"} ｜ 全池日线 ${kDone}/${fullN}(${kPct}) ｜ 可达池 ${disc.reachable_count ?? 0}：新鲜 ${disc.valid_count ?? 0}/停牌 ${disc.suspended_count ?? 0}/过期 ${disc.stale_count ?? 0}/缺 ${disc.missing_count ?? 0}(覆盖 ${cov}) ｜ 自动成功 ${autoOk}${manOk}${backlogTxt}`;
+      `末轮 ${disc.last_round_date || "--"} ${disc.last_round_at || "--"} ｜ 全池日线 ${kDone}/${fullN}(${kPct}) ｜ 可达池 ${disc.reachable_count ?? 0}：新鲜 ${disc.valid_count ?? 0}/停牌 ${disc.suspended_count ?? 0}/过期 ${disc.stale_count ?? 0}/缺 ${disc.missing_count ?? 0}(覆盖 ${cov}) ｜ 自动成功 ${autoOk}${manOk}${backlogTxt}${rpTxt}${nextTxt}`;
   }
   if ($("discQuotaBadge") && disc.quota) {
     const q = disc.quota;
@@ -1327,6 +1332,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     if (generation !== chartGeneration) return;
     await recalculateAndDrawLines({ autoApplyShares: useSavedPlan && !trade });
     if (generation !== chartGeneration) return;
+    refreshCalcActiveMonitorBar(state.currentCode);
     startChartLiveLoop();
   } catch (e) {
     if (generation === chartGeneration) toast("加载股票详情失败：" + e.message);
@@ -1520,6 +1526,20 @@ async function recalculateAndDrawLines(opts = {}) {
 }
 
 // ---------------- 4. 操盘日记（实盘 / 模拟盘双账本隔离） ----------------
+async function refreshCalcActiveMonitorBar(code) {
+  const bar = $("calcActiveMonitorBar");
+  if (!bar || !code) return;
+  try {
+    const info = await api("/api/plan/active-monitor/" + encodeURIComponent(code));
+    if (code !== state.currentCode) return;
+    const p = info.prices || {};
+    const pTxt = p.buy_price ? ` · 监控价位 买${Number(p.buy_price).toFixed(2)} / 软${Number(p.soft_stop || 0).toFixed(2)} / 硬${Number(p.hard_stop || 0).toFixed(2)} / 目${Number(p.target_price || 0).toFixed(2)}` : "";
+    const upd = info.updated_at ? ` · 更新 ${esc(info.updated_at)}` : "";
+    const badgeColor = info.active_source === "holding_risk" ? "#dc2626" : (info.active_source === "saved_watchlist" ? "#2563eb" : "#64748b");
+    bar.innerHTML = `<span style="color:${badgeColor};font-weight:700">${esc(info.active_label)}</span>（版本 ${esc(info.plan_version || "unsaved")}${upd}）${pTxt}<br><span class="muted">${esc(info.note || "")}</span>`;
+  } catch (_) {}
+}
+
 let replayRequest = 0;
 async function loadTradeReplay() {
   const request = ++replayRequest;
@@ -1530,7 +1550,11 @@ async function loadTradeReplay() {
   try {
     const data = await api("/api/portfolio/trade-replay?account_type=" + acct);
     if (request !== replayRequest || acct !== (state.journalAccountType || "real")) return;
-    summary.textContent = `FIFO 分配 ${data.allocation_count} 条，完整三日 ${data.complete_count} 条（${data.distinct_buys} 次买入 / ${data.independent_buy_dates} 个买入日），完整样本触价 ${data.touch_count} 条；待核 ${data.incomplete_count} 条。 ${data.note}`;
+    const ps = data.personal_summary || {};
+    const diagTxt = ps.status === "ok"
+      ? ` 【个人交易规律】完整 ${ps.complete_allocations} 笔 · 实际净盈亏 ${Number(ps.actual_realized_net_sum).toFixed(2)} 元 · 胜率 ${(ps.actual_win_rate * 100).toFixed(1)}% · 过早卖出 ${ps.premature_exit_count} 笔 · 因果保本/止损规则 ${Number(ps.rule_comparison_net_sum?.stop_or_breakeven_limit_t3 || 0).toFixed(2)} 元 · 建议：${(ps.improvement_directions || []).join(" ")}`
+      : (ps.note ? ` 【个人复盘】${ps.note}` : "");
+    summary.textContent = `FIFO 分配 ${data.allocation_count} 条，完整三日 ${data.complete_count} 条（${data.distinct_buys} 次买入 / ${data.independent_buy_dates} 个买入日），完整样本触价 ${data.touch_count} 条；待核 ${data.incomplete_count} 条。${diagTxt} ${data.note}`;
     const px = v => Number.isFinite(v) ? v.toFixed(2) : "—";
     const dayCell = d => {
       if (d?.status !== "complete") return "数据待核";
@@ -2625,7 +2649,10 @@ function bindEvents() {
       await api("/api/watchlist", {method:"POST",body:{code:d.code,name:d.name,
         sector:d.sector,status:remove ? "watch":"focus",...(remove ? {} : plan)}});
       await loadWatchlist();
-      if (state.currentCode === d.code) $("btnStarStock").textContent = remove ? "☆ 加入重点盯盘" : "★ 取消星标";
+      if (state.currentCode === d.code) {
+        $("btnStarStock").textContent = remove ? "☆ 加入重点盯盘" : "★ 取消星标";
+        refreshCalcActiveMonitorBar(d.code);
+      }
       toast(remove ? "已取消星标，持仓不变" : "星标提醒价格已保存；后台按已启用监控和风险规则判断，持仓不变");
     } catch(e) { toast("保存失败 " + e.message); }
   }
@@ -2713,19 +2740,31 @@ function bindEvents() {
           return `${h}分：<span class="muted">失效/不可用</span>（${esc(item.invalidation_reason || item.reason || "待真实1m数据")}）`;
         }).join("<br>");
         const f3 = d.future_t1_t3_distribution || {};
+        const bEmp = f3.barrier_empirical || {};
+        const bEmpTxt = bEmp.be_touch_3d_freq != null
+          ? `<br><span class="muted">经验触达频次（未校准）：3日触保本 ${(bEmp.be_touch_3d_freq * 100).toFixed(1)}%${bEmp.target_touch_3d_freq != null ? ` · 触目标 ${(bEmp.target_touch_3d_freq * 100).toFixed(1)}%` : ""} · 先碰目标 ${bEmp.first_hit_counts?.target_first ?? 0} / 先碰止损 ${bEmp.first_hit_counts?.stop_first ?? 0} / 同日未知 ${bEmp.first_hit_counts?.same_day_unknown ?? 0}</span>`
+          : "";
         const f3Lines = f3.status === "ok"
           ? ["T+1", "T+2", "T+3"].map(k => {
               const x = (f3.horizons || {})[k];
               return x ? `${k}(${esc(x.target_date || "--")})：中位 ${f(x.p50)}(${x.median_chg_pct >= 0 ? "+" : ""}${x.median_chg_pct}%) · P10~P90 ${f(x.p10)}~${f(x.p90)}` : `${k}：未知`;
-            }).join("<br>") + `<br><span class="muted">样本 ${f3.sample_count} / ESS ${f3.ess} · 截至 ${esc(f3.data_as_of || "--")} · ${esc(f3.note || "")}</span>`
+            }).join("<br>") + bEmpTxt + `<br><span class="muted">样本 ${f3.sample_count} / ESS ${f3.ess} · 截至 ${esc(f3.data_as_of || "--")} · 锚点 ${esc(f3.anchor_trading_day || "--")}</span>`
           : `<span class="muted">未知（${esc(f3.reason || "样本不足")}）</span>`;
+        const trs = d.today_remaining_session || {};
+        const tmp = d.trained_model_parallel || {};
+        let mLines = "";
+        if (tmp.ok && tmp.horizons) {
+          const t3m = tmp.horizons["T+3_close"]?.models || {};
+          const items = Object.values(t3m).map(m => `${esc(m.model_name)}: ${f(m.pred_price)}(${m.pred_chg_pct >= 0 ? "+" : ""}${m.pred_chg_pct}%, 80% ${f(m.low80)}~${f(m.high80)})`).join(" ｜ ");
+          if (items) mLines = `<br><b>在线并行研究模型（${esc(tmp.bundle_version || "v1.10.4")} · T+3收盘 ${esc(tmp.horizons["T+3_close"]?.target_date || "--")}）</b>：<br>${items}`;
+        }
         out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">
           <b>持仓条件风险观察 · ${esc(d.code)}（${d.account_type === "paper" ? "模拟盘" : "实盘"}）</b>（仅观察，不放宽硬保护）<br>
           总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）· 保本 ${f(a.breakeven)} · 最严硬止损 ${f(a.strictest_hard_stop)}<br>
-          参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)}<br>
+          参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)} · 今日(${esc(trs.trade_date || "--")})高 ${f(trs.day_high)} / 低 ${f(trs.day_low)}<br>
           结构：前5日低 ${f(st.prior_l5)} · 日K黄线MA20 ${f(st.daily_ma20)} · 分时VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>
-          <b>短周期 5/15/30 分条件观察</b>：<br>${hLines}<br>
-          <b>未来 T+1 / T+2 / T+3 条件价格分布（非当日V0/V1/V2）</b>：<br>${f3Lines}<br>
+          <b>短周期 5/15/30 分条件观察（今日剩余时段）</b>：<br>${hLines}<br>
+          <b>未来 T+1 / T+2 / T+3 交易日条件分布（严格自下一交易日起算）</b>：<br>${f3Lines}${mLines}<br>
           <span class="muted" style="font-size:11px">${esc((d.audit_notes || []).join("；"))} ${esc(d.disclaimer || "")}</span>
         </div>`;
       } catch (e) {

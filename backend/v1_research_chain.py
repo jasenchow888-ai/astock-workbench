@@ -1064,30 +1064,67 @@ def process_and_dispatch_v1_research_signal(
         f"正式放行：{'是' if sig['formal_allowed'] else '否'}；待核/限制：{unmet_txt}。不占正式额度与资金，不替代官方V1。"
     )
     alert_type = "obs_void" if stage == "voided" else ("obs_red" if is_red else "obs_research")
-    db.add_alert(code, name, alert_type, title, msg, float(sig["price"] or 0.0))
+    alert_row = db.add_alert(code, name, alert_type, title, msg, float(sig["price"] or 0.0))
+    alert_id = int(alert_row["id"]) if isinstance(alert_row, dict) and alert_row.get("id") else None
 
-    # Dispatch external push (DingTalk/Feishu/Email) respecting user's channel switches
-    ext_res = {"ok": False, "skipped": True}
-    if dispatch_fn is None:
-        from .monitor import dispatch_external_notification as dispatch_fn
+    # Dispatch external push (DingTalk/Feishu/Email) respecting user's channel switches.
+    # Default production path uses non-blocking async per-channel worker pools so slow/timeout
+    # webhooks NEVER block holding risk patrol or full-market scanning!
+    ext_res: dict[str, Any] = {"ok": False, "outcome": "local_only", "skipped": True}
     try:
-        ext_res = dispatch_fn(title, msg, return_detail=True)
-        ok_push = (isinstance(ext_res, dict) and bool(ext_res.get("ok") or ext_res.get("channels"))) or (
-            isinstance(ext_res, list) and len(ext_res) > 0
-        )
-        if ok_push:
-            db.update_opportunity_delivery(
-                sig_id,
-                status="countertrend_sent" if is_red else "pattern_obs_sent",
-                delivery_status="platform_accepted",
-            )
+        if dispatch_fn is None:
+            from . import monitor as _mon
+            ext_res = _mon.enqueue_external_alert(alert_id, title, msg, sig_id=sig_id, is_red=is_red)
+        else:
+            raw_res = dispatch_fn(title, msg, return_detail=True)
+            if isinstance(raw_res, dict):
+                has_unk = bool(raw_res.get("has_unknown"))
+                chs = list(raw_res.get("channels") or [])
+                ok_push = bool(raw_res.get("ok") or chs)
+                if has_unk:
+                    outcome = "unknown"
+                elif ok_push:
+                    outcome = "platform_accepted"
+                elif raw_res.get("details"):
+                    outcome = "failed"
+                else:
+                    outcome = "local_only"
+                ext_res = {"ok": ok_push, "outcome": outcome, "channels": chs, "raw": raw_res}
+            elif isinstance(raw_res, list):
+                outcome = "platform_accepted" if raw_res else "local_only"
+                ext_res = {"ok": bool(raw_res), "outcome": outcome, "channels": raw_res}
+            else:
+                ext_res = {"ok": False, "outcome": "local_only"}
+            if ext_res["outcome"] == "platform_accepted":
+                db.update_opportunity_delivery(
+                    sig_id,
+                    status="countertrend_sent" if is_red else "pattern_obs_sent",
+                    delivery_status="platform_accepted",
+                )
+            elif ext_res["outcome"] == "unknown":
+                db.update_opportunity_delivery(
+                    sig_id,
+                    status="countertrend_unknown" if is_red else "unknown",
+                    delivery_status="unknown",
+                    reject_reason="外部通知超时或结果未知（保留防重占位，不视为手机已送达）",
+                )
+            elif ext_res["outcome"] == "failed":
+                db.update_opportunity_delivery(
+                    sig_id,
+                    status="failed",
+                    delivery_status="failed",
+                    reject_reason="外部通知发送失败",
+                )
     except Exception as exc:
-        ext_res = {"ok": False, "error": str(exc)}
+        from .operations import event as _op_event
+        _op_event("notification", "DELIVERY_FAILED", code, correlation=str(exc)[:120])
+        ext_res = {"ok": False, "outcome": "failed", "error": str(exc)}
 
     return {
         "ok": True,
         "dispatched": True,
         "signal_id": sig_id,
+        "alert_id": alert_id,
         "cycle_id": new_cycle,
         "title": title,
         "message": msg,

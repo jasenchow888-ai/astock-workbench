@@ -17,11 +17,12 @@ const workbenchLog = (() => {
       ["持仓巡检",status+" · 下次 "+(m.next_at||"待命")],
       ["星标观察", (m.thread_alive?"运行中":"未运行")+" · "+(m.star_count??"未知")+" 只"],
       ["动态发现", d.auto_health_message||"待命"],
+      ["五日低点轮转池", d.v1_research_pool ? `${d.v1_research_pool.status||"待命"} · 本轮 ${d.v1_research_pool.scanned_this_round??0}/${d.v1_research_pool.pool_total??0} · 覆盖 ${d.v1_research_pool.cumulative_coverage_pct??0}% · 候选 ${d.v1_research_pool.candidate_count??0}${d.v1_research_pool.last_error?" · 异常:"+d.v1_research_pool.last_error:""}` : "未启动"],
       ["行情覆盖",d.reachable_count?`${d.valid_count}/${d.reachable_count} · ${d.coverage_pct}% · ${d.last_duration_sec}s`:"未运行或待命"],
       ["手机推送",(d.external_channels_configured?.join("、")||"未配置")+" · 动态"+(d.push_live_enabled?"正式":"仅观察")+" · 实收待核"],
       ["桌面提醒",window.Notification?.permission==="granted"?"已授权 · 需页面在线":"未授权或不支持"],
       ["16:30 复盘",data.report?.label||"未开启"],
-      ["下次扫描",d.next_at||"待命"],
+      ["下次扫描",d.next_scan_at||d.next_at||"待命"],
     ];
     node("runtimeTiles").innerHTML=tiles.map(([k,v])=>`<div><small>${esc(k)}</small><br>${esc(v)}</div>`).join("");
   }
