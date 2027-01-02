@@ -888,6 +888,20 @@ def evaluate_stage1_for_code(
                     matched_v2_tail = True
                     v2_strategy_id = sid
 
+    template_checks: dict[str, dict] = {}
+    for sid in pre.get("strategies") or []:
+        try:
+            template_checks[sid] = _template_live_check(
+                strategy_engines.get(sid) or sid,
+                strategy_params.get(sid) or {},
+                pre,
+                price=price, open_p=open_p, chg_pct=chg_pct, ma5=ma5_live, ma10=ma10_live, ma20=ma20_live,
+                ma60=ma60_live, vol20=vol20_live, amt20=amt20_live_yi, turnover=turnover_live,
+                v_ratio=v_ratio_live, dist_to_high=dist_to_high_pct,
+            )
+        except Exception as exc:  # never break the scan on a single template
+            template_checks[sid] = {"passed": False, "failed": [f"模板检测异常:{type(exc).__name__}"], "pending": [], "realtime": "error"}
+
     return {
         "status": "ok",
         "code": code,
@@ -913,7 +927,95 @@ def evaluate_stage1_for_code(
         "v1_pattern_upper": v1_pattern_upper,
         "matched_v2_tail": matched_v2_tail,
         "v2_strategy_id": v2_strategy_id,
+        "template_checks": template_checks,
     }
+
+
+def _template_live_check(
+    engine: str,
+    p: dict,
+    pre: dict,
+    *,
+    price: float,
+    open_p: float,
+    chg_pct: float,
+    ma5: float,
+    ma10: float,
+    ma20: float,
+    ma60: float,
+    vol20: float,
+    amt20: float | None,
+    turnover: float | None,
+    v_ratio: float | None,
+    dist_to_high: float | None,
+) -> dict:
+    """v1.10.5 §3.2: causal intraday template check.
+
+    Uses ONLY live snapshot values + features computed from completed prior trading days (pre-market known).
+    Conditions that can only be decided at the close are reported as ``pending`` — never marked as passed.
+    Mirrors the daily-screen rules in strategies.run_strategy_scan without altering them.
+    """
+    failed: list[str] = []
+    pending: list[str] = []
+    passed: list[str] = []
+
+    def chk(ok: bool | None, label: str, why: str) -> None:
+        if ok is None:
+            pending.append(f"{label}（{why}）")
+        elif ok:
+            passed.append(label)
+        else:
+            failed.append(f"{label}：{why}")
+
+    chk(float(p.get("min_price", 0) or 0) <= price <= float(p.get("max_price", 9999) or 9999), "价格区间", f"现价{price:.2f}")
+    chk(float(p.get("min_day_chg", -20)) <= chg_pct <= float(p.get("max_day_chg", 20)), "当日涨跌幅(盘中)", f"{chg_pct:.2f}%")
+    if bool(p.get("require_above_ma60", True)):
+        chk(price >= ma60, "站上MA60(盘中)", f"MA60 {ma60:.2f}")
+    chk(vol20 <= float(p.get("max_vol20_pct", 100)), "20日波动上限(盘中)", f"{vol20:.2f}%")
+    min_amt = float(p.get("min_amt20_yi", 0) or 0)
+    if min_amt > 0:
+        chk(None if amt20 is None else amt20 >= min_amt, "20日均额", "成交额缺失或未满19日真实额" if amt20 is None else f"{amt20:.2f}亿")
+    min_turn = float(p.get("min_turnover", 0) or 0)
+    max_turn = float(p.get("max_turnover", 100) or 100)
+    if min_turn > 0 or max_turn < 100:
+        chk(None if turnover is None else (min_turn <= turnover <= max_turn), "换手率(盘中累计)", "换手率缺失" if turnover is None else f"{turnover:.2f}%")
+    min_dist = float(p.get("min_dist_to_high_pct", 0) or 0)
+    if min_dist > 0:
+        chk(None if dist_to_high is None else dist_to_high >= min_dist, "距前高空间", "已创新高或缺失" if dist_to_high is None else f"{dist_to_high:.2f}%")
+    max_vr = float(p.get("max_vol_ratio", 100) or 100)
+    if max_vr < 99.0:
+        chk(None if v_ratio is None else v_ratio <= max_vr, "量比上限(盘中)", "量比缺失" if v_ratio is None else f"{v_ratio:.2f}")
+    min_rps = float(p.get("min_rps", 0) or 0)
+    if min_rps > 0:
+        rps_prev = pre.get("rps_prev")
+        chk(None if rps_prev is None else float(rps_prev) >= min_rps, "RPS(上一完整交易日排名)", "RPS缺失" if rps_prev is None else f"{float(rps_prev):.0f}")
+
+    pb_ma = int(p.get("pullback_ma", 10))
+    ma_ref = {5: ma5, 10: ma10, 20: ma20}.get(pb_ma, ma10)
+    band = float(p.get("pullback_band_pct", 3.0)) / 100.0
+    near_ma = ma_ref > 0 and (ma_ref * (1 - band * 0.6)) <= price <= (ma_ref * (1 + band))
+    if engine == "v1_ultrashort":
+        chk(ma20 >= ma60 * 0.98 and (near_ma or (v_ratio is not None and v_ratio <= 1.05)), "V1回踩形态(盘中)", f"MA{pb_ma} {ma_ref:.2f}")
+        realtime = "intraday"
+    elif engine == "v2_slowbull":
+        chk(ma20 > ma60 and near_ma, "V2.1模式A回踩(盘中)", f"MA{pb_ma} {ma_ref:.2f}")
+        pending.append("V2.1 收阳(收盘≥开盘)须尾盘/收盘确认")
+        realtime = "intraday_with_close_confirm"
+    elif engine == "minervini_vcp":
+        vr_prev = pre.get("vcp_ratio_prev")
+        chk(None if vr_prev is None else float(vr_prev) <= 0.85, "VCP收缩比(上一完整交易日)", "缺失" if vr_prev is None else f"{float(vr_prev):.2f}")
+        chk(ma20 >= ma60, "MA20≥MA60(盘中)", f"{ma20:.2f}/{ma60:.2f}")
+        realtime = "intraday_with_premarket_features"
+    elif engine == "rps_leader_dip":
+        chk(ma10 >= ma20 * 0.98, "RPS均线结构MA10≥MA20×0.98(盘中)", f"{ma10:.2f}/{ma20:.2f}")
+        realtime = "intraday_with_premarket_features"
+    elif engine == "v1_5d_low_research":
+        realtime = "research_pool"
+    else:
+        chk(near_ma or (v_ratio is not None and v_ratio <= 1.2), "自定义回踩/缩量条件(盘中)", f"MA{pb_ma} {ma_ref:.2f}")
+        realtime = "intraday"
+    return {"passed": not failed, "all_passed": not failed and not pending,
+            "passed_items": passed, "failed": failed, "pending": pending, "realtime": realtime}
 
 
 def format_opportunity_phone_message(
@@ -1802,6 +1904,7 @@ def _universe_cache_fingerprint(trade_date: str) -> str:
     data_d = str(settings.get("data", {}).get("last_update_date", ""))
     fund_d = str(settings.get("data", {}).get("last_fundamentals_date", ""))
     s_ids = ",".join(settings.get("discovery", {}).get("strategies") or ["v1_ultrashort", "v2_slowbull"])
+    s_ids += "+" + ",".join((settings.get("monitor_templates") or {}).get("templates") or [])
     try:
         st_payload = [
             {
@@ -1879,6 +1982,7 @@ def run_discovery_round(
 
     try:
         t0 = time.perf_counter()
+        round_mono = time.monotonic()
         now_dt = now_bj or now_beijing()
         today_str = now_dt.date().isoformat()
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -1973,6 +2077,8 @@ def run_discovery_round(
         miss_cnt = 0
         stage1_v1: list[dict] = []
         tail_v2: list[dict] = []
+        s1_map: dict[str, dict] = {}  # v1.10.5: fresh stage-1 results (template checks) for the research alert gate
+        fresh_codes: set[str] = set()
         mins_now = now_dt.hour * 60 + now_dt.minute
         is_tail_preview = (14 * 60 + 40 <= mins_now < 14 * 60 + 50)
         cur_hhmm = now_dt.strftime("%H:%M")
@@ -1998,6 +2104,7 @@ def run_discovery_round(
                 stale_cnt += 1
                 continue
             valid_cnt += 1
+            fresh_codes.add(c)
 
             # Check persisted active plan invalidation even during red light / morning guard!
             ap = active_plans_map.get(c)
@@ -2011,6 +2118,7 @@ def run_discovery_round(
             s1 = evaluate_stage1_for_code(rmap[c], q, s_params, s_engines, today_str, now_str, now_bj=now_dt)
             if s1.get("status") != "ok":
                 continue
+            s1_map[c] = s1
 
             if s1["matched_v1"]:
                 # Persist plan effective_at & structural invalid_price durably in SQLite (NEVER overwrite existing!)
@@ -2215,6 +2323,36 @@ def run_discovery_round(
                 ordered_batch = list(dict.fromkeys(priority_codes + rot_batch))
                 rot_advanced = 0
                 strat_cfg_now = (settings.get("strategies") or {}).get("v1") or {}
+                from . import monitor_templates as _mt
+                mt_cfg = _mt.get_monitor_config(settings)
+                try:
+                    from .db import get_strategy as _get_strategy
+                    _v1r_st = _get_strategy(_v1r.V1_5D_RESEARCH_ID) or {}
+                except Exception:
+                    _v1r_st = {}
+                v1r_params = dict(_v1r_st.get("params") or {})
+                mkt_level_now = str(mkt_live.get("level") or "unknown")
+
+                def _make_gate(code_g: str, name_g: str, meta_g: dict):
+                    def _gate(feat_g: dict) -> dict:
+                        s1_g = s1_map.get(code_g)
+                        funnel_g = _v1r.evaluate_v1_5d_low_funnel(
+                            code_g, name_g, feat_g,
+                            params=v1r_params, fundamentals=meta_g.get("fund") or None,
+                            market_level=mkt_level_now,
+                            is_st=("ST" in name_g.upper()),
+                            amt20_yi=(s1_g or {}).get("amt20_yi") or meta_g.get("amt20_yi"),
+                        )
+                        g = _mt.evaluate_alert_gate(
+                            code_g, name_g, meta=meta_g, s1=s1_g, funnel=funnel_g,
+                            quote_fresh=code_g in fresh_codes, market_level=mkt_level_now, cfg=mt_cfg,
+                        )
+                        g["funnel_stage"] = funnel_g.get("stage_passed")
+                        _GATE_CACHE[code_g] = g
+                        return g
+                    return _gate
+
+                _GATE_CACHE: dict[str, dict] = {}
 
                 for cc in ordered_batch:
                     if time.monotonic() > _ROUND_CONTEXT.deadline or (
@@ -2245,6 +2383,8 @@ def run_discovery_round(
                             market_light=str(mkt_live.get("light") or ""),
                             now_bj=now_dt,
                             dispatch_fn=None,  # Async isolated research pool & switch-gated!
+                            alert_gate_fn=_make_gate(cc, c_name, meta_c),
+                            round_started_mono=round_mono,
                         )
                         if r_sig.get("ok"):
                             v1r_scanned += 1
@@ -2267,7 +2407,13 @@ def run_discovery_round(
                             needs_m1 = (completed_m1_n < 3) or (not bool(stab_ev.get("m1_valid")))
                             if needs_m1 and st_name != "voided" and cc not in v1r_need_m1_codes:
                                 v1r_need_m1_codes.append(cc)
-                            fund_info = _v1r._classify_fundamentals_status(meta_c.get("fundamentals"), strat_cfg_now)
+                            gate_c = r_sig.get("gate") or _GATE_CACHE.get(cc)
+                            if gate_c is None:
+                                try:
+                                    gate_c = _make_gate(cc, c_name, meta_c)(feat_st) if feat_st.get("ok") else None
+                                except Exception:
+                                    gate_c = None
+                            fund_info = _v1r._classify_fundamentals_status(meta_c.get("fund") or meta_c.get("fundamentals"), {**_v1r.DEFAULT_V1_5D_PARAMS, **strat_cfg_now, **v1r_params})
                             trend_ev_list = list(ab_cls.get("evidence") or [])
                             if not trend_ev_list:
                                 sw_s = feat_st.get("swing_structure_status") or ""
@@ -2322,6 +2468,15 @@ def run_discovery_round(
                                 "waiting_minute_data": needs_m1,
                                 "price_basis_status": feat_st.get("price_basis_status", "unknown"),
                                 "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                                # v1.10.5 §3: eligibility gate evaluated before any alert could be created
+                                "gate_event_class": (gate_c or {}).get("event_class") or "not_evaluated",
+                                "gate_alert_mode": (gate_c or {}).get("alert_mode") or mt_cfg.get("alert_mode"),
+                                "gate_failed": list((gate_c or {}).get("failed") or [])[:4],
+                                "gate_pending": list((gate_c or {}).get("pending") or [])[:4],
+                                "gate_templates": list(mt_cfg.get("templates") or []),
+                                "config_fingerprint": mt_cfg.get("config_fingerprint", ""),
+                                "research_cycle": r_sig.get("cycle_id"),
+                                "dispatch_reason": r_sig.get("reason") or ("dispatched" if r_sig.get("dispatched") else ""),
                             }
                             _V1_RESEARCH_AB_CACHE[cc] = item
                             if st_name and st_name != "voided" and r_sig.get("reason") != "outside_watch_zone":

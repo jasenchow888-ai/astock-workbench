@@ -1724,16 +1724,45 @@ def local_holding_bars(code, limit=45):
     return _read_csv_bars(path)[-limit:] if os.path.isfile(path) else []
 
 
+import contextlib as _contextlib
+import contextvars as _contextvars
+
+_DAILY_NETWORK_FORBIDDEN: _contextvars.ContextVar[bool] = _contextvars.ContextVar("daily_network_forbidden", default=False)
+
+
+@_contextlib.contextmanager
+def daily_cache_only():
+    """v1.10.5 §8.4-1: inside this block load_stock_bars() never performs a synchronous remote request."""
+    tok = _DAILY_NETWORK_FORBIDDEN.set(True)
+    try:
+        yield
+    finally:
+        _DAILY_NETWORK_FORBIDDEN.reset(tok)
+
+
 def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
-    """加载单只股票日线，优先本地 CSV，其次尝试腾讯在线，最后回退演示数据"""
+    """加载单只股票日线，优先本地 CSV，其次尝试腾讯在线，最后回退演示数据
+
+    v1.10.5 §8.4-1: inside ``daily_cache_only()`` (hot monitoring/scan paths) never performs a synchronous
+    remote request; a missing local file falls straight to the (always rejected downstream) demo marker.
+    """
     c = str(code).zfill(6)
+    allow_network = not _DAILY_NETWORK_FORBIDDEN.get()
+    if not allow_network:
+        CACHE_ONLY_STATS["calls"] += 1
     data_dir, has_real = resolve_data_dir()
     if has_real:
         p = os.path.join(data_dir, f"{c}.csv")
         if os.path.exists(p):
             bars = _read_csv_bars(p)
             if bars:
+                if not allow_network:
+                    CACHE_ONLY_STATS["hits"] += 1
                 return bars[-limit:], False
+
+    if not allow_network:
+        CACHE_ONLY_STATS["misses"] += 1
+        return _generate_demo_klines(c, min(limit, 120)), True
 
     # 尝试直连腾讯日线接口（单只查询非常快）
     live_bars = fetch_tencent_daily_bars(c, count=limit)
@@ -1741,6 +1770,10 @@ def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
         return live_bars[-limit:], False
 
     return _generate_demo_klines(c, min(limit, 120)), True
+
+
+# v1.10.5 §8.4-1: network-free counters, asserted by tests that the cache-only path never touches remote sources.
+CACHE_ONLY_STATS: dict[str, int] = {"calls": 0, "hits": 0, "misses": 0}
 
 
 _FORECAST_DAILY_REFRESH_TS: dict[str, float] = {}
@@ -1934,7 +1967,13 @@ def load_stock_bars_for_forecast(
         ]
         return max(ds) if ds else ""
 
-    bars, is_demo = load_stock_bars(c, limit=limit)
+    # v1.10.5 §8.4-1: hot paths (allow_remote_refresh=False) must NEVER fall through to a synchronous
+    # network request inside load_stock_bars(); read local files only.
+    if allow_remote_refresh:
+        bars, is_demo = load_stock_bars(c, limit=limit)
+    else:
+        with daily_cache_only():
+            bars, is_demo = load_stock_bars(c, limit=limit)
     if is_demo or not bars:
         # Even if legacy/default dir has only demo, check if independent raw_daily_cache already exists for this stock
         cached_raw = _read_raw_daily_cache(c, limit=limit)
@@ -2343,7 +2382,11 @@ def load_stock_bars_for_ab_research(
     trend_bars: list[dict] = []
     trend_basis = PRICE_BASIS_RAW if verified else str(res.get("price_basis") or PRICE_BASIS_UNKNOWN)
     if not verified:
-        local_b, local_demo = load_stock_bars(c, limit=limit)
+        if allow_remote_refresh:
+            local_b, local_demo = load_stock_bars(c, limit=limit)
+        else:
+            with daily_cache_only():
+                local_b, local_demo = load_stock_bars(c, limit=limit)
         if local_b and not local_demo:
             trend_bars = list(local_b)
             trend_basis = infer_bars_price_basis(trend_bars[-60:], default=PRICE_BASIS_UNKNOWN)

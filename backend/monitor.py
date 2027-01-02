@@ -701,13 +701,17 @@ def enqueue_external_alert(
     sig_id: str | None = None,
     is_red: bool = False,
     priority: str = "research",
+    channels: list[str] | None = None,
 ) -> dict:
     """Non-blocking external notification enqueue across enabled DingTalk/Feishu/Email pools.
     - Uses dedicated isolated research pool when priority=='research' so holding hard-stop patrol is NEVER blocked!
     - Always writes async final delivery result back to `opportunity_events` when `sig_id` is supplied!
     - Explicitly distinguishes queued / queue_full / local_only / platform_accepted / failed / unknown.
+    - v1.10.5: `channels` (from alert_policy) can only narrow the globally enabled channel set.
     """
     chs = _enabled_external_channels()
+    if channels is not None:
+        chs = [ch for ch in chs if ch in channels]
     if not chs:
         return {"ok": False, "outcome": "local_only", "channels": [], "queued": False, "futures": []}
     # Set queued state BEFORE submitting async workers so fast worker completion can NEVER be overwritten by 'queued'!
@@ -750,12 +754,12 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
     6) 已移除无实盘订单的幽灵 watchlist.holding 兜底预警。
     """
     with _EVAL_LOCK:
-        from .db import PATROL_PRIORITY_EVENT as _PATROL_EVT
-        _PATROL_EVT.set()
+        from .db import set_patrol_active as _set_patrol
+        _set_patrol(True)
         try:
             return _evaluate_intraday_once_body(force=force, now_bj=now_bj)
         finally:
-            _PATROL_EVT.clear()
+            _set_patrol(False)
 
 
 def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None = None) -> dict:
@@ -771,6 +775,11 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
         near_pct = max(0.0, float(0.5 if raw_near is None else raw_near)) / 100.0
         cooldown_mode = str(settings.get("notify", {}).get("cooldown_mode") or "30m").strip().lower()
         enabled_channels = _enabled_external_channels(settings)
+        try:
+            from . import alert_policy as _ap_mod
+            _pol_rules = _ap_mod.get_policy(settings)["rules"]
+        except Exception:
+            _pol_rules = {}
 
         is_tail_window = bool(session.get("is_tail_confirm", False))
         today_str = now_dt.date().isoformat()
@@ -808,13 +817,29 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
             if rec and rec.get("alert_id") and "unknown" in delivery_results(rec["alert_id"]).values() and rec.get("completed"):
                 return "unknown"
             if rec and rec.get("completed") and not bypass_cooldown:
-                if cooldown_mode == "daily":
-                    return "cooled"
-                cooldown_sec = 900.0 if is_high_priority else 1800.0
-                if now_ts - float(rec.get("completed_at") or 0.0) < cooldown_sec:
-                    return "cooled"
-                # Cooldown window expired -> start fresh cycle
-                rec = None
+                pol_rule = {}
+                try:
+                    from . import alert_policy as _ap
+                    pol_rule = _pol_rules.get(_ap.resolve_event_key(event_type, alert_type)) or {}
+                except Exception:
+                    pol_rule = {}
+                cd_min = pol_rule.get("cooldown_min")
+                if cd_min is not None:
+                    # v1.10.5 §4.3: explicit per-event cooldown; without periodic re-check a persisting state
+                    # is reported once per day (P0 keeps its own event key so new hard-stop cycles still fire).
+                    if not pol_rule.get("periodic_recheck"):
+                        return "cooled"
+                    if now_ts - float(rec.get("completed_at") or 0.0) < float(cd_min) * 60.0:
+                        return "cooled"
+                    rec = None
+                else:
+                    if cooldown_mode == "daily":
+                        return "cooled"
+                    cooldown_sec = 900.0 if is_high_priority else 1800.0
+                    if now_ts - float(rec.get("completed_at") or 0.0) < cooldown_sec:
+                        return "cooled"
+                    # Cooldown window expired -> start fresh cycle
+                    rec = None
 
             if rec is None:
                 rec = {
@@ -826,17 +851,46 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
                     "completed_at": 0.0,
                 }
 
+            # v1.10.5 §4: one policy decision per alert cycle (idempotent event_uid, survives restart via rec).
+            if not rec["local_logged"] and "policy_ext" not in rec:
+                try:
+                    from . import alert_policy as _ap
+                    pol = _ap.decide_and_log(
+                        event_type, code=code, alert_type=alert_type, now=now_dt,
+                        event_uid=f"mon:{full_key}:{int(now_ts)}", enabled_external=enabled_channels,
+                        settings=settings,
+                    )
+                except Exception:
+                    pol = {"decision": "deliver", "external_channels": list(enabled_channels), "critical": True,
+                           "event_uid": ""}
+                if pol["decision"] == "duplicate":
+                    return "cooled"
+                if pol["decision"] == "suppressed":
+                    rec.update(completed=True, completed_at=now_ts, local_logged=True, policy_ext=[])
+                    _RECENT_ALERT_KEYS[full_key] = rec
+                    state_dirty = True
+                    return "policy_suppressed"
+                rec["policy_ext"] = list(pol.get("external_channels") or [])
+                rec["policy_uid"] = pol.get("event_uid") or ""
+            ev_channels = [ch for ch in enabled_channels if ch in (rec.get("policy_ext") if "policy_ext" in rec else enabled_channels)]
+
             # Local alert log: write at most once per cycle (not duplicated on external retries)
             if not rec["local_logged"]:
                 al = add_alert(code, name, alert_type, title, msg, live_price)
                 new_alerts.append(al)
                 rec.update(local_logged=True,alert_id=al["id"])
                 state_dirty = True
+                if rec.get("policy_uid"):
+                    try:
+                        from . import alert_policy as _ap
+                        _ap.attach_alert(rec["policy_uid"], al["id"])
+                    except Exception:
+                        pass
 
             # If all external channels are intentionally disabled by user -> no retry loop!
             if threading.current_thread() is _MONITOR_THREAD and _STOP_EVENT.is_set():
                 return "cooled"
-            if not enabled_channels:
+            if not ev_channels:
                 rec["completed"] = True
                 rec["completed_at"] = now_ts
                 _RECENT_ALERT_KEYS[full_key] = rec
@@ -846,7 +900,7 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
             outcomes = delivery_results(rec.get("alert_id"))
             rec["sent_channels"] = list(set(rec["sent_channels"]) |
                                         {ch for ch,v in outcomes.items() if v=="platform_accepted"})
-            pending = [ch for ch in enabled_channels if ch not in rec["sent_channels"]
+            pending = [ch for ch in ev_channels if ch not in rec["sent_channels"]
                        and outcomes.get(ch) != "unknown"]
             if not pending or rec["attempts"] >= _MAX_PUSH_RETRIES:
                 rec.update(completed=True,completed_at=now_ts)
@@ -875,7 +929,7 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
             if "unknown" in outcomes.values():
                 return "unknown"
             if all(outcomes.get(ch)=="platform_accepted" for ch in pending):
-                rec.update(completed=True,completed_at=now_ts,sent_channels=enabled_channels)
+                rec.update(completed=True,completed_at=now_ts,sent_channels=ev_channels)
                 return "delivered"
             if "platform_accepted" in outcomes.values():
                 return "partial"
@@ -1032,7 +1086,12 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
         event("holding","QUOTE_STALE" if holding_degraded else "PATROL",elapsed=MONITOR_STATE["holding_duration_ms"],at=now_dt,manual=force)
         if holding_jobs:
             _save_delivery_state(today_str)
-            jobs = [_enqueue(*job) for job in holding_jobs]
+            jobs = []
+            for job in holding_jobs:
+                try:
+                    jobs.append(_enqueue(*job))
+                except Exception as _exc:
+                    event("notification", "DELIVERY_FAILED", correlation=str(_exc)[:120])
             if force:
                 wait([f for f in jobs if f], timeout=0.10)
 

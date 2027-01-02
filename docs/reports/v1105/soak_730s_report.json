@@ -1,0 +1,52 @@
+{
+  "version": "1.10.5",
+  "started_at_bj": "2027-01-03 01:14:53",
+  "finished_at_bj": "2027-01-03 01:27:08",
+  "real_clock_duration_sec": 735.15,
+  "meets_730s_requirement": true,
+  "patrol_rounds": 725,
+  "patrol_latency_ms": {
+    "p50": 18.26,
+    "p95": 33.76,
+    "max": 373.61,
+    "target_p95_lt_100ms_met": true
+  },
+  "patrol_errors": [],
+  "patrol_error_count": 0,
+  "worker_errors": [],
+  "worker_error_count": 0,
+  "session_transitions": {
+    "pre_market": 91,
+    "morning_open": 91,
+    "morning_mid": 91,
+    "lunch_break": 91,
+    "afternoon": 91,
+    "tail_window": 90,
+    "post_close": 90,
+    "non_trading_day": 90
+  },
+  "concurrent_workload": {
+    "candidates_eval": 7077,
+    "minute_bars_written": 26880,
+    "minute_bars_rejected": 0,
+    "rolling_forecasts_generated": 2880,
+    "rolling_forecasts_verified": 2880,
+    "channel_failures_injected": 6,
+    "p0_triggered": 1,
+    "data_outage_rounds": 30,
+    "data_recovery_rounds": 90,
+    "cutoff_crossing_rejected": 1,
+    "network_calls": 0,
+    "queue_peak": 240
+  },
+  "db_persisted_counts": {
+    "minute_bars_rows": 26880,
+    "rolling_predictions_rows": 2880,
+    "rolling_predictions_verified": 2880
+  },
+  "missed_p0_alerts": 0,
+  "duplicate_event_uids": 0,
+  "total_policy_events_logged": 51,
+  "network_requests_during_soak": 0,
+  "environment_note": "Linux 沙箱隔离交易时段模拟连续运行压测；不代替 Windows 中文路径原地升级与真实交易日连续运行验收。"
+}

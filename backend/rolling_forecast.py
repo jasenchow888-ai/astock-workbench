@@ -120,6 +120,9 @@ _DEFAULT_MODELS = (
 )
 
 
+_RF_SCHEMA_READY: set[tuple] = set()
+
+
 def ensure_schema(conn=None):
     def _init(c):
         for sql in _SCHEMA_SQL:
@@ -152,8 +155,14 @@ def ensure_schema(conn=None):
     if conn is not None:
         _init(conn)
         return
+    key = db.schema_cache_key()
+    if key[2] and key in _RF_SCHEMA_READY:
+        return
     with db.get_conn() as c:
         _init(c)
+    key_after = db.schema_cache_key()
+    if key_after[2]:
+        _RF_SCHEMA_READY.add(key_after)
 
 
 def _hhmm_to_min(hhmm: str) -> int | None:
@@ -377,6 +386,7 @@ def generate_rolling_forecasts(
     clock_fn=None,
     cutoff_ab_type: str | None = None,
     cutoff_ab_evidence: str | None = None,
+    cutoff_ab_evidence_at: str | None = None,
 ) -> list[dict]:
     """Freeze research signals. The live mode records only fresh, future-target cases."""
     code = db.valid_code(code)
@@ -413,6 +423,7 @@ def generate_rolling_forecasts(
     z80 = float(ROLLING_CONFIG["band_z_80"])
     results: list[dict] = []
 
+    db.yield_if_patrol_active(max_wait=0.05)
     with db.get_conn() as c:
         ensure_schema(c)
         if not c.in_transaction:
@@ -430,23 +441,34 @@ def generate_rolling_forecasts(
         frozen_ab_prov = ""
         if cutoff_ab_type is not None:
             cand_ab = str(cutoff_ab_type or "").strip()
-            if cand_ab and cand_ab != "unclassified":
+            ev_at = str(cutoff_ab_evidence_at or "").strip()[:19]
+            if cand_ab and cand_ab != "unclassified" and ev_at and ev_at <= cutoff_strict:
+                # v1.10.5 §8.4: an explicit label is only causal when the caller proves WHEN it was known.
                 frozen_ab_type = cand_ab
                 frozen_ab_ev = str(cutoff_ab_evidence or "").strip()[:400]
-                frozen_ab_ts = cutoff_strict
-                frozen_ab_prov = "explicit_caller"
+                frozen_ab_ts = ev_at
+                frozen_ab_prov = "explicit_caller_time_verified"
+            elif cand_ab and cand_ab != "unclassified":
+                # Never forge the cutoff time as the evidence time (pre-v1.10.5 behaviour).
+                frozen_ab_type = "unclassified"
+                frozen_ab_prov = "unclassified_explicit_no_time_evidence"
             else:
                 frozen_ab_type = "unclassified"
                 frozen_ab_prov = "explicit_unclassified"
         else:
             # Step 1: Prefer immutable append-only historical snapshot strictly <= HH:MM:00
             has_snap_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v1_research_ab_snapshots'").fetchone())
-            if has_snap_tbl:
+            snap_cols = {r[1] for r in c.execute("PRAGMA table_info(v1_research_ab_snapshots)")} if has_snap_tbl else set()
+            if has_snap_tbl and "persisted_at" in snap_cols:
+                # v1.10.5 §8.4: the snapshot must have been PERSISTED (effective write clock) by the cutoff —
+                # recorded_at alone is the round start and can precede the real write by up to a whole round.
+                # Legacy rows without persisted_at are never treated as proof.
                 snap_row = c.execute(
-                    """SELECT ab_type, evidence_json, recorded_at FROM v1_research_ab_snapshots
-                       WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!='' AND recorded_at <= ?
-                       ORDER BY recorded_at DESC, id DESC LIMIT 1""",
-                    (trade_date, code, cutoff_strict),
+                    """SELECT ab_type, evidence_json, persisted_at FROM v1_research_ab_snapshots
+                       WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!=''
+                         AND COALESCE(persisted_at,'')!='' AND persisted_at <= ? AND recorded_at <= ?
+                       ORDER BY persisted_at DESC, id DESC LIMIT 1""",
+                    (trade_date, code, cutoff_strict, cutoff_strict),
                 ).fetchone()
                 if snap_row:
                     frozen_ab_type = str(snap_row[0] or "").strip()
@@ -463,8 +485,9 @@ def generate_rolling_forecasts(
                         ev_col = "evidence_json" if "evidence_json" in ab_cols else "''"
                         ab_upd_col = "ab_updated_at" if "ab_updated_at" in ab_cols else "''"
                         st_chg_col = "state_changed_at" if "state_changed_at" in ab_cols else "''"
+                        pers_col = "persisted_at" if "persisted_at" in ab_cols else "''"
                         st_rows = c.execute(
-                            f"SELECT ab_type, {ev_col}, updated_at, {ab_upd_col}, {st_chg_col} "
+                            f"SELECT ab_type, {ev_col}, updated_at, {ab_upd_col}, {st_chg_col}, {pers_col} "
                             f"FROM v1_research_signal_states WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!='' "
                             f"ORDER BY updated_at DESC",
                             (trade_date, code),
@@ -472,6 +495,7 @@ def generate_rolling_forecasts(
                         # Find a row provably NOT mutated after cutoff_strict
                         provable = None
                         saw_post_cutoff = False
+                        saw_missing_ts = False
                         for sr in st_rows:
                             upd_ts = str(sr[2] or "").strip()
                             ab_ts = str(sr[3] or "").strip()
@@ -485,16 +509,27 @@ def generate_rolling_forecasts(
                             if chg_ts and chg_ts > cutoff_strict:
                                 saw_post_cutoff = True
                                 continue
+                            pers_ts = str(sr[5] or "").strip()
+                            if pers_ts and pers_ts > cutoff_strict:
+                                saw_post_cutoff = True
+                                continue
+                            if not (ab_ts and chg_ts and pers_ts):
+                                # v1.10.5 §8.4: a missing timestamp is NOT evidence of being pre-cutoff.
+                                saw_missing_ts = True
+                                continue
                             provable = sr
                             break
                         if provable is not None:
                             frozen_ab_type = str(provable[0] or "").strip()
                             frozen_ab_ev = str(provable[1] or "")[:400]
-                            frozen_ab_ts = max(t for t in (str(provable[2] or ""), str(provable[3] or ""), str(provable[4] or "")) if t)
+                            frozen_ab_ts = max(t for t in (str(provable[2] or ""), str(provable[3] or ""), str(provable[4] or ""), str(provable[5] or "")) if t)
                             frozen_ab_prov = "state_verified"
                         elif saw_post_cutoff:
                             frozen_ab_type = "unclassified"
                             frozen_ab_prov = "unclassified_post_cutoff_mutated"
+                        elif saw_missing_ts:
+                            frozen_ab_type = "unclassified"
+                            frozen_ab_prov = "unclassified_legacy_missing_timestamp"
                         else:
                             frozen_ab_type = "unclassified"
                             frozen_ab_prov = "unclassified_no_snapshot"
@@ -641,6 +676,7 @@ def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], 
     verified_n = 0
     alpha = float(ROLLING_CONFIG["interval_alpha"])
 
+    db.yield_if_patrol_active(max_wait=0.05)
     with db.get_conn() as c:
         ensure_schema(c)
         rows = c.execute(
@@ -1329,7 +1365,8 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             "trend_broken",
             "insufficient_evidence",
         )
-        _PROVED_AB_PROVS = {"snapshot_verified", "state_verified", "explicit_caller"}
+        # v1.10.5 §8.4: legacy 'explicit_caller' rows (cutoff time forged as evidence time) move to pending-audit.
+        _PROVED_AB_PROVS = {"snapshot_verified", "state_verified", "explicit_caller_time_verified"}
 
         def _ab_bucket_for_row(x: dict) -> str:
             abt = str(x.get("cutoff_ab_type") or "").strip()

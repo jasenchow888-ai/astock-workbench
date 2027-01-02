@@ -63,16 +63,25 @@ def _ensure_columns(conn):
         conn.execute(f"ALTER TABLE minute_bars ADD COLUMN {name} {additions[name]}")
 
 
+_MA_SCHEMA_READY: set[tuple] = set()
+
+
 def ensure_schema(conn=None):
     if conn is not None:
         for sql in _SCHEMA_SQL:
             conn.execute(sql)
         _ensure_columns(conn)
         return
+    key = db.schema_cache_key()
+    if key[2] and key in _MA_SCHEMA_READY:
+        return
     with db.get_conn() as c:
         for sql in _SCHEMA_SQL:
             c.execute(sql)
         _ensure_columns(c)
+    key_after = db.schema_cache_key()
+    if key_after[2]:
+        _MA_SCHEMA_READY.add(key_after)
 
 
 def _is_valid_trading_minute(hhmm: str) -> bool:
@@ -227,6 +236,7 @@ def archive_bars(
         return {"code": code, "trade_date": trade_date, "inserted": 0, "revised": 0, "rejected": 0, "bar_kind": bar_kind}
 
     norm_rows = derive_amount_from_cumulative(rows, trade_date)
+    db.yield_if_patrol_active(max_wait=0.05)
     with db.get_conn() as c:
         ensure_schema(c)
         for r in norm_rows:

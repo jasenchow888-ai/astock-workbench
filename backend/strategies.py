@@ -1926,6 +1926,16 @@ def build_daily_reachable_universe(
     t_date = trade_date or now_beijing().date().isoformat()
     cfg_disc = get_settings().get("discovery", {})
     s_ids = list(strategy_ids or cfg_disc.get("strategies") or ["v1_ultrashort", "v2_slowbull"])
+    if not strategy_ids:
+        # v1.10.5 §3.2: user-selected monitoring templates (VCP / RPS / custom) join the reachable pre-filter so the
+        # scanner can run their causal intraday check. The 5-day-low research template has its own rotation pool.
+        try:
+            tpl_cfg = get_settings().get("monitor_templates") or {}
+            for sid in tpl_cfg.get("templates") or []:
+                if sid and sid != "v1_5d_low_research" and sid not in s_ids:
+                    s_ids.append(sid)
+        except Exception:
+            pass
     strat_objs: dict[str, dict] = {}
     for sid in s_ids:
         st = get_strategy(sid)
@@ -1956,6 +1966,7 @@ def build_daily_reachable_universe(
     missing_fundamental_warnings: dict[str, str] = {}
     kline_complete_count = 0
     kline_missing_count = 0
+    all_ret60_prev: dict[str, float] = {}
 
     has_any_ocf = any(v.get("ocf") is not None for v in f_map.values())
     has_any_verified_deduct = any(v.get("deduct_verified") and v.get("deduct_yoy") is not None for v in f_map.values())
@@ -2016,6 +2027,15 @@ def build_daily_reachable_universe(
         prior_60d_high = max(highs[-60:])
         hi20_prev = max(highs[-20:])
         avg_vol5 = sum(vols[-5:]) / 5.0 if len(vols) >= 5 else 0.0
+        # v1.10.5 §3.2: pre-market-known (completed prior bars only) VCP ratio & 60d return, same formula as compute_indicators
+        if len(prior_bars) >= 30:
+            _rr = (max(highs[-10:]) - min(lows[-10:])) / max(min(lows[-10:]), 0.01)
+            _rp = (max(highs[-30:-10]) - min(lows[-30:-10])) / max(min(lows[-30:-10]), 0.01)
+            vcp_ratio_prev = round(_rr / _rp, 2) if _rp > 0 else 1.0
+        else:
+            vcp_ratio_prev = 1.0
+        ret60_prev = round((closes[-1] / closes[-60] - 1.0) * 100.0, 2) if len(closes) >= 60 and closes[-60] > 0 else 0.0
+        all_ret60_prev[c] = ret60_prev
 
         # Real amount sum of previous 19 completed trading days (NO synthetic fallback!)
         prev19_bars = prior_bars[-19:]
@@ -2102,7 +2122,18 @@ def build_daily_reachable_universe(
                 "float_shares": float_map.get(c),
                 "insufficient_history_60": False,
                 "fund": fund,
+                "vcp_ratio_prev": vcp_ratio_prev,
+                "ret60_prev": ret60_prev,
             }
+
+    # v1.10.5 §3.2: RPS percentile from the PRIOR completed trading day (pre-market known, causal; same
+    # bisect formula as the daily screen). Intraday RPS is NOT recomputed from live prices.
+    if all_ret60_prev:
+        _rets_sorted = sorted(all_ret60_prev.values())
+        _tot = max(len(_rets_sorted), 1)
+        for _c, _m in reachable_map.items():
+            _r = all_ret60_prev.get(_c)
+            _m["rps_prev"] = round((bisect.bisect_right(_rets_sorted, _r) / _tot) * 100.0, 1) if _r is not None else None
 
     full_universe_count = len(all_codes)
     kline_complete_pct = round((kline_complete_count / full_universe_count) * 100.0, 1) if full_universe_count > 0 else 0.0

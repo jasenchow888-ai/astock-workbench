@@ -1,0 +1,21 @@
+{
+  "ok": true,
+  "checks": {
+    "title_has_v1105": true,
+    "settings_monitor_templates_rendered": true,
+    "settings_p0_p4_table_rendered": true,
+    "settings_prep_schedule_rendered": true,
+    "ops_why_no_alert_rendered": true,
+    "ops_premarket_8_items": true,
+    "ops_alert_review_rendered": true,
+    "calc_oneclick_rendered": true,
+    "mobile_viewport_loaded": true
+  },
+  "page_errors": [],
+  "screenshots": [
+    "docs/reports/v1105/screenshots/01_settings_p0_p4_templates.png",
+    "docs/reports/v1105/screenshots/02_operations_health_readiness.png",
+    "docs/reports/v1105/screenshots/03_chart_oneclick_calculator.png",
+    "docs/reports/v1105/screenshots/04_mobile_viewport_390x844.png"
+  ]
+}

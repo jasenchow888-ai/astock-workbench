@@ -1599,25 +1599,25 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
             "data": ex,
         }
 
-    bars, is_demo_bars = md_mod.load_stock_bars(code, limit=200)
-    prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
-    mkt = get_market_thermometer()
-    mkt_level = str(mkt.get("level") or "unknown")
-    idx_bars: list[dict] = []
     try:
-        ib, idx_demo = md_mod.load_index_bars()
-        if not idx_demo:
-            idx_bars = ib
-    except Exception:
-        idx_bars = []
-    fmap = md_mod.load_fundamentals_map() or {}
-    umap = md_mod.load_universe_map() or {}
-    sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
-    stock_name = (umap.get(code) or {}).get("name") or code
-    ctx = feature_store.get_latest_market_and_sector_context(
-        prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars
-    )
-    try:
+        bars, is_demo_bars = md_mod.load_stock_bars(code, limit=200)
+        prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
+        mkt = get_market_thermometer()
+        mkt_level = str(mkt.get("level") or "unknown")
+        idx_bars: list[dict] = []
+        try:
+            ib, idx_demo = md_mod.load_index_bars()
+            if not idx_demo:
+                idx_bars = ib
+        except Exception:
+            idx_bars = []
+        fmap = md_mod.load_fundamentals_map() or {}
+        umap = md_mod.load_universe_map() or {}
+        sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
+        stock_name = (umap.get(code) or {}).get("name") or code
+        ctx = feature_store.get_latest_market_and_sector_context(
+            prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars
+        )
         if version == "V0":
             samples = _load_similarity_corpus(prior_day, code, sector=sector)
             res = traj_mod.generate_v0(
@@ -1666,7 +1666,24 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
         else:
             raise ValueError("版本仅支持 V0 / V1 / V2")
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        return {
+            "ok": False,
+            "status": "rejected_by_guard",
+            "version": version,
+            "trade_date": day,
+            "message": str(exc),
+            "data": None,
+        }
+    except Exception as exc:
+        operations.event("forecast", "TRAJECTORY_GENERATE_ERROR", correlation=f"{code}:{version}:{type(exc).__name__}:{exc}"[:180])
+        return {
+            "ok": False,
+            "status": "runtime_error",
+            "version": version,
+            "trade_date": day,
+            "message": f"生成 {version} 时发生异常（已记录日志，不产生 500 崩溃）：{type(exc).__name__}: {exc}",
+            "data": None,
+        }
     return {"ok": True, "version": version, "data": res}
 
 @app.post("/api/stocks/{code}/trajectory/verify-node")
@@ -2406,10 +2423,129 @@ def api_list_alerts(after: int | None = None, history: bool = False):
                          "pending_confirmation" if outcome=="platform_accepted" else outcome)
                     for ch, outcome in a["delivery"].items()
                 }
+    try:
+        from backend import alert_policy as _ap
+        alerts = _ap.annotate_alerts(alerts)
+    except Exception:
+        pass
     return {
         "alerts": alerts, "unread": db.unread_count(),
         "ledger": store.data.get("id", "test"), "instance": store.data.get("revision", ""),
     }
+
+
+@app.post("/api/alerts/{alert_id}/mark")
+def api_mark_alert(alert_id: int, payload: dict):
+    from backend import alert_policy as _ap
+    try:
+        return _ap.mark_alert(alert_id, str(payload.get("mark") or ""), str(payload.get("note") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/monitor_templates")
+def api_v1105_get_monitor_templates():
+    from backend import monitor_templates as _mt
+    return {
+        "config": _mt.get_monitor_config(),
+        "templates": _mt.list_selectable_templates(),
+        "alert_modes": _mt.ALERT_MODES,
+        "match_modes": _mt.MATCH_MODES,
+    }
+
+
+@app.post("/api/v1105/monitor_templates")
+def api_v1105_save_monitor_templates(payload: dict):
+    from backend import monitor_templates as _mt
+    try:
+        cfg = _mt.save_monitor_config(payload or {})
+        invalidate_universe_cache()
+        return {"ok": True, "config": cfg}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/alert_policy")
+def api_v1105_get_alert_policy():
+    from backend import alert_policy as _ap
+    return {
+        "policy": _ap.get_policy(),
+        "catalog": _ap.catalog_payload(),
+        "today_stats": _ap.daily_stats(),
+    }
+
+
+@app.post("/api/v1105/alert_policy")
+def api_v1105_save_alert_policy(payload: dict):
+    from backend import alert_policy as _ap
+    try:
+        pol = _ap.save_policy(payload or {})
+        return {"ok": True, "policy": pol}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/alert_stats")
+def api_v1105_alert_stats(
+    day: str | None = None,
+    priority: str | None = None,
+    ab_type: str | None = None,
+    stage: str | None = None,
+    cycle_filter: str = "all",
+    limit: int = 200,
+):
+    from backend import v1105_workbench as _wb
+    return _wb.alert_review_stats(
+        day=day, priority=priority, ab_type=ab_type, stage=stage,
+        cycle_filter=cycle_filter, limit=max(1, min(1000, int(limit))),
+    )
+
+
+@app.post("/api/v1105/calc/plan")
+def api_v1105_calc_plan(payload: dict):
+    from backend import v1105_workbench as _wb
+    try:
+        return _wb.build_calculator_plan(payload or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/premarket/readiness")
+def api_v1105_premarket_readiness():
+    from backend import v1105_workbench as _wb
+    return _wb.premarket_readiness_check()
+
+
+@app.get("/api/v1105/premarket/funnel_report")
+def api_v1105_premarket_funnel(
+    strategy_id: str | None = None,
+    strategy_ids: str | None = None,
+    set_mode: str = "union",
+):
+    from backend import v1105_workbench as _wb
+    sids = [s.strip() for s in str(strategy_ids).split(",") if s.strip()] if strategy_ids else None
+    return _wb.premarket_funnel_report(strategy_id=strategy_id, strategy_ids=sids, set_mode=set_mode)
+
+
+@app.get("/api/v1105/prep_schedule")
+def api_v1105_get_prep_schedule():
+    from backend import v1105_workbench as _wb
+    return _wb.get_prep_schedule()
+
+
+@app.post("/api/v1105/prep_schedule")
+def api_v1105_save_prep_schedule(payload: dict):
+    from backend import v1105_workbench as _wb
+    try:
+        return {"ok": True, "schedule": _wb.save_prep_schedule(payload or {})}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/health/why_no_alert")
+def api_v1105_why_no_alert():
+    from backend import v1105_workbench as _wb
+    return _wb.why_no_alert_diagnostics()
 
 
 @app.post("/api/alerts/{alert_id}/received")
