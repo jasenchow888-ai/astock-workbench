@@ -1743,6 +1743,30 @@ def load_stock_bars(code: str, limit: int = 160) -> tuple[list[dict], bool]:
     return _generate_demo_klines(c, min(limit, 120)), True
 
 
+# v1.10.5 §8.4-1: network-free counters, asserted by tests that the cache-only path never touches remote sources.
+CACHE_ONLY_STATS: dict[str, int] = {"calls": 0, "hits": 0, "misses": 0}
+
+
+def load_stock_bars_cache_only(code: str, limit: int = 160) -> tuple[list[dict], bool]:
+    """v1.10.5 §8.4-1: TRUE cache-only daily loader (local CSV only, never Tencent/Sina, never demo).
+
+    Returns ``(bars, missing)``. ``missing=True`` means no usable local file exists; callers must then
+    enqueue the rate-limited async backfill instead of blocking the monitoring thread on a network call.
+    """
+    c = str(code).zfill(6)
+    CACHE_ONLY_STATS["calls"] += 1
+    data_dir, has_real = resolve_data_dir()
+    if has_real:
+        p = os.path.join(data_dir, f"{c}.csv")
+        if os.path.exists(p):
+            bars = _read_csv_bars(p)
+            if bars:
+                CACHE_ONLY_STATS["hits"] += 1
+                return bars[-limit:], False
+    CACHE_ONLY_STATS["misses"] += 1
+    return [], True
+
+
 _FORECAST_DAILY_REFRESH_TS: dict[str, float] = {}
 _FORECAST_DAILY_REFRESH_COOLDOWN_SEC = 180.0
 
@@ -1934,13 +1958,28 @@ def load_stock_bars_for_forecast(
         ]
         return max(ds) if ds else ""
 
-    bars, is_demo = load_stock_bars(c, limit=limit)
+    if allow_remote_refresh:
+        bars, is_demo = load_stock_bars(c, limit=limit)
+        cache_missing = False
+    else:
+        # v1.10.5 §8.4-1: hot paths (allow_remote_refresh=False) must NEVER fall through to a synchronous
+        # network request inside load_stock_bars(); read local files only.
+        bars, cache_missing = load_stock_bars_cache_only(c, limit=limit)
+        is_demo = False
     if is_demo or not bars:
         # Even if legacy/default dir has only demo, check if independent raw_daily_cache already exists for this stock
         cached_raw = _read_raw_daily_cache(c, limit=limit)
         if cached_raw:
             bars = cached_raw
             is_demo = False
+        elif cache_missing:
+            return {
+                "ok": False, "fresh": False, "status": "cache_missing", "is_demo": False,
+                "data_source_error": False, "source": "cache_only", "last_date": "",
+                "expected_date": exp_date, "bars": [], "price_basis": PRICE_BASIS_UNKNOWN,
+                "corporate_action_detected": False, "confirmed_close_phase": confirmed_phase,
+                "reason": "仅缓存模式：本地无该股日线缓存，已交由限流异步补采（不阻塞监控与风控）",
+            }
         else:
             return {
                 "ok": False, "fresh": False, "status": "demo_rejected", "is_demo": True,
@@ -2343,7 +2382,11 @@ def load_stock_bars_for_ab_research(
     trend_bars: list[dict] = []
     trend_basis = PRICE_BASIS_RAW if verified else str(res.get("price_basis") or PRICE_BASIS_UNKNOWN)
     if not verified:
-        local_b, local_demo = load_stock_bars(c, limit=limit)
+        if allow_remote_refresh:
+            local_b, local_demo = load_stock_bars(c, limit=limit)
+        else:
+            local_b, _missing = load_stock_bars_cache_only(c, limit=limit)
+            local_demo = False
         if local_b and not local_demo:
             trend_bars = list(local_b)
             trend_basis = infer_bars_price_basis(trend_bars[-60:], default=PRICE_BASIS_UNKNOWN)

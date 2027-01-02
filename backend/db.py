@@ -1740,6 +1740,18 @@ def reserve_opportunity_event(
 
             # Chapter 2.3: Same-stage dedup, but state escalation (higher rank) or re-arming after voided is ALLOWED!
             same_code_rows = [r for r in obs_rows if r["code"] == code]
+            # v1.10.5 §5.2: an independent, debounced research cycle (left the watch zone and came back) is scoped by
+            # its explicit research_cycle id. Only OBSERVATION rows carrying the same marker are compared; formal
+            # quota / cash / per-code formal dedup are never reached from observation_mode.
+            new_cycle_marker = ev_payload_dict.get("research_cycle")
+            if new_cycle_marker is not None:
+                def _row_cycle(r):
+                    try:
+                        return json.loads(r["payload_json"] or "{}").get("research_cycle")
+                    except Exception:
+                        return None
+                same_code_rows = [r for r in same_code_rows if _row_cycle(r) in (None, new_cycle_marker)
+                                  and not (_row_cycle(r) is None and int(new_cycle_marker) > 1)]
             if same_code_rows:
                 last_stage = ""
                 last_rank = 0
