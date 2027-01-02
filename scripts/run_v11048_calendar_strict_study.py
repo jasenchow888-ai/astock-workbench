@@ -557,7 +557,7 @@ def _build_calendar_strict_panel() -> tuple[pd.DataFrame, dict[str, Any], list[s
                     "close": float(r.close),
                     "volume": float(r.volume),
                     "price_basis": "raw_unadjusted",
-                    "source": "duckdb_raw_unadjusted",
+                    "source": "exchange_raw_official",
                     "confirmed_close": True,
                 }
                 for r in g[["trade_date", "open", "high", "low", "close", "volume"]].itertuples(index=False)

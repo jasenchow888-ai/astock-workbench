@@ -94,7 +94,7 @@ class V1104FullAuditTests(unittest.TestCase):
 
         db.save_settings({"discovery": {"push_live_enabled": True, "v1_research_external_push": True}})
 
-        def _fake_bars(c):
+        def _fake_bars(c, limit=160):
             if c == codes[0]:
                 raise RuntimeError("injected_disk_error_for_audit")
             return (bars, False)
@@ -155,6 +155,7 @@ class V1104FullAuditTests(unittest.TestCase):
             patch.object(monitor, "get_market_thermometer", return_value=market_red),
             patch.object(monitor, "fetch_realtime_quotes", return_value=q_map),
             patch.object(monitor, "local_holding_bars", return_value=bars),
+            patch.object(md, "load_stock_bars", return_value=(bars, False)),
             patch.object(ma, "get_bars", return_value=m1_three),
             patch.object(monitor, "enqueue_external_alert", return_value={"ok": True, "outcome": "queued", "channels": ["dingtalk"]}) as mock_enq,
         ):

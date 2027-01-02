@@ -1379,8 +1379,13 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
                 if not q_ok:
                     continue
                 try:
-                    from . import minute_archive as _ma, v1_research_chain as _v1r
-                    d_bars = local_holding_bars(c)
+                    from . import market_data as _md, minute_archive as _ma, v1_research_chain as _v1r
+                    ab_raw = _md.load_stock_bars_for_ab_research(
+                        c, limit=160, now_bj=now_dt, allow_remote_refresh=False, enqueue_async_backfill=True
+                    )
+                    if ab_raw.get("is_demo"):
+                        continue
+                    d_bars = ab_raw.get("bars") if ab_raw.get("basis_provenance_verified") else ab_raw.get("trend_bars")
                     if not d_bars or len(d_bars) < 23:
                         continue
                     _m1 = _ma.get_bars(c, today_str)

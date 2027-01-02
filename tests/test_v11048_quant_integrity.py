@@ -103,7 +103,7 @@ class TestV11048QuantIntegrity(unittest.TestCase):
 
     # ---------- Item 1 & 7: Report Integrity, Version & Preservation ----------
     def test_01_version_storage_and_report_preservation(self):
-        self.assertEqual(APP_VERSION, "1.10.4.8")
+        self.assertIn(APP_VERSION, ("1.10.4.8", "1.10.4.9"))
         self.assertEqual(storage.VERSION, "1.8.0")
         p47 = REPO / "docs" / "reports" / "v11047" / "v11047_ab_and_precision_study.json"
         p48 = REPO / "docs" / "reports" / "v11048" / "v11048_ab_and_precision_study.json"
@@ -270,37 +270,37 @@ class TestV11048QuantIntegrity(unittest.TestCase):
             #    AND a 2026 row (which MUST be excluded from cohort='forward_2027')
             #    AND a second config_fingerprint row (whose denominator MUST stay isolated!)
             rows = [
-                # Event E1 (2027-01-05 10:00->10:05): ALL 3 models present (comparable!)
+                # Event E1 (2027-01-05 10:00->10:05): ALL 3 models present (comparable & causally proved!)
                 ("p_ewma_1", "600519", "2027-01-05", 5, "intraday_rolling", "ewma_5m@v1@fpA@live", "v1.9.4-rolling-2",
                  "2027-01-05 10:00:10", "10:00", "10:05", 10.0, 0.0, 10.0, 9.9, 10.1, 0.002, "morning", "flat",
-                 "ewma_log_return", "live", "fpA", "type_a_uptrend_pullback", "verified", 0, 10.05, 0.05, 0.005, 0.05, 1, 0, 0.2),
+                 "ewma_log_return", "live", "fpA", "type_a_uptrend_pullback", "2027-01-05 09:59:30", "snapshot_verified", "verified", 0, 10.05, 0.05, 0.005, 0.05, 1, 0, 0.2),
                 ("p_mom_1", "600519", "2027-01-05", 5, "intraday_rolling", "mom_5m@v1@fpA@live", "v1.9.4-rolling-2",
                  "2027-01-05 10:00:10", "10:00", "10:05", 10.0, 0.003, 10.03, 9.93, 10.13, 0.002, "morning", "up",
-                 "momentum_reversion", "live", "fpA", "type_a_uptrend_pullback", "verified", 0, 10.05, 0.02, 0.002, 0.05, 1, 1, 0.2),
+                 "momentum_reversion", "live", "fpA", "type_a_uptrend_pullback", "2027-01-05 09:59:30", "snapshot_verified", "verified", 0, 10.05, 0.02, 0.002, 0.05, 1, 1, 0.2),
                 ("p_kal_1", "600519", "2027-01-05", 5, "intraday_rolling", "kal_5m@v1@fpA@live", "v1.9.4-rolling-2",
                  "2027-01-05 10:00:10", "10:00", "10:05", 10.0, 0.002, 10.02, 9.92, 10.12, 0.002, "morning", "up",
-                 "kalman_local_trend", "live", "fpA", "type_a_uptrend_pullback", "verified", 0, 10.05, 0.03, 0.003, 0.05, 1, 1, 0.2),
+                 "kalman_local_trend", "live", "fpA", "type_a_uptrend_pullback", "2027-01-05 09:59:30", "snapshot_verified", "verified", 0, 10.05, 0.03, 0.003, 0.05, 1, 1, 0.2),
                 # Event E2 (2027-01-06 10:10->10:15): ONLY ewma (legacy missing cutoff_ab_type='') -> NOT comparable, NOT in causal type_a!
                 ("p_ewma_leg", "600519", "2027-01-06", 5, "intraday_rolling", "ewma_5m@v1@fpA@live", "v1.9.4-rolling-2",
                  "2027-01-06 10:10:10", "10:10", "10:15", 10.0, 0.0, 10.0, 9.9, 10.1, 0.002, "morning", "flat",
-                 "ewma_log_return", "live", "fpA", "", "verified", 0, 10.04, 0.04, 0.004, 0.04, 1, 0, 0.2),
+                 "ewma_log_return", "live", "fpA", "", "", "", "verified", 0, 10.04, 0.04, 0.004, 0.04, 1, 0, 0.2),
                 # Different fingerprint fpB pending row -> MUST NOT inflate fpA's generated_total!
                 ("p_ewma_fpB", "600519", "2027-01-06", 5, "intraday_rolling", "ewma_5m@v1@fpB@live", "v1.9.4-rolling-2",
                  "2027-01-06 10:20:10", "10:20", "10:25", 10.0, 0.0, 10.0, 9.9, 10.1, 0.002, "morning", "flat",
-                 "ewma_log_return", "live", "fpB", "", "pending", 0, None, None, None, None, None, None, None),
+                 "ewma_log_return", "live", "fpB", "", "", "", "pending", 0, None, None, None, None, None, None, None),
                 # 2026 row -> MUST be excluded from cohort='forward_2027'!
                 ("p_ewma_2026", "600519", "2026-12-30", 5, "intraday_rolling", "ewma_5m@v1@fpA@live", "v1.9.4-rolling-2",
                  "2026-12-30 10:00:10", "10:00", "10:05", 10.0, 0.0, 10.0, 9.9, 10.1, 0.002, "morning", "flat",
-                 "ewma_log_return", "live", "fpA", "type_a_uptrend_pullback", "verified", 0, 10.05, 0.05, 0.005, 0.05, 1, 0, 0.2),
+                 "ewma_log_return", "live", "fpA", "type_a_uptrend_pullback", "2026-12-30 09:59:00", "snapshot_verified", "verified", 0, 10.05, 0.05, 0.005, 0.05, 1, 0, 0.2),
             ]
             c.executemany(
                 """INSERT INTO rolling_predictions (
                     pred_id, code, trade_date, horizon_min, tier, model_name, model_version,
                     issued_at, data_cutoff_time, target_time, ref_price, pred_return, pred_price,
                     pred_low, pred_high, ewma_vol, session_bucket, direction,
-                    model_family, run_mode, config_fingerprint, cutoff_ab_type, status, is_cross_session,
+                    model_family, run_mode, config_fingerprint, cutoff_ab_type, cutoff_ab_ts, cutoff_ab_provenance, status, is_cross_session,
                     actual_price, abs_error, rel_error, baseline_abs_error, in_band, direction_hit, interval_score
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 rows,
             )
             # Mutate v1_research_signal_states AFTER cutoff to type_b for 2027-01-05 and type_a for legacy 2027-01-06!

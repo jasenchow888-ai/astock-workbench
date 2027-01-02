@@ -14,7 +14,7 @@ import re
 import uuid
 from typing import Any
 
-from . import db, ledger, rolling_forecast
+from . import db, ledger, market_data, rolling_forecast
 
 V1_5D_RESEARCH_ID = "v1_5d_low_research"
 AB_CLASSIFICATION_SPEC_VERSION = "v1.10.4.7-ab-pre-reg-v1"
@@ -112,6 +112,7 @@ def _ensure_state_columns(conn) -> None:
         "ab_type": "TEXT NOT NULL DEFAULT 'insufficient_evidence'",
         "breakout_status": "TEXT NOT NULL DEFAULT 'insufficient_evidence'",
         "state_changed_at": "TEXT NOT NULL DEFAULT ''",
+        "ab_updated_at": "TEXT NOT NULL DEFAULT ''",
         "rearm_condition": "TEXT NOT NULL DEFAULT ''",
         "unmet_json": "TEXT NOT NULL DEFAULT '[]'",
     }
@@ -122,8 +123,8 @@ def _ensure_state_columns(conn) -> None:
 
 
 def ensure_state_schema(conn=None) -> None:
-    """Additive table for persistent V1-research 6-stage signal states (zero impact on storage VERSION)."""
-    sql = """
+    """Additive tables for persistent V1-research 6-stage signal states & immutable causal A/B snapshots (zero impact on storage VERSION)."""
+    sql_state = """
     CREATE TABLE IF NOT EXISTS v1_research_signal_states (
         trade_date TEXT NOT NULL,
         code TEXT NOT NULL,
@@ -138,13 +139,34 @@ def ensure_state_schema(conn=None) -> None:
         PRIMARY KEY (trade_date, code, source)
     )
     """
+    sql_snap = """
+    CREATE TABLE IF NOT EXISTS v1_research_ab_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        trade_date TEXT NOT NULL,
+        code TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'dynamic',
+        recorded_at TEXT NOT NULL,
+        ab_type TEXT NOT NULL,
+        stage TEXT NOT NULL DEFAULT '',
+        evidence_json TEXT NOT NULL DEFAULT '[]',
+        price REAL
+    )
+    """
+    sql_snap_idx = (
+        "CREATE INDEX IF NOT EXISTS idx_v1r_ab_snap_lookup "
+        "ON v1_research_ab_snapshots(trade_date, code, recorded_at)"
+    )
     if conn is not None:
-        conn.execute(sql)
+        conn.execute(sql_state)
         _ensure_state_columns(conn)
+        conn.execute(sql_snap)
+        conn.execute(sql_snap_idx)
         return
     with db.get_conn() as c:
-        c.execute(sql)
+        c.execute(sql_state)
         _ensure_state_columns(c)
+        c.execute(sql_snap)
+        c.execute(sql_snap_idx)
 
 
 def get_persisted_state(trade_date: str, code: str, source: str = "dynamic") -> dict[str, Any] | None:
@@ -232,27 +254,62 @@ def save_persisted_state(
     hi_r = int(highest_rank if highest_rank is not None else rank)
     not_s = notified_stage if notified_stage is not None else stage
     not_r = int(notified_rank if notified_rank is not None else rank)
+    ev_str = json.dumps(evidence, ensure_ascii=False)
+    ab_str = str(ab_type or "insufficient_evidence")
     with db.get_conn() as c:
+        prev_row = c.execute(
+            "SELECT ab_type, evidence_json, ab_updated_at FROM v1_research_signal_states WHERE trade_date=? AND code=? AND source=?",
+            (trade_date, code, source),
+        ).fetchone()
+        if (
+            prev_row is not None
+            and str(prev_row[0] or "") == ab_str
+            and str(prev_row[1] or "") == ev_str
+            and str(prev_row[2] or "").strip() != ""
+        ):
+            ab_upd_ts = str(prev_row[2])
+        else:
+            ab_upd_ts = str(updated_at)
+
         c.execute(
             """INSERT OR REPLACE INTO v1_research_signal_states
                (trade_date, code, source, last_stage, last_rank, cycle_id,
                 last_price, formal_allowed, evidence_json, updated_at,
                 current_stage, current_rank, highest_stage, highest_rank,
                 notified_stage, notified_rank, event_id, ab_type,
-                breakout_status, state_changed_at, rearm_condition, unmet_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                breakout_status, state_changed_at, ab_updated_at, rearm_condition, unmet_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 trade_date, code, source, cur_s, cur_r, int(cycle_id),
                 price, 1 if formal_allowed else 0,
-                json.dumps(evidence, ensure_ascii=False), updated_at,
+                ev_str, updated_at,
                 cur_s, cur_r, hi_s, hi_r,
-                not_s, not_r, str(event_id or ""), str(ab_type or "insufficient_evidence"),
+                not_s, not_r, str(event_id or ""), ab_str,
                 str(breakout_status or "insufficient_evidence"),
                 str(state_changed_at or updated_at),
+                ab_upd_ts,
                 str(rearm_condition or ""),
                 json.dumps(unmet or [], ensure_ascii=False),
             ),
         )
+        # Append-only immutable causal A/B snapshot (records every change in ab_type/stage/evidence_json!)
+        last_snap = c.execute(
+            """SELECT ab_type, stage, evidence_json FROM v1_research_ab_snapshots
+               WHERE trade_date=? AND code=? AND source=? ORDER BY recorded_at DESC, id DESC LIMIT 1""",
+            (trade_date, code, source),
+        ).fetchone()
+        if (
+            last_snap is None
+            or str(last_snap[0] or "") != ab_str
+            or str(last_snap[1] or "") != str(cur_s)
+            or str(last_snap[2] or "") != ev_str
+        ):
+            c.execute(
+                """INSERT INTO v1_research_ab_snapshots
+                   (trade_date, code, source, recorded_at, ab_type, stage, evidence_json, price)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (trade_date, code, source, str(updated_at), ab_str, str(cur_s), ev_str, price),
+            )
 
 
 def list_persisted_states(trade_date: str | None = None, *, limit: int = 200) -> list[dict[str, Any]]:
@@ -433,6 +490,7 @@ def compute_v1_5d_low_features(
     now_bj: dt.datetime | None = None,
     require_fresh_quote: bool = False,
     is_demo_daily: bool = False,
+    trend_bars: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Compute strictly point-in-time V1 5-day-low features with explicit units & missingness.
 
@@ -563,40 +621,23 @@ def compute_v1_5d_low_features(
     if not l5_calendar_complete:
         missing.append("l5_calendar_gap_or_suspension")
 
-    # v1.10.4.8 #2: Strict price_basis & source provenance verification!
-    # NEVER treat missing price_basis, unknown source, or unverified uniform adjustment tag as verified raw real price!
+    # v1.10.4.9 Item 1: Strictly verify raw price provenance via canonical VERIFIED_RAW_SOURCES whitelist!
+    # NEVER rely on a source blacklist — ONLY market_data.assess_bars_raw_provenance() (VERIFIED_RAW_SOURCES) is accepted!
     recent_window = clean[-60:]
-    _KNOWN_BASES = {"raw_unadjusted", "qfq", "hfq"}
-    _UNKNOWN_SOURCES = {"", "unknown", "demo", "mock", "synthetic", "none", "legacy", "tencent_legacy", "unverified", "local_unverified"}
-    per_bar_bases = [str(b.get("price_basis") or "").strip().lower() for b in recent_window]
-    per_bar_sources = [str(b.get("source") or b.get("price_basis_source") or "").strip().lower() for b in recent_window]
-    present_bases = {x for x in per_bar_bases if x}
-    all_bars_have_basis = bool(recent_window) and all(x in _KNOWN_BASES for x in per_bar_bases)
-    all_bars_have_source = bool(recent_window) and all(s not in _UNKNOWN_SOURCES for s in per_bar_sources)
-    single_known_basis = (len(present_bases) == 1 and next(iter(present_bases)) in _KNOWN_BASES)
-    sole_basis = next(iter(present_bases)) if single_known_basis else ""
-
-    if not present_bases or not all_bars_have_basis:
-        price_basis_status = "unknown_or_missing_basis"
-        price_basis_consistent = False
-        raw_price_verified = False
-    elif not single_known_basis:
-        price_basis_status = "mixed_price_basis"
-        price_basis_consistent = False
-        raw_price_verified = False
-    elif not all_bars_have_source:
-        price_basis_status = "unverified_source"
-        price_basis_consistent = False
-        raw_price_verified = False
-    elif sole_basis == "raw_unadjusted":
-        price_basis_status = "verified_raw_unadjusted"
-        price_basis_consistent = True
-        raw_price_verified = True
-    else:
-        # Uniform qfq/hfq with known source: NOT raw real price — cannot silently equate to raw execution price!
-        price_basis_status = f"adjusted_only_{sole_basis}"
-        price_basis_consistent = False
-        raw_price_verified = False
+    raw_prov = market_data.assess_bars_raw_provenance(recent_window)
+    raw_price_verified = bool(raw_prov.get("verified"))
+    price_basis_status = str(raw_prov.get("status") or "unknown_basis")
+    price_basis_consistent = raw_price_verified
+    sole_basis = str(raw_prov.get("price_basis") or market_data.PRICE_BASIS_UNKNOWN)
+    verified_raw_source = str(raw_prov.get("primary_source") or "") if raw_price_verified else ""
+    verified_raw_evidence = str(raw_prov.get("evidence") or "") if raw_price_verified else ""
+    # Strictly distinguish execution price basis (verified raw only) vs trend research price basis
+    execution_price_basis = market_data.PRICE_BASIS_RAW if raw_price_verified else "unverified"
+    trend_price_basis = (
+        market_data.infer_bars_price_basis(trend_bars[-60:], default=market_data.PRICE_BASIS_UNKNOWN)
+        if trend_bars
+        else sole_basis
+    )
 
     corporate_action_warning = any(bool(b.get("corporate_action") or b.get("ex_dividend")) for b in clean[-10:])
     # Heuristic sharp overnight drop (> 11.5% without explicit flag) flagged as potential ex-div/corporate action
@@ -782,9 +823,11 @@ def compute_v1_5d_low_features(
         "quote_meta": q_meta,
         "price_basis": price_basis,
         "price_basis_status": price_basis_status,
+        "price_basis_source": verified_raw_source,
+        "price_basis_evidence": verified_raw_evidence,
         "raw_price_verified": raw_price_verified,
-        "execution_price_basis": "raw_unadjusted" if raw_price_verified else (sole_basis or "unknown"),
-        "trend_price_basis": sole_basis if single_known_basis else ("mixed_inconsistent" if len(present_bases) > 1 else "unknown"),
+        "execution_price_basis": execution_price_basis,
+        "trend_price_basis": trend_price_basis,
         "price_basis_consistent": price_basis_consistent,
         "corporate_action_warning": corporate_action_warning,
         "ref_price": round(ref_price, 4),
