@@ -4225,9 +4225,14 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
     daily_minute_breakdown: list[dict[str, Any]] = []
     sample_completeness_rate_pct: float | None = None
     protocol_valid_trading_days = 0
+    single_stock_complete_days = 0
+    missing_target_pool_days = 0
+    excluded_invalid_minute_rows = 0
     single_stock_warning = False
     minute_criteria = (
-        "正式研究有效日要求：真实交易日、单股≥240根已完成1m真实OHLCV、且当日完整股票覆盖率≥80%（目标池≥3只时方免单股样本警告）"
+        "正式多股研究有效日要求：真实交易日、存在事前登记目标采集池(minute_monitor_windows且目标≥3只)、"
+        "单股精确覆盖全部240根合法交易时段已完成真实1m OHLCV（排除时段外/演示/未来分钟）、"
+        "且目标池内完整股票数≥3且覆盖率≥80%。单股完整日仅计入该股个人归档；探索30日与正式留出50日严格不重叠。"
     )
 
     conn = _open_readonly_conn()
@@ -4306,59 +4311,107 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
                     today_cum["reused_frozen_today"] = int(re1[1] or 0)
 
             if _table_exists_ro(conn, "minute_bars"):
-                # P0-04: Strictly count valid CN trading dates & complete stocks vs monitored target pool!
-                m_rows = conn.execute(
-                    """SELECT trade_date, code, COUNT(DISTINCT minute_time) AS cnt
-                       FROM minute_bars
-                       WHERE bar_kind='minute_ohlc' AND complete=1
-                         AND open > 0 AND high >= low AND close > 0
-                       GROUP BY trade_date, code"""
-                ).fetchall()
-                target_by_day: dict[str, set[str]] = {}
-                if _table_exists_ro(conn, "minute_monitor_windows"):
-                    for wr in conn.execute("SELECT trade_date, code FROM minute_monitor_windows").fetchall():
-                        tdw, cdw = str(wr[0] or ""), str(wr[1] or "")
-                        if tdw and cdw and ledger.trading(tdw):
-                            target_by_day.setdefault(tdw, set()).add(cdw)
+                # v1.10.4.8 #4: Exact 240 canonical CN regular trading-session minutes (NEVER raw COUNT>=240!),
+                # exclude off-session / demo / future / non-trading-day bars, require pre-recorded target pool,
+                # never count single-stock complete days as multi-stock protocol_valid_trading_days,
+                # and strictly separate exploration (first 30 valid days) vs holdout (subsequent 50 valid days)!
+                from . import minute_archive as _ma_mod
 
-                complete_by_day: dict[str, set[str]] = {}
+                valid_mins_240 = set(_ma_mod._TRADING_MINUTES_240)
+                expected_min_cnt = len(valid_mins_240)
+                mb_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(minute_bars)").fetchall()}
+                has_src_col = "source" in mb_cols
+                sel_sql = (
+                    "SELECT trade_date, code, minute_time, source FROM minute_bars "
+                    "WHERE bar_kind='minute_ohlc' AND complete=1 AND open > 0 AND high >= low AND close > 0"
+                    if has_src_col
+                    else "SELECT trade_date, code, minute_time, '' AS source FROM minute_bars "
+                         "WHERE bar_kind='minute_ohlc' AND complete=1 AND open > 0 AND high >= low AND close > 0"
+                )
+                _BAD_MIN_SRCS = {"demo", "mock", "synthetic"}
+                valid_min_by_day_code: dict[tuple[str, str], set[str]] = {}
                 observed_by_day: dict[str, set[str]] = {}
-                stocks_complete: set[str] = set()
                 all_d: set[str] = set()
-                total_pairs = 0
-                complete_pairs = 0
 
-                for mr in m_rows:
-                    td = str(mr[0] or "")
+                for mr in conn.execute(sel_sql).fetchall():
+                    td = str(mr[0] or "")[:10]
                     cd = str(mr[1] or "")
-                    cnt = int(mr[2] or 0)
-                    if not td or not ledger.trading(td):
+                    mt = str(mr[2] or "")[:5]
+                    src = str(mr[3] or "").strip().lower()
+                    if (
+                        not td
+                        or not cd
+                        or not ledger.trading(td)
+                        or td > today_str
+                        or (td == today_str and mt >= now_hhmm)
+                        or mt not in valid_mins_240
+                        or src in _BAD_MIN_SRCS
+                    ):
+                        excluded_invalid_minute_rows += 1
                         continue
                     all_d.add(td)
                     observed_by_day.setdefault(td, set()).add(cd)
-                    if cnt >= 240:
+                    valid_min_by_day_code.setdefault((td, cd), set()).add(mt)
+
+                target_by_day: dict[str, set[str]] = {}
+                if _table_exists_ro(conn, "minute_monitor_windows"):
+                    for wr in conn.execute("SELECT trade_date, code FROM minute_monitor_windows").fetchall():
+                        tdw, cdw = str(wr[0] or "")[:10], str(wr[1] or "")
+                        if tdw and cdw and ledger.trading(tdw) and tdw <= today_str:
+                            target_by_day.setdefault(tdw, set()).add(cdw)
+
+                complete_by_day: dict[str, set[str]] = {}
+                stocks_complete: set[str] = set()
+                for (td, cd), mset in valid_min_by_day_code.items():
+                    if len(mset) == expected_min_cnt:
                         complete_by_day.setdefault(td, set()).add(cd)
                         stocks_complete.add(cd)
                         per_stock_complete_days[cd] = per_stock_complete_days.get(cd, 0) + 1
 
+                total_pairs = 0
+                complete_pairs = 0
                 for td in sorted(all_d | set(target_by_day.keys()), reverse=True):
-                    tgt_set = target_by_day.get(td) or observed_by_day.get(td) or set()
+                    prerec_targets = target_by_day.get(td) or set()
+                    has_prerec = len(prerec_targets) > 0
                     comp_set = complete_by_day.get(td) or set()
-                    tgt_n = len(tgt_set | comp_set)
-                    comp_n = len(comp_set)
-                    cov_pct = round(100.0 * comp_n / tgt_n, 1) if tgt_n > 0 else 0.0
-                    total_pairs += tgt_n
-                    complete_pairs += comp_n
-                    is_proto_day = bool(comp_n >= 1 and cov_pct >= 80.0 and (tgt_n >= 3 or (tgt_n > 0 and comp_n == tgt_n)))
+                    if has_prerec:
+                        tgt_n = len(prerec_targets)
+                        comp_in_tgt = len(comp_set & prerec_targets)
+                        cov_pct: float | None = round(100.0 * comp_in_tgt / tgt_n, 1)
+                        total_pairs += tgt_n
+                        complete_pairs += comp_in_tgt
+                        denom_status = "prerecorded_target_pool"
+                    else:
+                        tgt_n = 0
+                        comp_in_tgt = 0
+                        cov_pct = None
+                        denom_status = "missing_prerecorded_targets"
+                        if comp_set:
+                            missing_target_pool_days += 1
+
+                    # Strict multi-stock protocol day: requires pre-recorded target pool (>=3 stocks),
+                    # >=3 complete stocks inside target pool, and >=80% target coverage!
+                    is_proto_day = bool(
+                        has_prerec
+                        and tgt_n >= 3
+                        and comp_in_tgt >= 3
+                        and cov_pct is not None
+                        and cov_pct >= 80.0
+                    )
                     if is_proto_day:
                         protocol_valid_trading_days += 1
+                    elif len(comp_set) >= 1 and (not has_prerec or tgt_n < 3 or comp_in_tgt < 3):
+                        single_stock_complete_days += 1
+
                     daily_minute_breakdown.append({
                         "trade_date": td,
-                        "complete_stock_count": comp_n,
+                        "complete_stock_count": len(comp_set),
+                        "complete_in_target_count": comp_in_tgt,
                         "target_stock_count": tgt_n,
                         "stock_coverage_pct": cov_pct,
+                        "denominator_status": denom_status,
                         "protocol_valid": is_proto_day,
-                        "single_stock_only": comp_n == 1 and tgt_n < 3,
+                        "single_stock_only": bool(len(comp_set) >= 1 and not is_proto_day),
                     })
 
                 minute_days_any = len(all_d)
@@ -4366,7 +4419,7 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
                 minute_stock_coverage = len(stocks_complete)
                 minute_latest_date = max(all_d) if all_d else ""
                 sample_completeness_rate_pct = round(100.0 * complete_pairs / total_pairs, 1) if total_pairs > 0 else None
-                if minute_days_complete > 0 and minute_stock_coverage < 3:
+                if minute_days_complete > 0 and (protocol_valid_trading_days == 0 or minute_stock_coverage < 3):
                     single_stock_warning = True
         finally:
             conn.close()
@@ -4382,6 +4435,10 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
             "reached": cur >= target,
             "description": desc,
         }
+
+    # Strictly disjoint exploration (first 30 protocol-valid days) vs independent holdout (next 50 protocol-valid days)
+    exploration_valid_days = min(protocol_valid_trading_days, 30)
+    holdout_valid_days = max(0, protocol_valid_trading_days - 30)
 
     return {
         "protocol_version": FORWARD_PROTOCOL_VERSION,
@@ -4411,6 +4468,11 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
         "minute_archive_progress": {
             "complete_trading_days": minute_days_complete,
             "protocol_valid_trading_days": protocol_valid_trading_days,
+            "exploration_valid_days": exploration_valid_days,
+            "holdout_valid_days": holdout_valid_days,
+            "single_stock_complete_days": single_stock_complete_days,
+            "missing_target_pool_days": missing_target_pool_days,
+            "excluded_invalid_minute_rows": excluded_invalid_minute_rows,
             "any_trading_days": minute_days_any,
             "complete_stock_coverage": minute_stock_coverage,
             "per_stock_complete_days": per_stock_complete_days,
@@ -4420,8 +4482,8 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
             "latest_minute_date": minute_latest_date,
             "criteria": minute_criteria,
             "milestones": [
-                _ms("分钟探索研究（协议有效交易日）", protocol_valid_trading_days, 30, "个协议有效完整交易日", "须满足单股≥240根完成1m且当日覆盖率≥80%，单日仅1股完整会显式警告"),
-                _ms("分钟正式留出研究（后续独立样本）", protocol_valid_trading_days, 50, "个协议有效完整交易日", "在探索样本之后独立积累满足50日协议的留出验证日"),
+                _ms("分钟探索研究（前30个协议有效日）", exploration_valid_days, 30, "个协议有效交易日", "须事前登记目标池≥3只、精准240根合法交易时段1m且覆盖率≥80%；单股完整日仅计入个人归档"),
+                _ms("分钟正式留出研究（独立后续50日）", holdout_valid_days, 50, "个独立留出有效日", "严格与前30日探索样本不重叠，仅在第31个协议有效日起累计"),
             ],
         },
         "runtime_env": get_runtime_environment_summary(model_dir),
@@ -4429,8 +4491,19 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
 
 
 def load_v11047_precision_study() -> dict[str, Any] | None:
-    """Load the versioned v1.10.4.7 A/B + 471-stock deep precision breakdown study JSON if present."""
+    """Load the archived v1.10.4.7 A/B + deep precision study JSON (preserved untouched)."""
     p = BASE_DIR / "docs" / "reports" / "v11047" / "v11047_ab_and_precision_study.json"
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def load_v11048_precision_study() -> dict[str, Any] | None:
+    """Load the v1.10.4.8 calendar-strict A/B + deep precision breakdown study JSON if present."""
+    p = BASE_DIR / "docs" / "reports" / "v11048" / "v11048_ab_and_precision_study.json"
     if not p.is_file():
         return None
     try:
@@ -4462,8 +4535,9 @@ def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
     pms = bstat.get("per_model_status") or {}
     lb_2027 = get_daily_model_leaderboard(cohort="forward_2027", model_dir=mdir)
     rows_2027 = lb_2027.get("rows") or []
-    study47 = load_v11047_precision_study() or {}
-    dp47 = study47.get("daily_precision_breakdown") or {}
+    study_cur = load_v11048_precision_study() or load_v11047_precision_study() or {}
+    dp_cur = study_cur.get("daily_precision_breakdown") or {}
+    dm_cur = study_cur.get("dataset_meta") or {}
 
     daily_archives: list[dict[str, Any]] = []
     for m_name in DAILY_MODEL_ORDER:
@@ -4474,7 +4548,7 @@ def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
         hist_eval = {}
         env_perf = {}
         for h_k in DAILY_HORIZON_ORDER:
-            h_node = dp47.get(h_k) or {}
+            h_node = dp_cur.get(h_k) or {}
             ov = (h_node.get("overall") or {}).get(m_name)
             f5 = (h_node.get("focus_5_45") or {}).get(m_name)
             if ov or f5:
@@ -4519,6 +4593,8 @@ def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
             for r in fw_rows
         }
 
+        stk_n = int(dm_cur.get("stock_count") or 473)
+        tot_rows = int(dm_cur.get("total_panel_rows") or 686198)
         daily_archives.append({
             "model_scope": "daily_close_only",
             "model_name": m_name,
@@ -4529,7 +4605,7 @@ def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
             "inactive_reason": "" if is_active else str(st.get("reason") or ""),
             "model_version": str(man.get("model_bundle_version") or "v1.10.4.1-leakfree-calibrated-1"),
             "trained_at": str(man.get("trained_at") or ""),
-            "training_window": "2021-01 ~ 2024-12 训练，2025 校准，2026 历史复核（471只主板股票，654,019条特征行）；2027 起正式前向冻结验证",
+            "training_window": f"2021-01 ~ 2024-12 训练，2025 校准，2026 历史复核（实际 {stk_n} 只主板股票，{tot_rows:,} 条日线行）；2027 起正式前向冻结验证",
             "features_and_basis": {
                 "feature_version_full": str(man.get("feature_version") or "v11041-causal-daily-18f"),
                 "feature_version_degraded": str(man.get("feature_version_degraded") or "v11041-causal-daily-17f-nobreadth"),
@@ -4545,8 +4621,9 @@ def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
             "environment_performance_t1_close": env_perf,
             "forward_2027_live": fw_2027,
             "version_history": [
-                {"version": "v1.10.4.1-leakfree-calibrated-1", "date": "2027-01-01", "reason": "初始471股无泄漏日线收盘模型包与波动率标准化共形校准冻结为长期基线"},
+                {"version": "v1.10.4.1-leakfree-calibrated-1", "date": "2027-01-01", "reason": "初始无泄漏日线收盘模型包与波动率标准化共形校准冻结为长期基线"},
                 {"version": "v1.10.4.7-eval-only", "date": "2027-01-02", "reason": "保持模型零重训，补充7档价格分层、三分类混淆矩阵、A/B候选专项拆解与成长档案"},
+                {"version": "v1.10.4.8-integrity-hotfix", "date": "2027-01-02", "reason": "严格交易日历映射复核、跌停顺延与<100股预算拒单纠错、统一三分类平盘口径与事前多数类基准（模型零重训）"},
             ],
             "governance": {
                 "baseline_preserved": True,
@@ -4554,8 +4631,8 @@ def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
             },
         })
 
-    # Minute models (3 families across 1/3/5/15/30/60m)
-    m_lb = _rf.compute_leaderboard()
+    # Minute models (3 families across 1/3/5/15/30/60m) — strictly 2027 forward cohort!
+    m_lb = _rf.compute_leaderboard(cohort="forward_2027")
     m_entries = m_lb.get("horizons") or []
     minute_archives: list[dict[str, Any]] = []
     for fam in _rm.MODEL_ORDER:

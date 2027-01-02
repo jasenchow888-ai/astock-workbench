@@ -137,8 +137,8 @@ const workbenchLog = (() => {
         <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;background:#ffffff;min-width:0">
           <div style="font-weight:700;font-size:12.5px;margin-bottom:6px">真实分钟数据库积累进度（多股覆盖与协议完整率）</div>
           ${(mp.milestones || []).map(_renderMilestoneBar).join("")}
-          ${mp.single_stock_warning ? `<div style="margin:4px 0;padding:4px 7px;border-radius:6px;background:#fef3c7;color:#92400e;font-size:11px">⚠️ 当前仅少数股票完整（覆盖 ${mp.complete_stock_coverage ?? 0} 只），单日单股完整不可直接代表整个分钟研究样本充分。</div>` : ""}
-          <div class="muted" style="font-size:11px;word-break:break-word">协议有效日 <b>${mp.protocol_valid_trading_days ?? 0}</b> 天 · 任一股完整日 ${mp.complete_trading_days ?? 0} 天 · 覆盖完整股 <b>${mp.complete_stock_coverage ?? 0}</b> 只 · 样本完整率 <b>${mp.sample_completeness_rate_pct != null ? mp.sample_completeness_rate_pct + "%" : "--"}</b>（最新 ${esc(mp.latest_minute_date || "暂无")}）</div>
+          ${mp.single_stock_warning ? `<div style="margin:4px 0;padding:4px 7px;border-radius:6px;background:#fef3c7;color:#92400e;font-size:11px">⚠️ 当前尚无满足事前目标池(≥3只且覆盖率≥80%)的多股完整日（完整覆盖 ${mp.complete_stock_coverage ?? 0} 只），单股完整日仅计入该股个人归档。</div>` : ""}
+          <div class="muted" style="font-size:11px;word-break:break-word">协议有效日 <b>${mp.protocol_valid_trading_days ?? 0}</b> 天（探索 ${mp.exploration_valid_days ?? 0}/30 · 留出 ${mp.holdout_valid_days ?? 0}/50，严格不重叠）· 单股完整日 ${mp.single_stock_complete_days ?? 0} 天 · 缺事前目标池 ${mp.missing_target_pool_days ?? 0} 天 · 排除非法分钟 ${mp.excluded_invalid_minute_rows ?? 0} 条 · 样本完整率 <b>${mp.sample_completeness_rate_pct != null ? mp.sample_completeness_rate_pct + "%" : "--"}</b>（最新 ${esc(mp.latest_minute_date || "暂无")}）</div>
         </div>
       </div>
 

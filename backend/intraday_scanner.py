@@ -2257,11 +2257,13 @@ def run_discovery_round(
                         )
                         if in_pool:
                             completed_m1_n = sum(1 for b in _m1_c if b.get("complete") in (1, True))
-                            needs_m1 = completed_m1_n < 3
+                            stab_ev = sig_st.get("stabilization_evidence") or {}
+                            # v1.10.4.8 #4: Trigger minute backfill not only when count<3, but ALSO when
+                            # existing bars are stale, gapped, off-session, or invalid-source (m1_valid is False)!
+                            needs_m1 = (completed_m1_n < 3) or (not bool(stab_ev.get("m1_valid")))
                             if needs_m1 and st_name != "voided" and cc not in v1r_need_m1_codes:
                                 v1r_need_m1_codes.append(cc)
                             fund_info = _v1r._classify_fundamentals_status(meta_c.get("fundamentals"), strat_cfg_now)
-                            stab_ev = sig_st.get("stabilization_evidence") or {}
                             trend_ev_list = list(ab_cls.get("evidence") or [])
                             if not trend_ev_list:
                                 sw_s = feat_st.get("swing_structure_status") or ""

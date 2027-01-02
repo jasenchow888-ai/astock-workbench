@@ -512,8 +512,44 @@ def compute_v1_5d_low_features(
         else last_date
     )
 
-    # P0-02: Real CN trading calendar 5-completed-day L5 verification (never blindly equate 5 arbitrary rows to 5 trading days!)
-    l5_bars = clean[-5:] if live_px is not None else clean[-6:-1]
+    # P0-02 / v1.10.4.8 #2: Real CN trading calendar 5-completed-day L5 verification anchored to REAL signal trading date!
+    # NEVER derive expected_5_days from last_date of local bars when live_px is active — if recent trading days are missing,
+    # expected_5_days MUST step back from the actual signal trading date so missing recent bars are caught!
+    def _prev_cn_trading_days(before_date: str, count: int = 5) -> list[str]:
+        res_days: list[str] = []
+        if not before_date:
+            return res_days
+        try:
+            d_obj = dt.date.fromisoformat(before_date[:10])
+        except ValueError:
+            return res_days
+        steps = 0
+        while len(res_days) < count and steps < 45:
+            d_obj -= dt.timedelta(days=1)
+            steps += 1
+            ds = d_obj.isoformat()
+            if ledger.trading(ds):
+                res_days.append(ds)
+        res_days.reverse()
+        return res_days
+
+    if live_px is not None:
+        sig_day = str(q_meta.get("quote_date") or ref_now.date().isoformat())[:10]
+        # If quote arrived on a non-trading day, step back to latest trading day <= sig_day
+        if sig_day and not ledger.trading(sig_day):
+            prev_t = _prev_cn_trading_days(sig_day, 1)
+            sig_day = prev_t[0] if prev_t else sig_day
+        expected_5_days = _prev_cn_trading_days(sig_day, 5)
+        bar_by_date = {b["date"]: b for b in clean}
+        matched_l5_bars = [bar_by_date[d] for d in expected_5_days if d in bar_by_date]
+        l5_bars = matched_l5_bars if len(matched_l5_bars) == 5 else clean[-5:]
+    else:
+        sig_day = last_date
+        expected_5_days = _prev_cn_trading_days(sig_day, 5)
+        bar_by_date = {b["date"]: b for b in clean[:-1]}
+        matched_l5_bars = [bar_by_date[d] for d in expected_5_days if d in bar_by_date]
+        l5_bars = matched_l5_bars if len(matched_l5_bars) == 5 else clean[-6:-1]
+
     l5_window = [b["low"] for b in l5_bars]
     l5_dates = [b["date"] for b in l5_bars]
     l5 = round(min(l5_window), 4)
@@ -521,35 +557,49 @@ def compute_v1_5d_low_features(
     d5_pct = round((ref_price / l5 - 1.0) * 100.0, 4)
     broken_l5 = ref_price < l5 - 1e-9
 
-    # Verify the 5 expected consecutive CN trading days strictly prior to the signal date
-    anchor_prev_day = last_date if live_px is not None else (clean[-2]["date"] if len(clean) >= 2 else last_date)
-    expected_5_days: list[str] = []
-    if anchor_prev_day and ledger.trading(anchor_prev_day):
-        expected_5_days.append(anchor_prev_day)
-        try:
-            d_obj = dt.date.fromisoformat(anchor_prev_day)
-            steps = 0
-            while len(expected_5_days) < 5 and steps < 30:
-                d_obj -= dt.timedelta(days=1)
-                steps += 1
-                ds = d_obj.isoformat()
-                if ledger.trading(ds):
-                    expected_5_days.append(ds)
-        except ValueError:
-            pass
-        expected_5_days.reverse()
     l5_dates_set = set(l5_dates)
     l5_missing_dates = [d for d in expected_5_days if d not in l5_dates_set]
     l5_calendar_complete = (len(expected_5_days) == 5 and not l5_missing_dates)
     if not l5_calendar_complete:
         missing.append("l5_calendar_gap_or_suspension")
 
-    # Price basis & corporate-action integrity across recent 60 bars
+    # v1.10.4.8 #2: Strict price_basis & source provenance verification!
+    # NEVER treat missing price_basis, unknown source, or unverified uniform adjustment tag as verified raw real price!
     recent_window = clean[-60:]
-    raw_bases = {str(b.get("price_basis") or "").strip().lower() for b in recent_window if b.get("price_basis")}
-    price_basis_consistent = len(raw_bases) <= 1
+    _KNOWN_BASES = {"raw_unadjusted", "qfq", "hfq"}
+    _UNKNOWN_SOURCES = {"", "unknown", "demo", "mock", "synthetic", "none", "legacy", "tencent_legacy", "unverified", "local_unverified"}
+    per_bar_bases = [str(b.get("price_basis") or "").strip().lower() for b in recent_window]
+    per_bar_sources = [str(b.get("source") or b.get("price_basis_source") or "").strip().lower() for b in recent_window]
+    present_bases = {x for x in per_bar_bases if x}
+    all_bars_have_basis = bool(recent_window) and all(x in _KNOWN_BASES for x in per_bar_bases)
+    all_bars_have_source = bool(recent_window) and all(s not in _UNKNOWN_SOURCES for s in per_bar_sources)
+    single_known_basis = (len(present_bases) == 1 and next(iter(present_bases)) in _KNOWN_BASES)
+    sole_basis = next(iter(present_bases)) if single_known_basis else ""
+
+    if not present_bases or not all_bars_have_basis:
+        price_basis_status = "unknown_or_missing_basis"
+        price_basis_consistent = False
+        raw_price_verified = False
+    elif not single_known_basis:
+        price_basis_status = "mixed_price_basis"
+        price_basis_consistent = False
+        raw_price_verified = False
+    elif not all_bars_have_source:
+        price_basis_status = "unverified_source"
+        price_basis_consistent = False
+        raw_price_verified = False
+    elif sole_basis == "raw_unadjusted":
+        price_basis_status = "verified_raw_unadjusted"
+        price_basis_consistent = True
+        raw_price_verified = True
+    else:
+        # Uniform qfq/hfq with known source: NOT raw real price — cannot silently equate to raw execution price!
+        price_basis_status = f"adjusted_only_{sole_basis}"
+        price_basis_consistent = False
+        raw_price_verified = False
+
     corporate_action_warning = any(bool(b.get("corporate_action") or b.get("ex_dividend")) for b in clean[-10:])
-    # Heuristic sharp overnight drop (> 11% on non-20% board without explicit flag) flagged as potential ex-div/corporate action
+    # Heuristic sharp overnight drop (> 11.5% without explicit flag) flagged as potential ex-div/corporate action
     if not corporate_action_warning and len(clean) >= 6:
         for i in range(len(clean) - 5, len(clean)):
             pc = clean[i - 1]["close"]
@@ -558,7 +608,7 @@ def compute_v1_5d_low_features(
                 corporate_action_warning = True
                 break
     if not price_basis_consistent:
-        missing.append("inconsistent_price_basis")
+        missing.append(f"price_basis_{price_basis_status}")
     if corporate_action_warning:
         missing.append("possible_corporate_action_or_ex_div")
 
@@ -726,12 +776,15 @@ def compute_v1_5d_low_features(
         "ok": True,
         "completed_bar_count": len(clean),
         "completed_last_date": last_date,
+        "signal_date": sig_day,
         "data_as_of": data_as_of,
         "quote_date": q_date,
         "quote_meta": q_meta,
         "price_basis": price_basis,
-        "execution_price_basis": "raw_unadjusted" if (not raw_bases or "raw_unadjusted" in raw_bases) else sorted(raw_bases)[0],
-        "trend_price_basis": sorted(raw_bases)[0] if len(raw_bases) == 1 else ("mixed_inconsistent" if len(raw_bases) > 1 else "untagged_local"),
+        "price_basis_status": price_basis_status,
+        "raw_price_verified": raw_price_verified,
+        "execution_price_basis": "raw_unadjusted" if raw_price_verified else (sole_basis or "unknown"),
+        "trend_price_basis": sole_basis if single_known_basis else ("mixed_inconsistent" if len(present_bases) > 1 else "unknown"),
         "price_basis_consistent": price_basis_consistent,
         "corporate_action_warning": corporate_action_warning,
         "ref_price": round(ref_price, 4),
@@ -812,10 +865,14 @@ def classify_v1_5d_ab_type(features: dict[str, Any]) -> dict[str, Any]:
 
     slopes = features.get("ma_slope_3d_pct") or {}
     ma = features.get("ma") or {}
-    d5 = float(features.get("d5_pct") or 99.0)
+    _raw_d5 = features.get("d5_pct")
+    d5 = float(_raw_d5) if _raw_d5 is not None else 99.0
     broken_l5 = bool(features.get("broken_l5"))
-    cal_ok = bool(features.get("l5_calendar_complete", True))
-    pb_ok = bool(features.get("price_basis_consistent", True))
+    cal_ok = bool(features.get("l5_calendar_complete", False))
+    pb_ok = bool(features.get("price_basis_consistent", False))
+    raw_ok = bool(features.get("raw_price_verified", False))
+    pb_status = str(features.get("price_basis_status") or "unknown")
+    ca_warn = bool(features.get("corporate_action_warning", False))
     vol_type = str(features.get("pullback_volume_type") or "unknown")
     sw_status = str(features.get("swing_structure_status") or "unknown")
     ma20_up = bool(features.get("ma20_sustained_up"))
@@ -827,7 +884,7 @@ def classify_v1_5d_ab_type(features: dict[str, Any]) -> dict[str, Any]:
     s10 = slopes.get("10")
     s20 = slopes.get("20")
     s60 = slopes.get("60")
-    loose_ma_any = any((slopes.get(k) or -99.0) > 0 for k in ("5", "10", "20"))
+    loose_ma_any = any((slopes.get(k) is not None and float(slopes[k]) > 0) for k in ("5", "10", "20"))
 
     evidence: list[str] = []
     risk_notes: list[str] = []
@@ -838,11 +895,13 @@ def classify_v1_5d_ab_type(features: dict[str, Any]) -> dict[str, Any]:
             overhead.append(f"MA{k}({mv:.2f}, 上方+{(mv / ref_p - 1.0) * 100.0:.2f}%)")
 
     # 1) Data integrity / observation zone guard -> insufficient_evidence
-    if (not cal_ok) or (not pb_ok):
+    if (not cal_ok) or (not pb_ok) or (not raw_ok) or ca_warn:
         if not cal_ok:
             risk_notes.append(f"前5交易日历存在缺失/停牌({','.join(features.get('l5_calendar_missing_dates') or [])})")
-        if not pb_ok:
-            risk_notes.append("日线价格复权口径不一致，拒绝混合判断")
+        if not pb_ok or not raw_ok:
+            risk_notes.append(f"日线价格口径未证实为真实原始价({pb_status})，归类为证据不足")
+        if ca_warn:
+            risk_notes.append("近期存在除权除息或疑似跳空缺口，归类为证据不足")
         meta = AB_TYPE_META["insufficient_evidence"]
         return {
             "spec_version": AB_CLASSIFICATION_SPEC_VERSION,
@@ -1850,7 +1909,8 @@ def process_and_dispatch_v1_research_signal(
     ab_type = sig["ab_type"]
     br_status = sig["breakout_retest_status"]
 
-    if stage == "approaching" and float(feat.get("d5_pct") or 99.0) > 6.0:
+    _feat_d5 = feat.get("d5_pct")
+    if stage == "approaching" and (float(_feat_d5) if _feat_d5 is not None else 99.0) > 6.0:
         return {"ok": True, "dispatched": False, "reason": "outside_watch_zone", "signal_state": sig, "features": feat}
 
     rearmed = (prior_cur_stage == "voided" and stage != "voided")

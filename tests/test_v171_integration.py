@@ -269,12 +269,12 @@ class IsolatedV171IntegrationTest(unittest.TestCase):
         # OpenAPI and live status agree on the application version
         oa_st, oa_body = _asgi_request(main_app.app, "GET", "/openapi.json")
         self.assertEqual(oa_st, 200)
-        self.assertEqual(oa_body["info"]["version"], "1.10.4.7")
+        self.assertEqual(oa_body["info"]["version"], "1.10.4.8")
 
         # /api/live-status MUST return 200 with ZERO outbound HTTP calls!
         ls_st, body = _asgi_request(main_app.app, "GET", "/api/live-status")
         self.assertEqual(ls_st, 200)
-        self.assertEqual(body["version"], "1.10.4.7")
+        self.assertEqual(body["version"], "1.10.4.8")
         self.assertIn("market", body)
         self.assertIn("discovery", body)
         self.assertFalse(body["discovery"]["push_live_enabled"])

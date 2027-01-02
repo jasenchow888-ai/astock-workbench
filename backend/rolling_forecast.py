@@ -19,6 +19,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import random
 import uuid
 from statistics import fmean
 import threading
@@ -124,7 +125,13 @@ def ensure_schema(conn=None):
         for sql in _SCHEMA_SQL:
             c.execute(sql)
         columns = {r[1] for r in c.execute("PRAGMA table_info(rolling_predictions)")}
-        defaults = {"config_fingerprint": "", "run_mode": "legacy", "model_family": "ewma_log_return"}
+        defaults = {
+            "config_fingerprint": "",
+            "run_mode": "legacy",
+            "model_family": "ewma_log_return",
+            "cutoff_ab_type": "",
+            "cutoff_ab_evidence": "",
+        }
         if not defaults.keys() <= columns and not c.in_transaction:
             c.execute("BEGIN IMMEDIATE")
             columns = {r[1] for r in c.execute("PRAGMA table_info(rolling_predictions)")}
@@ -366,6 +373,8 @@ def generate_rolling_forecasts(
     run_mode: str = "live",
     families: tuple[str, ...] = ("ewma_log_return",),
     clock_fn=None,
+    cutoff_ab_type: str | None = None,
+    cutoff_ab_evidence: str | None = None,
 ) -> list[dict]:
     """Freeze research signals. The live mode records only fresh, future-target cases."""
     code = db.valid_code(code)
@@ -410,6 +419,27 @@ def generate_rolling_forecasts(
         if run_mode == "live" and not (0 <= (issue_clock - cutoff_dt).total_seconds() <= ROLLING_CONFIG["max_cutoff_age_sec"]):
             return []
         issued_at = issue_clock.strftime("%Y-%m-%d %H:%M:%S")
+        # v1.10.4.8 #5: Freeze causal A/B classification strictly at <= data_cutoff_time!
+        frozen_ab_type = str(cutoff_ab_type or "").strip()
+        frozen_ab_ev = str(cutoff_ab_evidence or "").strip()
+        if cutoff_ab_type is None:
+            has_ab_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v1_research_signal_states'").fetchone())
+            if has_ab_tbl:
+                ab_cols = {r[1] for r in c.execute("PRAGMA table_info(v1_research_signal_states)")}
+                if "ab_type" in ab_cols:
+                    cutoff_upper = f"{trade_date} {cutoff}:59"
+                    ts_expr = "COALESCE(NULLIF(state_changed_at,''), updated_at)" if "state_changed_at" in ab_cols else "updated_at"
+                    ev_col = "evidence_json" if "evidence_json" in ab_cols else "''"
+                    ab_row = c.execute(
+                        f"SELECT ab_type, {ev_col} FROM v1_research_signal_states "
+                        f"WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!='' AND {ts_expr} <= ? "
+                        f"ORDER BY {ts_expr} DESC LIMIT 1",
+                        (trade_date, code, cutoff_upper),
+                    ).fetchone()
+                    if ab_row:
+                        frozen_ab_type = str(ab_row[0] or "").strip()
+                        frozen_ab_ev = str(ab_row[1] or "")[:400]
+
         fingerprint = hashlib.sha256(json.dumps(
             {"config": ROLLING_CONFIG, "lambda": ew["lambda"]}, sort_keys=True,
         ).encode()).hexdigest()
@@ -471,6 +501,8 @@ def generate_rolling_forecasts(
                 "model_family": family,
                 "run_mode": run_mode,
                 "config_fingerprint": fingerprint,
+                "cutoff_ab_type": frozen_ab_type,
+                "cutoff_ab_evidence": frozen_ab_ev,
                 "support_level": sup,
                 "resistance_level": res,
                 "invalidation_price": inval,
@@ -485,8 +517,9 @@ def generate_rolling_forecasts(
                     issued_at, data_cutoff_time, target_time, ref_price, pred_return, pred_price,
                     pred_low, pred_high, pred_max_high, pred_min_low, ewma_vol, ewma_lambda,
                     session_bucket, vwap, obi, direction, support_level, resistance_level,
-                    invalidation_price, credibility_status, status, is_cross_session, verify_note, model_family, run_mode, config_fingerprint
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    invalidation_price, credibility_status, status, is_cross_session, verify_note,
+                    model_family, run_mode, config_fingerprint, cutoff_ab_type, cutoff_ab_evidence
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec["pred_id"], rec["code"], rec["trade_date"], rec["horizon_min"], rec["tier"],
                     rec["model_name"], rec["model_version"], rec["issued_at"], rec["data_cutoff_time"],
@@ -496,6 +529,7 @@ def generate_rolling_forecasts(
                     rec["direction"], rec["support_level"], rec["resistance_level"], rec["invalidation_price"],
                     rec["credibility_status"], rec["status"], rec["is_cross_session"], rec["verify_note"],
                     rec["model_family"], rec["run_mode"], rec["config_fingerprint"],
+                    rec["cutoff_ab_type"], rec["cutoff_ab_evidence"],
                 ),
             )
             if inserted.rowcount:
@@ -817,14 +851,14 @@ _BOARD_LOCK = threading.Lock()
 _BOARD_CACHE = {}
 
 
-def cached_leaderboard(*, window_days=None, code=None):
+def cached_leaderboard(*, window_days=None, code=None, cohort: str = "all"):
     """Reuse the default and requested summaries across tabs and quotes."""
-    key = (db.DB_PATH, window_days, code)
+    key = (db.DB_PATH, window_days, code, cohort)
     with _BOARD_LOCK:
         stored = _BOARD_CACHE.get(key)
         if stored and time.monotonic() - stored[0] < 60:
             return dict(stored[1])
-    computed = compute_leaderboard(window_days=window_days, code=code)
+    computed = compute_leaderboard(window_days=window_days, code=code, cohort=cohort)
     with _BOARD_LOCK:
         if len(_BOARD_CACHE) >= 32:
             oldest = min(_BOARD_CACHE, key=lambda k: _BOARD_CACHE[k][0])
@@ -833,25 +867,68 @@ def cached_leaderboard(*, window_days=None, code=None):
     return dict(computed)
 
 
-def compute_leaderboard(*, window_days: int | None = None, code: str | None = None) -> dict:
-    """Chapter 7.3 + Part II §6: Long-term multi-horizon (1/3/5/15/30/60m) 3-model competition leaderboard
-    with date-grouped OOS metrics, full denominator/exclusion disclosure, 3-class direction breakdown,
-    volatility/session/AB-type slices, and pure constant-price baseline comparison.
+def _day_block_skill_ci95(by_day: dict[str, list[dict]], n_boot: int = 500, seed: int = 42) -> list[float] | None:
+    """Deterministic day-blocked bootstrap 95% CI for Skill (%) = (1 - MAE/BMAE) * 100.
+    Returns None when fewer than 5 distinct trading days exist.
     """
+    day_pairs: list[tuple[float, float]] = []
+    for dl in by_day.values():
+        if not dl:
+            continue
+        dm = fmean(float(x["abs_error"]) for x in dl)
+        dbm = fmean(float(x["baseline_abs_error"]) for x in dl)
+        day_pairs.append((dm, dbm))
+    k = len(day_pairs)
+    if k < 5:
+        return None
+    rng = random.Random(seed)
+    boots: list[float] = []
+    for _ in range(n_boot):
+        sm = 0.0
+        sb = 0.0
+        for _ in range(k):
+            dm, dbm = day_pairs[rng.randrange(k)]
+            sm += dm
+            sb += dbm
+        if sb > 1e-12:
+            boots.append((1.0 - sm / sb) * 100.0)
+    if len(boots) < 50:
+        return None
+    boots.sort()
+    lo_idx = max(0, int(0.025 * len(boots)))
+    hi_idx = min(len(boots) - 1, int(0.975 * len(boots)))
+    return [round(boots[lo_idx], 2), round(boots[hi_idx], 2)]
+
+
+def compute_leaderboard(*, window_days: int | None = None, code: str | None = None, cohort: str = "all") -> dict:
+    """Chapter 7.3 + Part II §6 + v1.10.4.8 #5: Long-term multi-horizon (1/3/5/15/30/60m) 3-model competition
+    leaderboard with:
+    - Strictly causal frozen cutoff_ab_type (NEVER reads post-hoc mutable v1_research_signal_states!)
+    - Strict cohort isolation (forward_2027 strictly trade_date >= '2027-01-01', never mixes 2026!)
+    - Full 4-tuple (horizon_min, model_family, model_version, config_fingerprint) numerator & denominator isolation
+    - Comparable-event intersection across all 3 models on identical (code, trade_date, data_cutoff_time, target_time)
+    - Day-blocked bootstrap 95% CI on Skill (never claims beating baseline without statistical significance).
+    """
+    coh = "forward_2027" if str(cohort or "").strip().lower() in ("forward_2027", "2027") else "all"
     with db.get_conn() as c:
         ensure_schema(c)
         reg_rows = [dict(r) for r in c.execute("SELECT * FROM model_registry ORDER BY horizon_min ASC, model_id ASC").fetchall()]
-        date_clause = ""
-        params: list = []
+        base_clause = ""
+        base_params: list = []
         if code:
-            date_clause += " AND code = ?"
-            params.append(db.valid_code(code))
-        if window_days and int(window_days) > 0:
+            base_clause += " AND code = ?"
+            base_params.append(db.valid_code(code))
+        if coh == "forward_2027":
+            base_clause += " AND trade_date >= '2027-01-01'"
+
+        date_clause = base_clause
+        params: list = list(base_params)
+        if window_days is not None and int(window_days) > 0:
             recent_dates = [
                 r[0]
                 for r in c.execute(
-                    "SELECT DISTINCT trade_date FROM rolling_predictions WHERE status='verified' AND run_mode='live' ORDER BY trade_date DESC LIMIT ?",
-                    (int(window_days),),
+                    f"SELECT DISTINCT trade_date FROM rolling_predictions WHERE run_mode='live' {base_clause} ORDER BY trade_date DESC LIMIT ?",
+                    [*base_params, int(window_days)],
                 ).fetchall()
             ]
             if recent_dates:
@@ -871,15 +948,6 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         audited_ids = {
             str(r[0]) for r in c.execute("SELECT pred_id FROM rolling_prediction_audit").fetchall()
         }
-        # Optional A/B research type map from persisted states (read-only)
-        ab_map: dict[tuple[str, str], str] = {}
-        has_ab = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v1_research_signal_states'").fetchone())
-        if has_ab:
-            cols_ab = {r[1] for r in c.execute("PRAGMA table_info(v1_research_signal_states)")}
-            if "ab_type" in cols_ab:
-                for ar in c.execute("SELECT trade_date, code, ab_type FROM v1_research_signal_states").fetchall():
-                    if ar[2]:
-                        ab_map[(str(ar[0]), str(ar[1]))] = str(ar[2])
 
         raw_ver_rows = [
             dict(r)
@@ -891,11 +959,16 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             ).fetchall()
         ]
 
-    # Denominator & exclusion counters per (horizon_min, model_family)
-    denom_by_hf: dict[tuple[int, str], dict[str, int]] = {}
+    # Denominator & exclusion counters strictly isolated by full 4-tuple (horizon_min, model_family, model_version, config_fingerprint)
+    denom_by_key: dict[tuple[int, str, str, str], dict[str, int]] = {}
     for ar in all_live_rows:
-        hk = (int(ar["horizon_min"]), str(ar["model_family"]))
-        d = denom_by_hf.setdefault(hk, {"generated_total": 0, "cross_session_excluded": 0, "audit_excluded": 0, "pending": 0, "verified_raw": 0})
+        hk4 = (
+            int(ar["horizon_min"]),
+            str(ar["model_family"] or ""),
+            str(ar["model_version"] or ""),
+            str(ar["config_fingerprint"] or ""),
+        )
+        d = denom_by_key.setdefault(hk4, {"generated_total": 0, "cross_session_excluded": 0, "audit_excluded": 0, "pending": 0, "verified_raw": 0})
         d["generated_total"] += 1
         if str(ar["pred_id"]) in audited_ids:
             d["audit_excluded"] += 1
@@ -908,7 +981,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
 
     # P0-1.10: Independent time-admissibility check at leaderboard read time
     ver_rows = []
-    time_excluded_by_hf: dict[tuple[int, str], int] = {}
+    time_excluded_by_key: dict[tuple[int, str, str, str], int] = {}
     max_age = float(ROLLING_CONFIG.get("max_cutoff_age_sec", 90))
     for r in raw_ver_rows:
         td = str(r.get("trade_date") or "")
@@ -916,28 +989,101 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         tgt_t = str(r.get("target_time") or "")[:5]
         iss = str(r.get("issued_at") or "")
         exp_t, cross_s, _ = resolve_target_minute(cut_t, int(r.get("horizon_min") or 0))
-        hk = (int(r["horizon_min"]), str(r["model_family"]))
+        hk4 = (
+            int(r["horizon_min"]),
+            str(r.get("model_family") or ""),
+            str(r.get("model_version") or ""),
+            str(r.get("config_fingerprint") or ""),
+        )
         if cross_s or tgt_t != exp_t or not (f"{td} {cut_t}:00" <= iss < f"{td} {tgt_t}:00"):
-            time_excluded_by_hf[hk] = time_excluded_by_hf.get(hk, 0) + 1
+            time_excluded_by_key[hk4] = time_excluded_by_key.get(hk4, 0) + 1
             continue
         try:
             iss_dt = dt.datetime.fromisoformat(iss).replace(tzinfo=BJ_TZ)
             cut_dt = dt.datetime.fromisoformat(f"{td} {cut_t}:00").replace(tzinfo=BJ_TZ)
             if (iss_dt - cut_dt).total_seconds() > max_age:
-                time_excluded_by_hf[hk] = time_excluded_by_hf.get(hk, 0) + 1
+                time_excluded_by_key[hk4] = time_excluded_by_key.get(hk4, 0) + 1
                 continue
         except ValueError:
-            time_excluded_by_hf[hk] = time_excluded_by_hf.get(hk, 0) + 1
+            time_excluded_by_key[hk4] = time_excluded_by_key.get(hk4, 0) + 1
             continue
         ver_rows.append(r)
 
-    # Different configuration fingerprints never share a score group.
-    groups = {}
+    # Different model versions / configuration fingerprints NEVER share a score or denominator group!
+    groups: dict[tuple[int, str, str, str], list[dict]] = {}
     for record in ver_rows:
-        key = (record["horizon_min"], record["model_family"], record["model_version"], record["config_fingerprint"])
+        key = (
+            int(record["horizon_min"]),
+            str(record.get("model_family") or ""),
+            str(record.get("model_version") or ""),
+            str(record.get("config_fingerprint") or ""),
+        )
         groups.setdefault(key, []).append(record)
+
+    # Build comparable-event intersection across all 3 models on identical (code, trade_date, data_cutoff_time, target_time)
+    events_by_h: dict[int, dict[tuple[str, str, str, str], dict[str, dict]]] = {}
+    for rec in ver_rows:
+        h_i = int(rec["horizon_min"])
+        ekey = (str(rec["code"]), str(rec["trade_date"]), str(rec["data_cutoff_time"])[:5], str(rec["target_time"])[:5])
+        fam = str(rec.get("model_family") or "")
+        # Latest config/version wins within same family for cross-model event alignment
+        events_by_h.setdefault(h_i, {}).setdefault(ekey, {})[fam] = rec
+
+    comparable_comparison: dict[str, dict] = {}
+    for h in HORIZONS_EXTENDED:
+        ev_map = events_by_h.get(h) or {}
+        paired_ev_keys = [ek for ek, fm in ev_map.items() if all(f in fm for f in rolling_models.MODEL_ORDER)]
+        paired_days = sorted({ek[1] for ek in paired_ev_keys})
+        fam_stats: dict[str, dict] = {}
+        for fam in rolling_models.MODEL_ORDER:
+            p_items = [ev_map[ek][fam] for ek in paired_ev_keys]
+            if not p_items:
+                fam_stats[fam] = {
+                    "model_family": fam,
+                    "label": rolling_models.LABELS.get(fam, fam),
+                    "n": 0,
+                    "distinct_days": 0,
+                    "mae": None,
+                    "baseline_mae": None,
+                    "skill": None,
+                    "skill_ci95_pct": None,
+                    "beats_baseline_95ci": False,
+                    "ref_band_hit_pct": None,
+                    "ref_band_width_pct": None,
+                    "interval_score": None,
+                }
+                continue
+            p_by_day: dict[str, list[dict]] = {}
+            for x in p_items:
+                p_by_day.setdefault(x["trade_date"], []).append(x)
+            p_mae = round(fmean(fmean(float(x["abs_error"]) for x in dl) for dl in p_by_day.values()), 4)
+            p_bmae = round(fmean(fmean(float(x["baseline_abs_error"]) for x in dl) for dl in p_by_day.values()), 4)
+            p_skill = round(1.0 - p_mae / p_bmae, 4) if p_bmae > 1e-12 else None
+            p_ci95 = _day_block_skill_ci95(p_by_day)
+            p_beats = bool(len(p_by_day) >= 30 and p_skill is not None and p_skill > 0 and p_ci95 is not None and p_ci95[0] > 0.0)
+            fam_stats[fam] = {
+                "model_family": fam,
+                "label": rolling_models.LABELS.get(fam, fam),
+                "n": len(p_items),
+                "distinct_days": len(p_by_day),
+                "mae": p_mae,
+                "baseline_mae": p_bmae,
+                "skill": p_skill,
+                "skill_ci95_pct": p_ci95,
+                "beats_baseline_95ci": p_beats,
+                "ref_band_hit_pct": round(100.0 * fmean(int(x["in_band"] or 0) for x in p_items), 1),
+                "ref_band_width_pct": round(100.0 * fmean((float(x["pred_high"]) - float(x["pred_low"])) / max(0.01, float(x["ref_price"])) for x in p_items), 2),
+                "interval_score": round(fmean(float(x["interval_score"] or 0.0) for x in p_items), 4),
+            }
+        comparable_comparison[str(h)] = {
+            "horizon_min": h,
+            "paired_events_n": len(paired_ev_keys),
+            "paired_distinct_days": len(paired_days),
+            "models": fam_stats,
+        }
+
     entries = []
-    keys = sorted(groups, key=lambda x: (x[1] != "ewma_log_return", x))
+    keys = sorted(set(groups.keys()) | set(denom_by_key.keys()), key=lambda x: (x[1] != "ewma_log_return", x))
     iter_horizons = HORIZONS_EXTENDED
     for h in iter_horizons:
         for fam in rolling_models.MODEL_ORDER:
@@ -960,8 +1106,10 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             cm[act_d][pr_d] += 1
         per_c = {}
         recs = []
+        tot_ok = 0
         for lb in lbls:
             tp = cm[lb][lb]
+            tot_ok += tp
             sup = sum(cm[lb].values())
             pred_n = sum(cm[a][lb] for a in lbls)
             prec = tp / pred_n if pred_n > 0 else 0.0
@@ -972,6 +1120,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             per_c[lb] = {"support": sup, "precision_pct": round(prec * 100.0, 1), "recall_pct": round(rec * 100.0, 1), "f1_pct": round(f1 * 100.0, 1)}
         return {
             "n": len(rows_s),
+            "overall_accuracy_pct": round(100.0 * tot_ok / len(rows_s), 1),
             "balanced_accuracy_pct": round(100.0 * fmean(recs), 1) if recs else None,
             "per_class": per_c,
         }
@@ -979,11 +1128,12 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
     for h, family, version, fingerprint in keys:
         tier = "experimental_micro" if h in HORIZONS_EXPERIMENTAL else "intraday_rolling"
         mname = f"{family}_{h}m"
-        items = groups.get((h, family, version, fingerprint), [])
+        hk4 = (h, family, version, fingerprint)
+        items = groups.get(hk4, [])
         distinct_days = sorted({x["trade_date"] for x in items})
         n = len(items)
-        dm = denom_by_hf.get((h, family), {"generated_total": 0, "cross_session_excluded": 0, "audit_excluded": 0, "pending": 0, "verified_raw": 0})
-        t_excl = time_excluded_by_hf.get((h, family), 0)
+        dm = denom_by_key.get(hk4, {"generated_total": 0, "cross_session_excluded": 0, "audit_excluded": 0, "pending": 0, "verified_raw": 0})
+        t_excl = time_excluded_by_key.get(hk4, 0)
         excl_total = dm["cross_session_excluded"] + dm["audit_excluded"] + t_excl
         verifiable_denom = max(0, dm["generated_total"] - excl_total)
         ver_rate_pct = round(100.0 * n / verifiable_denom, 1) if verifiable_denom > 0 else None
@@ -1018,7 +1168,10 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                     "baseline_mae": None,
                     "rel_error_pct": None,
                     "skill": None,
+                    "skill_ci95_pct": None,
+                    "beats_baseline_95ci": False,
                     "baseline_zero_error": False,
+                    "is_uncalibrated_ref_band": True,
                     "band_hit_rate_pct": None,
                     "avg_band_width_pct": None,
                     "direction_hit_rate_pct": None,
@@ -1028,6 +1181,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                     "by_session": {},
                     "by_volatility": {},
                     "by_ab_type": {},
+                    "legacy_without_cutoff_ab_n": 0,
                     "obstacle_counts": {"hit_resistance_first": 0, "hit_support_first": 0, "both_same_bar_unknown": 0, "neither": 0},
                 }
             )
@@ -1049,13 +1203,23 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         else:
             skill = round(1.0 - (mae / bmae), 4)
             base_zero = False
+        skill_ci95 = _day_block_skill_ci95(by_day)
+        days_n = len(distinct_days)
+        beats_baseline_95ci = bool(
+            days_n >= int(ROLLING_CONFIG["min_training_days"])
+            and skill is not None
+            and skill > 0.0
+            and skill_ci95 is not None
+            and skill_ci95[0] > 0.0
+        )
+
         band_hit = round(100.0 * fmean(int(x["in_band"] or 0) for x in items), 1)
         band_w = round(100.0 * fmean((float(x["pred_high"]) - float(x["pred_low"])) / max(0.01, float(x["ref_price"])) for x in items), 2)
         dir_hit = round(100.0 * fmean(int(x["direction_hit"] or 0) for x in items), 1)
         iscore = round(fmean(float(x["interval_score"] or 0.0) for x in items), 4)
         max_err = round(max(float(x["abs_error"]) for x in items), 4)
 
-        # Breakdown by session, volatility, and A/B type (day-grouped MAE!)
+        # Breakdown by session, volatility, and strictly frozen causal cutoff_ab_type (NEVER mutable post-hoc state!)
         def _slice_summary(sub_items: list[dict]) -> dict:
             if not sub_items:
                 return {"n": 0, "distinct_days": 0}
@@ -1064,13 +1228,21 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                 bd.setdefault(s["trade_date"], []).append(s)
             dm_s = fmean(fmean(float(z["abs_error"]) for z in dl) for dl in bd.values())
             db_s = fmean(fmean(float(z["baseline_abs_error"]) for z in dl) for dl in bd.values())
+            sk_s = round(1.0 - dm_s / db_s, 4) if db_s > 1e-12 else None
+            ci_s = _day_block_skill_ci95(bd)
             return {
                 "n": len(sub_items),
                 "distinct_days": len(bd),
                 "mae": round(dm_s, 4),
                 "baseline_mae": round(db_s, 4),
-                "skill": round(1.0 - dm_s / db_s, 4) if db_s > 1e-12 else None,
+                "rel_error_pct": round(100.0 * fmean(float(z["rel_error"]) for z in sub_items), 3),
+                "skill": sk_s,
+                "skill_ci95_pct": ci_s,
+                "beats_baseline_95ci": bool(len(bd) >= 30 and sk_s is not None and sk_s > 0 and ci_s is not None and ci_s[0] > 0.0),
                 "band_hit_pct": round(100.0 * fmean(int(z["in_band"] or 0) for z in sub_items), 1),
+                "avg_band_width_pct": round(100.0 * fmean((float(z["pred_high"]) - float(z["pred_low"])) / max(0.01, float(z["ref_price"])) for z in sub_items), 2),
+                "direction_hit_rate_pct": round(100.0 * fmean(int(z["direction_hit"] or 0) for z in sub_items), 1),
+                "interval_score": round(fmean(float(z["interval_score"] or 0.0) for z in sub_items), 4),
             }
 
         vols_all = sorted(float(x.get("ewma_vol") or 0.0) for x in items if x.get("ewma_vol") is not None)
@@ -1084,11 +1256,18 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             "low_vol": _slice_summary([x for x in items if float(x.get("ewma_vol") or 0.0) <= vol_med]),
             "high_vol": _slice_summary([x for x in items if float(x.get("ewma_vol") or 0.0) > vol_med]),
         }
-        by_ab = {}
-        for abt in ("type_a_uptrend_pullback", "type_b_post_correction_repair", "mixed_pattern"):
-            ai = [x for x in items if ab_map.get((str(x["trade_date"]), str(x["code"]))) == abt]
+        by_ab: dict[str, dict] = {}
+        for abt in ("type_a_uptrend_pullback", "type_b_post_correction_repair", "mixed_pattern", "trend_broken", "insufficient_evidence"):
+            ai = [x for x in items if str(x.get("cutoff_ab_type") or "").strip() == abt]
             if ai:
                 by_ab[abt] = _slice_summary(ai)
+        legacy_no_ab = [x for x in items if not str(x.get("cutoff_ab_type") or "").strip()]
+        if legacy_no_ab:
+            by_ab["unclassified_or_legacy_no_cutoff_ab"] = {
+                **_slice_summary(legacy_no_ab),
+                "causal_status": "insufficient_or_legacy_missing_cutoff_ab",
+                "note": "预测生成时未冻结事前A/B标签的旧记录，保留原文但绝不回填事后状态进入因果A/B成绩",
+            }
 
         obs_counts = {"hit_resistance_first": 0, "hit_support_first": 0, "both_same_bar_unknown": 0, "neither": 0}
         for x in items:
@@ -1096,13 +1275,12 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             if oc in obs_counts:
                 obs_counts[oc] += 1
 
-        days_n = len(distinct_days)
         if days_n < int(ROLLING_CONFIG["min_training_days"]):
             st_code, st_lbl = "experimental", f"实验研究（已积累 {days_n}/{ROLLING_CONFIG['min_training_days']} 交易日）"
-        elif skill is not None and skill > 0.02 and 70.0 <= band_hit <= 90.0:
-            st_code, st_lbl = "candidate", "候选模型（待独立样本外终验）"
+        elif beats_baseline_95ci and skill is not None and skill > 0.02 and 70.0 <= band_hit <= 90.0:
+            st_code, st_lbl = "candidate", "候选模型（95%CI显著优于基准，待样本外终验）"
         else:
-            st_code, st_lbl = "pending_validation", "待验证（尚未跑赢朴素基准）"
+            st_code, st_lbl = "pending_validation", "待验证（未通过95%CI显著优于朴素基准检验）"
 
         entries.append(
             {
@@ -1123,7 +1301,10 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                 "baseline_mae": bmae,
                 "rel_error_pct": rel_pct,
                 "skill": skill,
+                "skill_ci95_pct": skill_ci95,
+                "beats_baseline_95ci": beats_baseline_95ci,
                 "baseline_zero_error": base_zero,
+                "is_uncalibrated_ref_band": True,
                 "band_hit_rate_pct": band_hit,
                 "avg_band_width_pct": band_w,
                 "direction_hit_rate_pct": dir_hit,
@@ -1133,16 +1314,24 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                 "by_session": by_sess,
                 "by_volatility": by_vol,
                 "by_ab_type": by_ab,
+                "legacy_without_cutoff_ab_n": len(legacy_no_ab),
                 "obstacle_counts": obs_counts,
             }
         )
 
     return {
-        "window_days": window_days or "all",
+        "window_days": window_days if (window_days is not None and int(window_days) > 0) else "all",
+        "cohort": coh,
         "model_version": ROLLING_MODEL_VERSION,
         "horizons": entries,
+        "comparable_comparison": comparable_comparison,
         "registry": reg_rows,
-        "note": "所有短周期模型默认处于研究观察模式；严格对齐(股票,截止时间,目标时刻)并与纯现价不变基准对比；公开生成/排除/核验分母；采用按交易日分组均值防止高频重叠虚增样本。",
+        "note": (
+            "所有短周期模型默认处于研究观察模式；严格按(周期,模型族,版本,配置指纹)四元组隔离分子分母；"
+            "三模型横向竞争严格对齐相同(股票,交易日,截止时间,目标时刻)可比事件；"
+            "A/B切片仅使用预测信息截止时冻结的cutoff_ab_type，绝不读取事后状态；"
+            "参考带均为未校准研究带，且须经按日分块95%CI显著检验方可宣称优于基准。"
+        ),
     }
 
 

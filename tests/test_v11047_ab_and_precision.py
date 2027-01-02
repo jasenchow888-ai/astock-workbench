@@ -372,14 +372,11 @@ class TestV11047AbAndPrecision(unittest.TestCase):
         self.assertIn("T+1_close", (res.get("consensus_divergence") or {}).get("by_horizon") or {})
 
     def test_07_forward_progress_today_vs_cumulative_and_multistock_minute(self):
-        bars_240 = []
-        for idx in range(120):
-            tm = 9 * 60 + 30 + idx
-            bars_240.append({"time": f"{tm // 60:02d}:{tm % 60:02d}", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "volume": 1000, "amount": 10000.0, "complete": 1})
-        for idx in range(120):
-            tm = 13 * 60 + idx
-            bars_240.append({"time": f"{tm // 60:02d}:{tm % 60:02d}", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "volume": 1000, "amount": 10000.0, "complete": 1})
-        ma.archive_bars("600777", "2027-01-05", bars_240, source="test_m1")
+        bars_240 = [
+            {"time": mt, "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.0, "volume": 1000, "amount": 10000.0, "complete": 1}
+            for mt in ma._TRADING_MINUTES_240
+        ]
+        ma.archive_bars("600777", "2026-12-30", bars_240, source="tencent")
 
         prog = mi.get_forward_progress_summary()
         tc = prog["today_cumulative"]
@@ -389,6 +386,7 @@ class TestV11047AbAndPrecision(unittest.TestCase):
         self.assertIn("cumulative_verified_2027", tc)
         mp = prog["minute_archive_progress"]
         self.assertTrue(mp["single_stock_warning"])
+        self.assertEqual(mp["protocol_valid_trading_days"], 0)
         self.assertIn("daily_breakdown", mp)
         self.assertIn("protocol_valid_trading_days", mp)
         fw = prog["forward_2027"]
