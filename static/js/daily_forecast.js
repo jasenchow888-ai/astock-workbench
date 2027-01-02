@@ -415,8 +415,40 @@ const dailyForecastView = (() => {
       ? `<div style="margin-bottom:8px;padding:7px 10px;border-radius:7px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;font-size:12px">提示：${esc(_data.preview_reason)}</div>`
       : "";
 
+    // Part II §7: Single-stock 4-model consensus & divergence observation (explicitly NOT win probability!)
+    const cdMap = (_data.consensus_divergence && _data.consensus_divergence.by_horizon) || _data.consensus_divergence || {};
+    const cdRows = hOrder.map((h) => {
+      const cd = cdMap[h];
+      if (!cd || !(cd.aligned_model_count > 0)) return "";
+      const overlap = cd.interval80_overlap_pct != null ? `${Number(cd.interval80_overlap_pct).toFixed(1)}%` : "--";
+      const diffTxt = cd.max_price_diff_yuan != null ? `${Number(cd.max_price_diff_yuan).toFixed(3)}元` : "--";
+      const stdTxt = cd.price_std_yuan != null ? `${Number(cd.price_std_yuan).toFixed(3)}元` : "--";
+      return `<tr>
+        <td style="padding:4px 6px"><b>${esc(hMap[h]?.short || h)}</b></td>
+        <td class="num" style="padding:4px 6px">看涨 ${cd.bullish_count ?? 0} / 看平 ${cd.flat_count ?? 0} / 看跌 ${cd.bearish_count ?? 0}（同向 ${cd.same_direction_count ?? 0} · 反向 ${cd.opposite_direction_count ?? 0}）</td>
+        <td class="num" style="padding:4px 6px">最大差 <b>${diffTxt}</b> · 标准差 ${stdTxt}</td>
+        <td class="num" style="padding:4px 6px">80%区间重叠 <b>${overlap}</b></td>
+      </tr>`;
+    }).filter(Boolean).join("");
+    const consensusBox = cdRows ? `
+      <div style="border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;background:#fafcff;margin-bottom:10px;font-size:11.5px">
+        <div style="font-weight:700;margin-bottom:4px">四模型一致性与分歧观察（同口径齐整对比 · 绝不等同于上涨概率）</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th style="padding:4px 6px">目标</th><th style="padding:4px 6px">方向分布（±0.3%平盘带）</th><th style="padding:4px 6px">价格离散度</th><th style="padding:4px 6px">80%区间重叠度</th></tr></thead>
+            <tbody>${cdRows}</tbody>
+          </table>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:4px">⚠️ 严格区分「模型一致性」「统计置信度」与「真实上涨概率」：四模型同向看涨绝不等于100%上涨概率，绝不虚构综合置信分。</div>
+      </div>` : "";
+
+    const cohortNote = (_data.cohort_alignment_note || (_data.cohorts_available && _data.cohorts_available.length > 1))
+      ? `<div class="muted" style="font-size:11px;margin-bottom:8px">🔒 同口径对齐：${esc(_data.cohort_alignment_note || "严格按信号日、信息截止、特征模式、模型包版本、价格口径与正式/研究类别对齐；缺失模型标为缺失或未激活，不混用旧预览。")}</div>`
+      : "";
+
     box.innerHTML = `
       ${headerMeta}
+      ${cohortNote}
       ${previewReasonBanner}
       <div style="border:1px solid #e2e8f0;border-radius:8px;padding:10px;background:#ffffff;margin-bottom:10px">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
@@ -432,6 +464,8 @@ const dailyForecastView = (() => {
           ⚠️ ${esc(_data.disclaimer || "图中连接线仅辅助比较离散目标时点，不能冒充分钟级真实走势路径；严禁将多模型简单平均冒充已验证融合模型，模型方向一致也不构成买卖指令或胜率保证。")}
         </div>
       </div>
+
+      ${consensusBox}
 
       <div class="table-wrap" style="margin-bottom:10px">
         <table>

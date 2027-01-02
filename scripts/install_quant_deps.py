@@ -405,6 +405,109 @@ def verify_quant_venv_for_launcher(
     }
 
 
+MIN_FREE_DISK_MB = 800
+
+
+def _check_free_disk_mb(target_dir: Path, min_mb: int = MIN_FREE_DISK_MB) -> tuple[bool, int]:
+    """P0-06: Guard against disk-full mid-installation failures."""
+    import shutil as _shutil
+    probe = target_dir if target_dir.exists() else target_dir.parent
+    try:
+        usage = _shutil.disk_usage(str(probe))
+        free_mb = int(usage.free // (1024 * 1024))
+        return free_mb >= int(min_mb), free_mb
+    except OSError:
+        return True, -1
+
+
+def _venv_interpreter_matches(venv_py: Path, expected_major: int, expected_minor: int) -> tuple[bool, dict | None, str]:
+    """Verify the actual venv runtime Python matches expected major.minor and 64-bit architecture."""
+    info = probe_python_candidate(venv_py)
+    if not info:
+        return False, None, "虚拟环境内 Python 无法执行或已损坏"
+    if not info.get("compatible"):
+        return False, info, str(info.get("reason") or "虚拟环境 Python 版本/架构不兼容")
+    if (int(info["major"]), int(info["minor"])) != (int(expected_major), int(expected_minor)):
+        return False, info, f"虚拟环境实际为 Python {info['version']}，与选定解释器 {expected_major}.{expected_minor} 不一致"
+    return True, info, "ok"
+
+
+def _safe_swap_venv_with_final_check(
+    venv_dir: Path,
+    work_venv: Path,
+    *,
+    expected_major: int,
+    expected_minor: int,
+    require_web_deps: bool,
+    self_check_fn=None,
+) -> tuple[bool, str, dict]:
+    """P0-06: Atomically swap verified staging venv into final venv_dir with full rollback protection.
+
+    Invariants:
+    - NEVER deletes backup_old until final venv_dir passes interpreter probe + final-path self-check!
+    - Handles Windows PermissionError / file-lock / rename failures by restoring backup_old cleanly.
+    """
+    import shutil as _shutil
+
+    chk_fn = self_check_fn or _run_venv_self_check
+    backup_old = venv_dir.parent / (venv_dir.name + ".old_backup")
+    if backup_old.exists():
+        try:
+            _shutil.rmtree(backup_old)
+        except OSError as exc:
+            return False, f"清理旧备份目录失败（可能被文件占用）: {exc}；已保留原健康环境未改动", {}
+
+    moved_old = False
+    moved_new = False
+    try:
+        if venv_dir.exists():
+            venv_dir.rename(backup_old)
+            moved_old = True
+        work_venv.rename(venv_dir)
+        moved_new = True
+    except OSError as exc:
+        # Rollback immediately if either rename failed (e.g. Windows file lock!)
+        if moved_new and venv_dir.exists() and not work_venv.exists():
+            try:
+                venv_dir.rename(work_venv)
+            except OSError:
+                pass
+        if moved_old and backup_old.exists() and not venv_dir.exists():
+            try:
+                backup_old.rename(venv_dir)
+            except OSError:
+                pass
+        return False, f"虚拟环境目录切换失败（可能存在 Windows 文件占用，请先关闭工作台再重试）: {exc}；已自动恢复原健康环境", {}
+
+    final_vpy = _venv_python(venv_dir)
+    match_ok, vinfo, match_msg = _venv_interpreter_matches(final_vpy, expected_major, expected_minor)
+    if not match_ok:
+        # Rollback to backup_old!
+        try:
+            _shutil.rmtree(venv_dir, ignore_errors=True)
+            if moved_old and backup_old.exists():
+                backup_old.rename(venv_dir)
+        except OSError:
+            pass
+        return False, f"迁移至最终路径后解释器校验失败({match_msg})，已回滚恢复原健康环境", {}
+
+    # Mandatory final-path self-check AFTER rename (catches path-relocation breakage on Windows!)
+    ok_final, detail_final, res_final = chk_fn(final_vpy, require_web_deps=require_web_deps)
+    if not ok_final:
+        try:
+            _shutil.rmtree(venv_dir, ignore_errors=True)
+            if moved_old and backup_old.exists():
+                backup_old.rename(venv_dir)
+        except OSError:
+            pass
+        return False, f"最终启动路径自检未通过({detail_final})，已回滚恢复原健康环境", res_final
+
+    # ONLY now is it safe to remove backup_old!
+    if moved_old and backup_old.exists():
+        _shutil.rmtree(backup_old, ignore_errors=True)
+    return True, "ok", res_final
+
+
 def main() -> int:
     import shutil as _shutil
 
@@ -412,7 +515,7 @@ def main() -> int:
     ap.add_argument("--check-only", action="store_true", help="仅执行环境与四模型自检，不安装")
     ap.add_argument("--verify-launcher", action="store_true", help="启动器预检：验证 .quant_ready.json 与独立环境完整性")
     ap.add_argument("--skip-web-check", action="store_true", help="仅在测试纯量化 venv 时跳过 fastapi/uvicorn 导入校验")
-    ap.add_argument("--force", action="store_true", help="强制重新安装（先在临时环境验证，不破坏现有健康环境）")
+    ap.add_argument("--force", action="store_true", help="强制重新安装（先在临时环境验证并在最终路径复检，绝不破坏原健康环境）")
     ap.add_argument("--python", default="", help="手动指定用于创建 .quant_venv 的 64 位 Python 解释器路径")
     ap.add_argument("--venv-dir", default=str(VENV_DIR))
     args = ap.parse_args()
@@ -432,13 +535,13 @@ def main() -> int:
     print("  A股选股与盯盘工作台 — 量化依赖隔离安装与四模型自检", flush=True)
     print("============================================================", flush=True)
 
-    # v1.10.4.6 §4.1: Auto-detect existing healthy .quant_venv FIRST — skip reinstall & protect healthy env!
+    # P0-06 §1: Auto-detect existing healthy .quant_venv FIRST — skip reinstall & protect healthy env!
     existing_check = verify_quant_venv_for_launcher(
         venv_dir, manifest_path=MANIFEST_PATH, require_web_deps=not args.skip_web_check
     )
     if existing_check["usable"] and not args.force:
         mk = existing_check.get("marker") or {}
-        print(f"[已就绪] 检测到健康且已验签的独立量化环境 .quant_venv，无需重复安装！", flush=True)
+        print("[已就绪] 检测到健康且已验签的独立量化环境 .quant_venv，无需重复安装！", flush=True)
         print(f"         解释器: {existing_check.get('python')} (Python {mk.get('python_version', '')})", flush=True)
         print(f"         验签时间: {mk.get('verified_at', '')} | 四模型全部真实预测通过", flush=True)
         return 0
@@ -454,7 +557,13 @@ def main() -> int:
             print(json.dumps(res_chk, ensure_ascii=False, indent=2), flush=True)
         return 0 if ok else 2
 
-    # v1.10.4.6 §4.2-4.4: Enumerate system Pythons (py -0p, uv/Astral CPython, PATH) BEFORE creating venv!
+    # P0-06 §7: Verify free disk space before creating or rebuilding venv
+    disk_ok, free_mb = _check_free_disk_mb(venv_dir)
+    if not disk_ok:
+        print(f"[失败] 目标磁盘剩余空间不足（当前 {free_mb} MB < 最低要求 {MIN_FREE_DISK_MB} MB），已中止安装并保护现有环境与永久数据目录。", flush=True)
+        return 1
+
+    # Enumerate system Pythons (py -0p, uv/Astral CPython, PATH) BEFORE creating venv!
     if args.python.strip():
         chosen = probe_python_candidate(args.python.strip())
         if not chosen or not chosen.get("compatible"):
@@ -476,25 +585,47 @@ def main() -> int:
 
     base_py = Path(chosen["executable"])
     py_ver = str(chosen["version"])
+    exp_maj, exp_min = int(chosen["major"]), int(chosen["minor"])
     arch = str(chosen.get("arch") or platform.machine())
     print(f"[选定解释器] Python {py_ver} ({arch}, {chosen.get('bits')}) @ {base_py}", flush=True)
 
-    # Protect existing healthy .quant_venv when rebuilding with --force by staging first!
+    # P0-06 §2/5/6:
+    # - If healthy .quant_venv exists and --force: ALWAYS stage into .quant_venv.staging and never touch healthy env until final-path check passes!
+    # - If an UNHEALTHY or INCOMPATIBLE-PYTHON old .quant_venv exists: DO NOT reuse its broken/3.15 python.exe! Clean & rebuild cleanly!
     staging_mode = bool(existing_check["usable"] and args.force)
     work_venv = venv_dir.parent / (venv_dir.name + ".staging") if staging_mode else venv_dir
     if staging_mode and work_venv.exists():
         _shutil.rmtree(work_venv, ignore_errors=True)
     if not staging_mode:
         clear_ready_marker(work_venv)
+        existing_vpy = _venv_python(work_venv)
+        if work_venv.exists():
+            ok_match, old_info, old_reason = _venv_interpreter_matches(existing_vpy, exp_maj, exp_min)
+            if not ok_match:
+                print(f"[清理旧环境] 检测到损坏或不兼容的旧虚拟环境({old_reason})，禁止继续复用，正在安全重建...", flush=True)
+                try:
+                    _shutil.rmtree(work_venv)
+                except OSError as exc:
+                    print(f"[失败] 无法清理损坏的旧 .quant_venv（可能被占用，请关闭工作台后重试）: {exc}", flush=True)
+                    return 1
 
     vpy = _venv_python(work_venv)
     if not vpy.is_file():
-        print(f"[隔离环境] 正在使用 Python {py_ver} 创建独立虚拟环境: {work_venv}（绝不破坏系统其他 Python 项目）...", flush=True)
+        print(f"[隔离环境] 正在使用 Python {py_ver} 创建独立虚拟环境: {work_venv}（绝不破坏系统其他 Python 项目及永久数据目录）...", flush=True)
         r_v = subprocess.run([str(base_py), "-m", "venv", str(work_venv)])
         if r_v.returncode != 0 or not vpy.is_file():
             clear_ready_marker(work_venv)
             print("[失败] 创建独立虚拟环境失败，请确认所选 Python 的 venv 模块可用。", flush=True)
             return 1
+
+    # P0-06 §3: Verify created venv interpreter matches chosen Python version & 64-bit architecture!
+    match_ok, vinfo, match_msg = _venv_interpreter_matches(vpy, exp_maj, exp_min)
+    if not match_ok:
+        clear_ready_marker(work_venv)
+        if staging_mode:
+            _shutil.rmtree(work_venv, ignore_errors=True)
+        print(f"[失败] 虚拟环境解释器校验失败: {match_msg}", flush=True)
+        return 1
 
     print(f"[锁定清单] {specs}", flush=True)
     pip_ok, pip_msg = _run_pip_install(vpy, specs)
@@ -519,12 +650,14 @@ def main() -> int:
         return 2
 
     if staging_mode:
-        backup_old = venv_dir.parent / (venv_dir.name + ".old_backup")
-        if backup_old.exists():
-            _shutil.rmtree(backup_old, ignore_errors=True)
-        venv_dir.rename(backup_old)
-        work_venv.rename(venv_dir)
-        _shutil.rmtree(backup_old, ignore_errors=True)
+        swap_ok, swap_msg, _ = _safe_swap_venv_with_final_check(
+            venv_dir, work_venv,
+            expected_major=exp_maj, expected_minor=exp_min,
+            require_web_deps=not args.skip_web_check,
+        )
+        if not swap_ok:
+            print(f"\n[失败] {swap_msg}", flush=True)
+            return 2
         vpy = _venv_python(venv_dir)
 
     write_ready_marker(
@@ -533,10 +666,11 @@ def main() -> int:
             "ready": True,
             "verified": True,
             "verified_at": dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S"),
-            "python_version": py_ver,
+            "python_version": str((vinfo or {}).get("version") or py_ver),
             "python_executable": str(vpy),
             "base_python": str(base_py),
-            "architecture": arch,
+            "architecture": str((vinfo or {}).get("arch") or arch),
+            "bits": str((vinfo or {}).get("bits") or chosen.get("bits") or "64bit"),
             "manifest_sha256": _manifest_sha256(MANIFEST_PATH),
             "model_bundle_version": str(man.get("model_bundle_version") or ""),
             "all_four_executed": True,
@@ -544,7 +678,7 @@ def main() -> int:
         },
     )
     print("\n[成功] 独立量化环境就绪：JSON/PKL 双验签通过，naive_persistence / ridge / gbr_l1 / lightgbm_l1 全部真实预测通过！", flush=True)
-    print(f"[环境] Python {py_ver} @ {vpy}", flush=True)
+    print(f"[环境] Python {py_ver} ({chosen.get('bits')}) @ {vpy}", flush=True)
     return 0
 
 

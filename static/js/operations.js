@@ -96,9 +96,10 @@ const workbenchLog = (() => {
           <div class="muted" style="font-size:11px;margin-top:2px">分钟队列容量：<b>${actCodes.length}/${cap}</b>（排队 ${queCodes.length} 只 · 研究候选 ${fmtInt(pc.research_candidates, "0")} 只）</div>
         </div>
         <div style="border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;background:#f8fafc;min-width:0">
-          <div class="muted">最近一轮 vs 今日累计（严格去重）</div>
+          <div class="muted">最近一轮 · 今日(${esc(tc.date || "--")}) · 2027累计（严格去重）</div>
           <div class="num" style="font-size:11.5px">最近一轮：新冻 <b>+${lc.new_frozen ?? 0}</b> · 回读 <b>${lc.reused_frozen ?? 0}</b> · 核验 <b>${lc.verified ?? 0}</b> · 滚动+${lc.rolling_generated ?? 0}</div>
-          <div class="num" style="font-size:11.5px">今日累计(${esc(tc.date || "--")})：新冻 <b>${tc.new_frozen_today ?? 0}</b> · 应生成事件 <b>${tc.expected_events_today ?? 0}</b> · 核验 <b>${tc.verified_today ?? 0}</b> · 待重试 <b>${tc.missing_retry_total ?? 0}</b> · 排除 <b>${tc.excluded_today ?? 0}</b></div>
+          <div class="num" style="font-size:11.5px">今日：新冻 <b>${tc.new_frozen_today ?? 0}</b> · 应到 <b>${tc.due_today ?? tc.matured_today ?? 0}</b>（已过点 <b>${tc.matured_as_of_now_today ?? 0}</b>）· 核验 <b>${tc.verified_today ?? 0}</b> · 排除 <b>${tc.excluded_today ?? 0}</b></div>
+          <div class="num muted" style="font-size:11px">2027累计：到期 <b>${tc.cumulative_matured_2027 ?? 0}</b> · 已核 <b>${tc.cumulative_verified_2027 ?? 0}</b> · 待重试 <b>${tc.missing_retry_total ?? 0}</b></div>
         </div>
       </div>
 
@@ -128,14 +129,16 @@ const workbenchLog = (() => {
 
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px;margin-bottom:8px">
         <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;background:#ffffff;min-width:0">
-          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px">2027 真实前向验证里程碑（按独立交易日统计）</div>
+          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px">2027 真实前向验证里程碑（按模型×周期×特征独立分组）</div>
           ${(fw.milestones || []).map(_renderMilestoneBar).join("")}
+          ${(fw.interval_quality_monitor?.degradation_alerts || []).length ? `<div style="margin:5px 0;padding:5px 7px;border-radius:6px;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;font-size:11px">⚠️ 区间/模型退化研究提示（不自动重训）：${esc((fw.interval_quality_monitor.degradation_alerts || []).map((a) => `${a.group}:${a.reason}`).join("；"))}</div>` : ""}
           <div class="muted" style="font-size:11px;word-break:break-word">${esc(fw.note || "")}</div>
         </div>
         <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;background:#ffffff;min-width:0">
-          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px">真实分钟数据库积累进度</div>
+          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px">真实分钟数据库积累进度（多股覆盖与协议完整率）</div>
           ${(mp.milestones || []).map(_renderMilestoneBar).join("")}
-          <div class="muted" style="font-size:11px;word-break:break-word">已覆盖完整股票 <b>${mp.complete_stock_coverage ?? 0}</b> 只 · 含记录交易日 ${mp.any_trading_days ?? 0} 天（最新 ${esc(mp.latest_minute_date || "暂无")}）· 标准：${esc(mp.criteria || "")}</div>
+          ${mp.single_stock_warning ? `<div style="margin:4px 0;padding:4px 7px;border-radius:6px;background:#fef3c7;color:#92400e;font-size:11px">⚠️ 当前仅少数股票完整（覆盖 ${mp.complete_stock_coverage ?? 0} 只），单日单股完整不可直接代表整个分钟研究样本充分。</div>` : ""}
+          <div class="muted" style="font-size:11px;word-break:break-word">协议有效日 <b>${mp.protocol_valid_trading_days ?? 0}</b> 天 · 任一股完整日 ${mp.complete_trading_days ?? 0} 天 · 覆盖完整股 <b>${mp.complete_stock_coverage ?? 0}</b> 只 · 样本完整率 <b>${mp.sample_completeness_rate_pct != null ? mp.sample_completeness_rate_pct + "%" : "--"}</b>（最新 ${esc(mp.latest_minute_date || "暂无")}）</div>
         </div>
       </div>
 

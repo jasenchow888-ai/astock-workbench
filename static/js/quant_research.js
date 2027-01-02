@@ -603,19 +603,342 @@ const quantResearch = (() => {
     }
   }
 
+  // ==================== v1.10.4.7 A2. 简明预测成绩表（Part II §10） ====================
+  const _accFilter = {
+    model_type: "daily",
+    cohort: "review_2026",
+    horizon: "T+1_close",
+    price_tier: "focus_5_45",
+    market_state: "all",
+    ab_type: "all",
+    window_days: "0",
+  };
+  let _abSizing = "200_shares";
+  let _study47Cache = null;
+
+  function _esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+  }
+  function _fmtN(v, d = 2, suffix = "") {
+    if (v === null || v === undefined || Number.isNaN(Number(v))) return "--";
+    return Number(v).toFixed(d) + suffix;
+  }
+
+  async function loadAccuracyTable() {
+    const box = document.getElementById("v11047AccuracyTableCard");
+    if (!box) return;
+    try {
+      const p = new URLSearchParams(_accFilter);
+      const res = await fetch("/api/research/accuracy-summary?" + p.toString()).then((r) => r.json());
+      const rows = res.rows || [];
+      const isMin = _accFilter.model_type === "minute";
+      const is27 = _accFilter.cohort === "forward_2027";
+      const horizonOpts = isMin
+        ? [["1", "未来1分钟"], ["3", "未来3分钟"], ["5", "未来5分钟"], ["15", "未来15分钟"], ["30", "未来30分钟"], ["60", "未来60分钟"]]
+        : [["T+1_open", "T+1 开盘价"], ["T+1_close", "T+1 收盘价"], ["T+2_close", "T+2 收盘价"], ["T+3_close", "T+3 收盘价"]];
+      const optHtml = (list, cur) => list.map(([v, lbl]) => `<option value="${_esc(v)}" ${String(cur) === String(v) ? "selected" : ""}>${_esc(lbl)}</option>`).join("");
+
+      const tblBody = rows.length
+        ? rows.map((r) => {
+            const beatsBadge = r.beats_baseline === true
+              ? `<span class="badge badge-green">优于基准</span>`
+              : r.beats_baseline === false
+                ? `<span class="badge ${r.evidence_status === "statistically_worse_than_baseline" ? "badge-red" : "badge-gray"}">${_esc(r.evidence_label || "未显著优于基准")}</span>`
+                : `<span class="badge badge-blue">永久基准</span>`;
+            const hitTxt = (r.hit_001 != null)
+              ? `${_fmtN(r.hit_001, 1)}% / ${_fmtN(r.hit_003, 1)}% / ${_fmtN(r.hit_005, 1)}% / ${_fmtN(r.hit_010, 1)}%`
+              : "--";
+            const skTxt = r.skill_pct != null ? `${r.skill_pct >= 0 ? "+" : ""}${Number(r.skill_pct).toFixed(2)}%` : "--";
+            const ciTxt = Array.isArray(r.skill_ci95_pct) ? ` [${Number(r.skill_ci95_pct[0]).toFixed(2)}, ${Number(r.skill_ci95_pct[1]).toFixed(2)}]` : "";
+            return `<tr>
+              <td><b>${_esc(r.display_name || r.model_name)}</b></td>
+              <td class="num"><b>${_fmtN(r.mae_yuan, 4, "元")}</b><div class="muted" style="font-size:10.5px">中位 ${_fmtN(r.medae_yuan, 3, "元")} · P90 ${_fmtN(r.p90_err_yuan, 3, "元")}</div></td>
+              <td class="num"><b>${_fmtN(r.mean_rel_err_pct, 2, "%")}</b></td>
+              <td class="num" style="font-size:11.5px">${hitTxt}</td>
+              <td class="num">${_fmtN(r.direction_acc_pct, 1, "%")}${r.balanced_acc_pct != null ? `<div class="muted" style="font-size:10.5px">均衡 ${_fmtN(r.balanced_acc_pct, 1, "%")}</div>` : ""}</td>
+              <td class="num">${_fmtN(r.cov80_pct, 1, "%")} / ${_fmtN(r.cov90_pct, 1, "%")}<div class="muted" style="font-size:10.5px">宽 ${_fmtN(r.width80_yuan, 3, "元")} · IS ${_fmtN(r.interval_score_80, 3)}</div></td>
+              <td class="num">${beatsBadge}<div class="muted" style="font-size:10.5px">Skill ${skTxt}${ciTxt}</div></td>
+              <td class="num">${count(r.distinct_days)} 日<div class="muted" style="font-size:10.5px">${count(r.n)} 样本 · ${_esc(r.evidence_label || "")}</div></td>
+            </tr>`;
+          }).join("")
+        : `<tr><td colspan="8" class="muted" style="text-align:center">当前筛选条件下暂无已核验样本（2027 正式前向与分钟样本需随真实交易日持续积累，绝不虚构成绩）。</td></tr>`;
+
+      // Collapsible 3-class direction breakdown & confusion matrix (Part II §4)
+      const tcRows = rows.filter((r) => r.three_class && r.three_class.per_class).map((r) => {
+        const pc = r.three_class.per_class;
+        const fmtC = (k) => pc[k] ? `P ${_fmtN(pc[k].precision_pct, 1)}% / R ${_fmtN(pc[k].recall_pct, 1)}% / F1 ${_fmtN(pc[k].f1_pct, 1)}%` : "--";
+        return `<tr>
+          <td><b>${_esc(r.display_name)}</b></td>
+          <td class="num">${_fmtN(r.three_class.balanced_accuracy_pct, 2, "%")}</td>
+          <td class="num" style="font-size:11px">${fmtC("up")}</td>
+          <td class="num" style="font-size:11px">${fmtC("flat")}</td>
+          <td class="num" style="font-size:11px">${fmtC("down")}</td>
+        </tr>`;
+      }).join("");
+      const cb = res.causal_direction_baselines || {};
+      const cbTxt = Object.keys(cb).length
+        ? `因果方向基准对照：全平基准均衡准 ${_fmtN(cb.naive_persistence_all_flat?.balanced_accuracy_pct, 1, "%")} · 历史多数类 ${_fmtN(cb.historical_majority_class?.balanced_accuracy_pct, 1, "%")} · 5日趋势延续 ${_fmtN(cb.simple_trend_continuation_ret5d?.balanced_accuracy_pct, 1, "%")}`
+        : "";
+
+      box.innerHTML = `
+        <div class="card-head" style="flex-wrap:wrap;margin-bottom:8px">
+          <div>
+            <h2 class="card-title">A2. 模型预测精度简明成绩表 <span class="badge badge-blue">${_esc(res.cohort_label || "")}</span></h2>
+            <div class="muted" style="font-size:12px">当前切片：<b>${_esc(res.slice_label || "--")}</b>（一屏看懂每个模型平均偏多少元/百分比、1/3/5/10分命中率、方向准度、80%/90%区间与是否真优于简单基准）</div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:12px">
+          <label>模型类型 <select onchange="quantResearch.setAccFilter('model_type', this.value)">${optHtml([["daily", "日线四模型"], ["minute", "分钟三模型"]], _accFilter.model_type)}</select></label>
+          ${!isMin ? `<label>数据口径 <select onchange="quantResearch.setAccFilter('cohort', this.value)">${optHtml([["review_2026", "2026 历史复核(471股)"], ["forward_2027", "2027 正式前向"]], _accFilter.cohort)}</select></label>` : ""}
+          <label>预测周期 <select onchange="quantResearch.setAccFilter('horizon', this.value)">${optHtml(horizonOpts, _accFilter.horizon)}</select></label>
+          ${!isMin && !is27 ? `
+            <label>股价范围 <select onchange="quantResearch.setAccFilter('price_tier', this.value)">${optHtml([
+              ["focus_5_45", "重点 5~45元"], ["all", "全部价位"], ["<5元", "5元以下"], ["5~10元", "5~10元"], ["10~15元", "10~15元"], ["15~20元", "15~20元"], ["20~30元", "20~30元"], ["30~45元", "30~45元"], [">=45元", "45元以上"],
+            ], _accFilter.price_tier)}</select></label>
+            <label>市场环境 <select onchange="quantResearch.setAccFilter('market_state', this.value)">${optHtml([
+              ["all", "全部环境"], ["green", "大盘绿灯"], ["yellow", "大盘黄灯"], ["red", "大盘红灯"],
+              ["uptrend", "上涨市场"], ["sideways", "震荡市场"], ["downtrend", "下跌市场"],
+              ["low_vol", "低波动"], ["mid_vol", "中波动"], ["high_vol", "高波动"],
+              ["strong_rs", "相对强"], ["neutral_rs", "相对中性"], ["weak_rs", "相对弱"],
+              ["high_open", "高开(事后归因)"], ["flat_open", "平开(事后归因)"], ["low_open", "低开(事后归因)"],
+            ], _accFilter.market_state)}</select></label>
+            <label>A/B研究类型 <select onchange="quantResearch.setAccFilter('ab_type', this.value)">${optHtml([
+              ["all", "全部股票"], ["official_v1_candidate", "官方V1候选"], ["type_a_uptrend_pullback", "A型·上涨趋势回踩"],
+              ["type_b_post_correction_repair", "B型·调整后企稳修复"], ["type_a_plus_daily_proxy", "A型+日线企稳代理"],
+              ["type_b_plus_daily_proxy", "B型+日线企稳代理"], ["near_l5_no_stabilize", "近L5未企稳"], ["same_day_control_stocks", "同日普通对照股"],
+            ], _accFilter.ab_type)}</select></label>
+          ` : `
+            <label>统计窗口 <select onchange="quantResearch.setAccFilter('window_days', this.value)">${optHtml([
+              ["0", "全部"], ["5", "近5日"], ["10", "近10日"], ["20", "近20日"], ["30", "近30日"], ["60", "近60日"],
+            ], _accFilter.window_days)}</select></label>
+          `}
+        </div>
+        <div class="table-wrap">
+          <table style="font-size:12px">
+            <thead>
+              <tr>
+                <th style="padding:6px 6px">模型</th>
+                <th style="padding:6px 6px">均偏(元)</th>
+                <th style="padding:6px 6px">均偏(%)</th>
+                <th style="padding:6px 6px">1/3/5/10分命中</th>
+                <th style="padding:6px 6px">涨跌方向</th>
+                <th style="padding:6px 6px">80%/90%区间</th>
+                <th style="padding:6px 6px">对比基准</th>
+                <th style="padding:6px 6px">独立交易日</th>
+              </tr>
+            </thead>
+            <tbody>${tblBody}</tbody>
+          </table>
+        </div>
+        ${tcRows ? `
+          <details style="margin-top:8px;font-size:12px">
+            <summary style="cursor:pointer;font-weight:600">展开查看三分类（上涨 / 横盘±0.3% / 下跌）Precision / Recall / F1 与因果基准对照</summary>
+            <div class="table-wrap" style="margin-top:6px">
+              <table>
+                <thead><tr><th>模型</th><th>Balanced Acc</th><th>上涨 (P / R / F1)</th><th>横盘 (P / R / F1)</th><th>下跌 (P / R / F1)</th></tr></thead>
+                <tbody>${tcRows}</tbody>
+              </table>
+            </div>
+            ${cbTxt ? `<div class="muted" style="font-size:11px;margin-top:4px">${_esc(cbTxt)} · 三分类随机基准并非50%，且方向命中率不等同于扣费交易胜率。</div>` : ""}
+          </details>
+        ` : ""}
+        <p class="muted" style="font-size:11.5px;margin:8px 0 0">${_esc(res.note || "")}</p>
+      `;
+    } catch (e) {
+      box.innerHTML = `<p class="muted">加载模型预测成绩表失败：${_esc(e.message)}</p>`;
+    }
+  }
+
+  // ==================== v1.10.4.7 A3. 五日低点 A/B 实证 & 三分钟模型竞争 ====================
+  async function loadAbAndMinuteSection() {
+    const box = document.getElementById("v11047AbAndMinuteCard");
+    if (!box) return;
+    try {
+      const [s47, minLb] = await Promise.all([
+        _study47Cache ? Promise.resolve(_study47Cache) : fetch("/api/research/v11047-study").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch("/api/v19/leaderboard?window_days=60").then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      _study47Cache = s47;
+      const groups = s47?.ab_dual_type_study?.groups || {};
+      const abLabels = {
+        raw_v1_5d_low: "原始宽松五日低点 (ma_up=any)",
+        type_a_uptrend_pullback: "A型 · 上涨趋势完整五日低点回踩",
+        type_b_post_correction_repair: "B型 · 调整后五日低点企稳修复",
+        type_a_plus_daily_proxy: "A型 + 日线企稳代理（待分钟验证）",
+        type_b_plus_daily_proxy: "B型 + 日线企稳代理（待分钟验证）",
+        near_l5_no_stabilize: "近五日低点但无企稳确认",
+        market_control_same_day: "同日可交易普通股票对照组",
+      };
+      const sizingBtns = [["100_shares", "100股"], ["200_shares", "200股"], ["300_shares", "300股"], ["equal_capital_10k", "等资金1万"], ["equal_risk_150", "等风险150元"]]
+        .map(([k, lbl]) => `<button type="button" class="btn btn-sm ${_abSizing === k ? "btn-primary" : ""}" onclick="quantResearch.setAbSizing('${k}')">${lbl}</button>`)
+        .join(" ");
+
+      const abRows = Object.entries(abLabels).map(([gk, lbl]) => {
+        const g = groups[gk]?.[_abSizing];
+        if (!g) return "";
+        const ci = Array.isArray(g.t3_net_ci95_pct) ? `[${Number(g.t3_net_ci95_pct[0]).toFixed(2)}%, ${Number(g.t3_net_ci95_pct[1]).toFixed(2)}%]` : "--";
+        return `<tr>
+          <td><b>${_esc(lbl)}</b></td>
+          <td class="num">${count(g.filled_trades)}（${count(g.distinct_days)}日）</td>
+          <td class="num ${_fmtSignedCls(g.t3_mean_net_pct)}"><b>${_fmtN(g.t3_mean_net_pct, 3, "%")}</b><div class="muted" style="font-size:10.5px">95%CI ${ci}</div></td>
+          <td class="num">${_fmtN(g.breakeven_touch_rate_pct, 2, "%")}</td>
+          <td class="num">${_fmtN(g.mfe_mean_pct, 2, "%")} / ${_fmtN(g.mae_mean_pct, 2, "%")}</td>
+          <td class="num">${_fmtN(g.fee_drag_pct, 2, "%")}</td>
+          <td class="num">${count(g.same_bar_unknown)} / 跌停顺延 ${count(g.limit_down_carry_events)}</td>
+        </tr>`;
+      }).filter(Boolean).join("");
+
+      const mEntries = minLb?.horizons || [];
+      const minRows = mEntries.map((e) => {
+        const cov = e.coverage || {};
+        const d3 = e.three_class || {};
+        return `<tr>
+          <td><b>${_esc(e.label)}</b></td>
+          <td><span class="badge ${e.status === "candidate" ? "badge-green" : "badge-gray"}">${_esc(e.status_label || e.status)}</span></td>
+          <td class="num">${count(e.verified_samples)}（${count(e.distinct_days)}日）</td>
+          <td class="num">${_fmtN(e.mae, 4)} / ${_fmtN(e.baseline_mae, 4)}</td>
+          <td class="num">${e.skill != null ? (Number(e.skill) * 100).toFixed(2) + "%" : "--"}</td>
+          <td class="num">${_fmtN(e.direction_hit_rate_pct, 1, "%")} / 均衡 ${_fmtN(d3.balanced_accuracy_pct, 1, "%")}</td>
+          <td class="num">${_fmtN(e.band_hit_rate_pct, 1, "%")}（宽 ${_fmtN(e.avg_band_width_pct, 2, "%")}）</td>
+          <td class="num" style="font-size:11px">总${count(cov.generated_total)} · 核${count(cov.verified_n)} · 排${count(cov.excluded_total)}</td>
+        </tr>`;
+      }).join("");
+
+      box.innerHTML = `
+        <div class="card-head" style="flex-wrap:wrap;margin-bottom:8px">
+          <div>
+            <h2 class="card-title">A3. 五日低点 A/B 双类型实证对照（2026 历史复核 · 471股）</h2>
+            <div class="muted" style="font-size:12px">T+1 开盘可执行买入 → T+3 收盘退出 · 精确佣金/印花税/过户费/滑点 · 涨跌停不可成交延续 · 同K线双障碍标为未知 · 按交易日分块95%CI</div>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap">${sizingBtns}</div>
+        </div>
+        <div class="table-wrap" style="margin-bottom:8px">
+          <table>
+            <thead><tr><th>研究分组（严格隔离官方V1）</th><th>成交笔数(交易日)</th><th>T+3费后净收益 & 95%CI</th><th>3日内触及保本率</th><th>均值 MFE / MAE</th><th>费用磨损</th><th>同K未知 / 跌停顺延</th></tr></thead>
+            <tbody>${abRows || '<tr><td colspan="7" class="muted">暂无实证数据</td></tr>'}</tbody>
+          </table>
+        </div>
+        <div style="padding:7px 10px;border-radius:7px;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;font-size:11.5px;margin-bottom:14px">
+          <b>如实科学结论（绝不美化）</b>：在 2026 年 471 股日线口径与精确费后回测中，A型（上涨趋势完整）及“A型+日线企稳代理”的回本触及率（62.18% / 62.57%）高于 B型（53.45%），亏损幅度亦较全市场对照收窄，但<b>所有未调优日线组在扣费后 T+3 收盘均未实现显著正期望</b>；盘中真实 1 分钟企稳加分须待真实分钟库积累满 30/50 个协议有效交易日后独立检验，现阶段严禁放宽任何正式策略或硬止损。
+        </div>
+
+        <h3 class="card-title" style="margin:6px 0">三分钟模型六周期（1/3/5/15/30/60 分钟）长期竞争排行榜</h3>
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px">三个分钟模型严格在同股票、同截止时刻、同目标时刻与纯现价基准并行竞争；公开总生成数、核验数与剔除数（跨午休/跨收盘/停牌/延迟）；区间为未校准参考带。</div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>周期 · 模型</th><th>状态</th><th>核验样本(日)</th><th>MAE / 基准</th><th>Skill</th><th>方向 / 均衡准度</th><th>参考带命中(均宽)</th><th>生成/核验/剔除</th></tr></thead>
+            <tbody>${minRows || '<tr><td colspan="8" class="muted">暂无分钟滚动核验记录（等待真实交易日分钟数据积累）</td></tr>'}</tbody>
+          </table>
+        </div>
+      `;
+    } catch (e) {
+      box.innerHTML = `<p class="muted">加载 A/B 实证与分钟榜失败：${_esc(e.message)}</p>`;
+    }
+  }
+
+  function _fmtSignedCls(v) {
+    if (v == null || Number.isNaN(Number(v))) return "";
+    return Number(v) > 0 ? "up" : (Number(v) < 0 ? "down" : "");
+  }
+
+  // ==================== v1.10.4.7 A4. 模型长期成长档案（Part II §9） ====================
+  async function loadGrowthArchivesSection() {
+    const box = document.getElementById("v11047GrowthArchivesCard");
+    if (!box) return;
+    try {
+      const arch = await fetch("/api/models/growth-archives").then((r) => r.json());
+      const dRows = (arch.daily_models || []).map((m) => {
+        const h1 = m.initial_historical_review_2026?.["T+1_close"] || {};
+        const h3 = m.initial_historical_review_2026?.["T+3_close"] || {};
+        const fwKeys = Object.keys(m.forward_2027_live || {});
+        const fwSummary = fwKeys.length
+          ? fwKeys.slice(0, 2).map((k) => {
+              const f = m.forward_2027_live[k];
+              return `${f.horizon}(${f.feature_mode}): ${f.paired_days}日 MAE ${_fmtN(f.mae, 3)}`;
+            }).join("；")
+          : "2027 前向待积累（0日）";
+        return `<tr>
+          <td><b>${_esc(m.display_name)}</b><div class="muted" style="font-size:10.5px">${_esc(m.model_version)} · ${m.active ? "已激活" : "未激活:" + _esc(m.inactive_reason)}</div></td>
+          <td style="font-size:11px">${_esc(m.features_and_basis?.feature_version_full || "")}<div class="muted">${_esc(m.features_and_basis?.price_basis || "")}</div></td>
+          <td class="num" style="font-size:10.5px">data:${_esc((m.artifact_hashes?.data_sha256 || "").slice(0, 10))}<br>json:${_esc((m.artifact_hashes?.json_sha256 || "").slice(0, 10))}<br>pkl:${_esc((m.artifact_hashes?.pkl_sha256 || "").slice(0, 10))}</td>
+          <td class="num" style="font-size:11px">T+1收: ${_fmtN(h1.focus_5_45_mae, 4, "元")} (Skill ${_fmtN(h1.focus_5_45_skill_pct, 2, "%")})<br>T+3收: ${_fmtN(h3.focus_5_45_mae, 4, "元")} (Skill ${_fmtN(h3.focus_5_45_skill_pct, 2, "%")})</td>
+          <td style="font-size:11px">${_esc(fwSummary)}</td>
+        </tr>`;
+      }).join("");
+
+      const mRows = (arch.minute_models || []).map((m) => {
+        const f5 = m.forward_by_horizon?.["5m"] || {};
+        const f30 = m.forward_by_horizon?.["30m"] || {};
+        return `<tr>
+          <td><b>${_esc(m.display_name)}</b><div class="muted" style="font-size:10.5px">${_esc(m.model_version)}</div></td>
+          <td style="font-size:11px">${_esc(m.training_window || "")}</td>
+          <td class="num" style="font-size:11px">5m: ${count(f5.verified_samples)}样本(${count(f5.distinct_days)}日) · 30m: ${count(f30.verified_samples)}样本(${count(f30.distinct_days)}日)</td>
+          <td style="font-size:11px">${_esc(m.governance?.candidate_promotion_rule || "")}</td>
+        </tr>`;
+      }).join("");
+
+      box.innerHTML = `
+        <div class="card-head" style="flex-wrap:wrap;margin-bottom:6px">
+          <h2 class="card-title">A4. 模型长期成长档案（4 个日线模型 + 3 个分钟模型 · 冻结长期基线）</h2>
+          <span class="badge badge-gray">${_esc(arch.protocol_version || "2027-forward-protocol-v1")}</span>
+        </div>
+        <p class="muted" style="font-size:11.5px;margin:0 0 8px">${_esc(arch.governance_note || "")}</p>
+        <div class="table-wrap" style="margin-bottom:10px">
+          <table>
+            <thead><tr><th>日线模型 & 版本</th><th>特征与价格口径</th><th>包校验值 (SHA-256)</th><th>初始2026历史复核 (5~45元)</th><th>2027 真实前向成绩</th></tr></thead>
+            <tbody>${dRows}</tbody>
+          </table>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>分钟模型 & 版本</th><th>训练与数据口径</th><th>真实前向核验进度</th><th>治理与晋升规则</th></tr></thead>
+            <tbody>${mRows}</tbody>
+          </table>
+        </div>
+      `;
+    } catch (e) {
+      box.innerHTML = `<p class="muted">加载模型成长档案失败：${_esc(e.message)}</p>`;
+    }
+  }
+
   return {
     open: () => {
       loadForward2027Section();
+      loadAccuracyTable();
+      loadAbAndMinuteSection();
+      loadGrowthArchivesSection();
       if (!result && !loading) loadBuiltIn();
       loadV1104Extended();
     },
-    reloadForward: () => loadForward2027Section(),
+    reloadForward: () => {
+      loadForward2027Section();
+      loadAccuracyTable();
+      loadAbAndMinuteSection();
+      loadGrowthArchivesSection();
+    },
     setLeaderboardFilter: (field, val) => {
       if (field === "cohort") _lbCohort = val || "forward_2027";
       if (field === "feature_mode") _lbFeatureMode = val || "";
       if (field === "horizon") _lbHorizon = val || "";
       if (field === "window_days") _lbWindowDays = val || "";
       loadForward2027Section();
+    },
+    setAccFilter: (field, val) => {
+      _accFilter[field] = val;
+      if (field === "model_type") {
+        _accFilter.horizon = val === "minute" ? "5" : "T+1_close";
+      }
+      if (field === "market_state" && val !== "all") {
+        _accFilter.ab_type = "all";
+      }
+      if (field === "ab_type" && val !== "all") {
+        _accFilter.market_state = "all";
+      }
+      loadAccuracyTable();
+    },
+    setAbSizing: (sz) => {
+      _abSizing = sz;
+      loadAbAndMinuteSection();
     },
   };
 })();

@@ -14,10 +14,62 @@ import re
 import uuid
 from typing import Any
 
-from . import db, rolling_forecast
+from . import db, ledger, rolling_forecast
 
 V1_5D_RESEARCH_ID = "v1_5d_low_research"
+AB_CLASSIFICATION_SPEC_VERSION = "v1.10.4.7-ab-pre-reg-v1"
 BJ_TZ = dt.timezone(dt.timedelta(hours=8))
+
+AB_TYPE_META: dict[str, dict[str, str]] = {
+    "type_a_uptrend_pullback": {
+        "code": "type_a_uptrend_pullback",
+        "short": "A型",
+        "label": "A型·上涨趋势五日低点回踩",
+        "desc": "MA20持续向上且高低点上涨结构未破，股价回踩至前5完整交易日低点附近，非放量破位（研究观察，不替代官方V1）",
+    },
+    "type_b_post_correction_repair": {
+        "code": "type_b_post_correction_repair",
+        "short": "B型",
+        "label": "B型·调整后五日低点企稳修复",
+        "desc": "经历明确回调后低点停止持续下移、短均线走平/转升并尝试站回短均，仍受中长期均线压制，存在反弹回落风险（研究观察）",
+    },
+    "mixed_pattern": {
+        "code": "mixed_pattern",
+        "short": "混合",
+        "label": "混合形态（部分条件满足）",
+        "desc": "接近前5日低点并满足部分宽松均线或修复条件，但未完整满足A型上涨结构或B型调整修复口径",
+    },
+    "trend_broken": {
+        "code": "trend_broken",
+        "short": "破位",
+        "label": "趋势破坏 / 结构失效",
+        "desc": "已跌破前5完整交易日低点、放量破位或均线空头持续下行，不视为有效低吸观察",
+    },
+    "insufficient_evidence": {
+        "code": "insufficient_evidence",
+        "short": "待证",
+        "label": "证据不足 / 观察区外",
+        "desc": "日线/交易日历不完整、价格口径不一致、行情过期或远离前5日低点观察区，不强行归类",
+    },
+}
+
+BREAKOUT_RETEST_META: dict[str, str] = {
+    "not_broken": "尚未突破压力位",
+    "first_breakout": "首次突破（未回踩）",
+    "waiting_retest": "突破后等待回踩",
+    "retest_confirmed": "突破后真实回踩确认",
+    "retest_failed": "突破后回踩失败",
+    "false_breakout": "假突破（冲高回落）",
+    "insufficient_evidence": "突破/回踩证据不足",
+}
+
+FUNDAMENTALS_STATUS_META: dict[str, str] = {
+    "verified_pass": "已核验通过",
+    "verified_fail": "已核验不通过",
+    "data_insufficient": "基本面数据不足",
+    "unverified": "基本面未核验",
+    "filter_disabled": "基本面筛选条件未启用（非已核验无问题）",
+}
 
 DEFAULT_V1_5D_PARAMS: dict[str, Any] = {
     "max_price": 45.0,
@@ -48,6 +100,27 @@ SIGNAL_STAGES: tuple[dict[str, Any], ...] = (
 STAGE_MAP = {s["id"]: s for s in SIGNAL_STAGES}
 
 
+def _ensure_state_columns(conn) -> None:
+    additions = {
+        "current_stage": "TEXT NOT NULL DEFAULT ''",
+        "current_rank": "INTEGER NOT NULL DEFAULT 0",
+        "highest_stage": "TEXT NOT NULL DEFAULT ''",
+        "highest_rank": "INTEGER NOT NULL DEFAULT 0",
+        "notified_stage": "TEXT NOT NULL DEFAULT ''",
+        "notified_rank": "INTEGER NOT NULL DEFAULT 0",
+        "event_id": "TEXT NOT NULL DEFAULT ''",
+        "ab_type": "TEXT NOT NULL DEFAULT 'insufficient_evidence'",
+        "breakout_status": "TEXT NOT NULL DEFAULT 'insufficient_evidence'",
+        "state_changed_at": "TEXT NOT NULL DEFAULT ''",
+        "rearm_condition": "TEXT NOT NULL DEFAULT ''",
+        "unmet_json": "TEXT NOT NULL DEFAULT '[]'",
+    }
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(v1_research_signal_states)")}
+    for name, ddl in additions.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE v1_research_signal_states ADD COLUMN {name} {ddl}")
+
+
 def ensure_state_schema(conn=None) -> None:
     """Additive table for persistent V1-research 6-stage signal states (zero impact on storage VERSION)."""
     sql = """
@@ -67,9 +140,11 @@ def ensure_state_schema(conn=None) -> None:
     """
     if conn is not None:
         conn.execute(sql)
+        _ensure_state_columns(conn)
         return
     with db.get_conn() as c:
         c.execute(sql)
+        _ensure_state_columns(c)
 
 
 def get_persisted_state(trade_date: str, code: str, source: str = "dynamic") -> dict[str, Any] | None:
@@ -77,11 +152,52 @@ def get_persisted_state(trade_date: str, code: str, source: str = "dynamic") -> 
     with db.get_conn() as c:
         row = c.execute(
             """SELECT trade_date, code, source, last_stage, last_rank, cycle_id,
-                      last_price, formal_allowed, evidence_json, updated_at
+                      last_price, formal_allowed, evidence_json, updated_at,
+                      current_stage, current_rank, highest_stage, highest_rank,
+                      notified_stage, notified_rank, event_id, ab_type,
+                      breakout_status, state_changed_at, rearm_condition, unmet_json
                FROM v1_research_signal_states WHERE trade_date=? AND code=? AND source=?""",
             (trade_date, code, source),
         ).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        d = dict(row)
+        # Back-fill legacy rows cleanly
+        if not d.get("current_stage") and d.get("last_stage"):
+            d["current_stage"] = d["last_stage"]
+            d["current_rank"] = int(d.get("last_rank") or 0)
+        if not d.get("highest_stage") and d.get("last_stage"):
+            d["highest_stage"] = d["last_stage"]
+            d["highest_rank"] = int(d.get("last_rank") or 0)
+        if not d.get("notified_stage") and d.get("last_stage"):
+            d["notified_stage"] = d["last_stage"]
+            d["notified_rank"] = int(d.get("last_rank") or 0)
+        return d
+
+
+def has_cross_pool_notified(trade_date: str, code: str, cycle_id: int, stage: str, rank: int) -> bool:
+    """P0-03: Prevent duplicate alerts for the same (trade_date, code, cycle_id, stage/higher-rank) across dynamic & star pools."""
+    ensure_state_schema()
+    with db.get_conn() as c:
+        rows = c.execute(
+            """SELECT source, cycle_id, notified_stage, notified_rank
+               FROM v1_research_signal_states
+               WHERE trade_date=? AND code=?""",
+            (trade_date, code),
+        ).fetchall()
+    for r in rows:
+        ns = str(r["notified_stage"] or "")
+        nr = int(r["notified_rank"] or 0)
+        cid = int(r["cycle_id"] or 1)
+        if not ns:
+            continue
+        if stage == "voided":
+            if ns == "voided" and cid == cycle_id:
+                return True
+        else:
+            if cid == cycle_id and ns != "voided" and (ns == stage or nr >= rank):
+                return True
+    return False
 
 
 def save_persisted_state(
@@ -96,20 +212,81 @@ def save_persisted_state(
     formal_allowed: bool,
     evidence: list[str],
     updated_at: str,
+    current_stage: str | None = None,
+    current_rank: int | None = None,
+    highest_stage: str | None = None,
+    highest_rank: int | None = None,
+    notified_stage: str | None = None,
+    notified_rank: int | None = None,
+    event_id: str = "",
+    ab_type: str = "insufficient_evidence",
+    breakout_status: str = "insufficient_evidence",
+    state_changed_at: str = "",
+    rearm_condition: str = "",
+    unmet: list[str] | None = None,
 ) -> None:
     ensure_state_schema()
+    cur_s = current_stage or stage
+    cur_r = int(current_rank if current_rank is not None else rank)
+    hi_s = highest_stage or stage
+    hi_r = int(highest_rank if highest_rank is not None else rank)
+    not_s = notified_stage if notified_stage is not None else stage
+    not_r = int(notified_rank if notified_rank is not None else rank)
     with db.get_conn() as c:
         c.execute(
             """INSERT OR REPLACE INTO v1_research_signal_states
                (trade_date, code, source, last_stage, last_rank, cycle_id,
-                last_price, formal_allowed, evidence_json, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                last_price, formal_allowed, evidence_json, updated_at,
+                current_stage, current_rank, highest_stage, highest_rank,
+                notified_stage, notified_rank, event_id, ab_type,
+                breakout_status, state_changed_at, rearm_condition, unmet_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                trade_date, code, source, stage, int(rank), int(cycle_id),
+                trade_date, code, source, cur_s, cur_r, int(cycle_id),
                 price, 1 if formal_allowed else 0,
                 json.dumps(evidence, ensure_ascii=False), updated_at,
+                cur_s, cur_r, hi_s, hi_r,
+                not_s, not_r, str(event_id or ""), str(ab_type or "insufficient_evidence"),
+                str(breakout_status or "insufficient_evidence"),
+                str(state_changed_at or updated_at),
+                str(rearm_condition or ""),
+                json.dumps(unmet or [], ensure_ascii=False),
             ),
         )
+
+
+def list_persisted_states(trade_date: str | None = None, *, limit: int = 200) -> list[dict[str, Any]]:
+    """Read persisted V1 research A/B states for Dashboard / Dynamic AB Watchlist UI."""
+    ensure_state_schema()
+    with db.get_conn() as c:
+        if trade_date:
+            rows = c.execute(
+                """SELECT * FROM v1_research_signal_states
+                   WHERE trade_date=? ORDER BY updated_at DESC LIMIT ?""",
+                (trade_date, int(limit)),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                """SELECT * FROM v1_research_signal_states
+                   ORDER BY trade_date DESC, updated_at DESC LIMIT ?""",
+                (int(limit),),
+            ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["evidence"] = json.loads(d.get("evidence_json") or "[]")
+        except Exception:
+            d["evidence"] = []
+        try:
+            d["unmet"] = json.loads(d.get("unmet_json") or "[]")
+        except Exception:
+            d["unmet"] = []
+        ab = str(d.get("ab_type") or "insufficient_evidence")
+        d["ab_meta"] = AB_TYPE_META.get(ab, AB_TYPE_META["insufficient_evidence"])
+        d["breakout_label"] = BREAKOUT_RETEST_META.get(str(d.get("breakout_status") or "insufficient_evidence"), "证据不足")
+        out.append(d)
+    return out
 
 
 def _finite_pos(val: Any) -> float | None:
@@ -335,11 +512,55 @@ def compute_v1_5d_low_features(
         else last_date
     )
 
-    l5_window = lows[-5:] if live_px is not None else lows[-6:-1]
-    l5_dates = [b["date"] for b in (clean[-5:] if live_px is not None else clean[-6:-1])]
+    # P0-02: Real CN trading calendar 5-completed-day L5 verification (never blindly equate 5 arbitrary rows to 5 trading days!)
+    l5_bars = clean[-5:] if live_px is not None else clean[-6:-1]
+    l5_window = [b["low"] for b in l5_bars]
+    l5_dates = [b["date"] for b in l5_bars]
     l5 = round(min(l5_window), 4)
+    l5_date = next((b["date"] for b in l5_bars if abs(b["low"] - l5) < 1e-9), l5_dates[-1] if l5_dates else "")
     d5_pct = round((ref_price / l5 - 1.0) * 100.0, 4)
     broken_l5 = ref_price < l5 - 1e-9
+
+    # Verify the 5 expected consecutive CN trading days strictly prior to the signal date
+    anchor_prev_day = last_date if live_px is not None else (clean[-2]["date"] if len(clean) >= 2 else last_date)
+    expected_5_days: list[str] = []
+    if anchor_prev_day and ledger.trading(anchor_prev_day):
+        expected_5_days.append(anchor_prev_day)
+        try:
+            d_obj = dt.date.fromisoformat(anchor_prev_day)
+            steps = 0
+            while len(expected_5_days) < 5 and steps < 30:
+                d_obj -= dt.timedelta(days=1)
+                steps += 1
+                ds = d_obj.isoformat()
+                if ledger.trading(ds):
+                    expected_5_days.append(ds)
+        except ValueError:
+            pass
+        expected_5_days.reverse()
+    l5_dates_set = set(l5_dates)
+    l5_missing_dates = [d for d in expected_5_days if d not in l5_dates_set]
+    l5_calendar_complete = (len(expected_5_days) == 5 and not l5_missing_dates)
+    if not l5_calendar_complete:
+        missing.append("l5_calendar_gap_or_suspension")
+
+    # Price basis & corporate-action integrity across recent 60 bars
+    recent_window = clean[-60:]
+    raw_bases = {str(b.get("price_basis") or "").strip().lower() for b in recent_window if b.get("price_basis")}
+    price_basis_consistent = len(raw_bases) <= 1
+    corporate_action_warning = any(bool(b.get("corporate_action") or b.get("ex_dividend")) for b in clean[-10:])
+    # Heuristic sharp overnight drop (> 11% on non-20% board without explicit flag) flagged as potential ex-div/corporate action
+    if not corporate_action_warning and len(clean) >= 6:
+        for i in range(len(clean) - 5, len(clean)):
+            pc = clean[i - 1]["close"]
+            op = clean[i]["open"]
+            if pc > 0 and (op / pc - 1.0) <= -0.115:
+                corporate_action_warning = True
+                break
+    if not price_basis_consistent:
+        missing.append("inconsistent_price_basis")
+    if corporate_action_warning:
+        missing.append("possible_corporate_action_or_ex_div")
 
     today_low = _finite_pos((today_quote or {}).get("low")) if use_live else None
     if today_low is None and m1_bars:
@@ -386,6 +607,17 @@ def compute_v1_5d_low_features(
             ma_direction[key] = "unknown"
             missing.append(f"ma{n}")
 
+    # MA20 sustained rising count over recent 5 completed days (point-in-time)
+    ma20_rising_days_5 = 0
+    if len(closes) >= 25:
+        for k_back in range(5):
+            end_i = len(closes) - k_back
+            m_cur = sum(closes[end_i - 20 : end_i]) / 20.0
+            m_prev = sum(closes[end_i - 21 : end_i - 1]) / 20.0
+            if m_cur > m_prev + 1e-9:
+                ma20_rising_days_5 += 1
+    ma20_sustained_up = bool((ma_slopes_3d.get("20") or -99.0) > 0.02 and ma20_rising_days_5 >= 3)
+
     if all(ma_vals[k] is not None for k in ("5", "10", "20")):
         if ma_vals["5"] >= ma_vals["10"] >= ma_vals["20"]:
             ma_alignment = "bullish"
@@ -396,11 +628,35 @@ def compute_v1_5d_low_features(
     else:
         ma_alignment = "unknown"
 
+    # Swing high / low structure over prior 20 completed bars (strictly confirmed bars, zero future lookahead)
+    sw_bars = clean[-20:]
+    half = len(sw_bars) // 2
+    prior_10_low = min(b["low"] for b in sw_bars[:half]) if half >= 3 else None
+    recent_10_low = min(b["low"] for b in sw_bars[half:]) if half >= 3 else None
+    prior_10_high = max(b["high"] for b in sw_bars[:half]) if half >= 3 else None
+    recent_10_high = max(b["high"] for b in sw_bars[half:]) if half >= 3 else None
+    higher_lows = bool(prior_10_low is not None and recent_10_low is not None and recent_10_low >= prior_10_low * 0.995)
+    higher_highs = bool(prior_10_high is not None and recent_10_high is not None and recent_10_high >= prior_10_high * 0.995)
+    if prior_10_low is None or recent_10_low is None:
+        swing_structure_status = "unknown"
+    elif higher_highs and higher_lows:
+        swing_structure_status = "higher_high_higher_low"
+    elif higher_lows and not higher_highs:
+        swing_structure_status = "higher_low_intact"
+    elif not higher_lows and not higher_highs:
+        swing_structure_status = "lower_high_lower_low"
+    else:
+        swing_structure_status = "broadening_mixed"
+
+    high20_window = highs[-20:] if live_px is not None else highs[-21:-1]
+    high20 = round(max(high20_window), 4) if high20_window else None
     high60_window = highs[-60:] if live_px is not None else highs[-61:-1]
     high60 = round(max(high60_window), 4) if high60_window else None
     space_to_high60_pct = (
         round((high60 / ref_price - 1.0) * 100.0, 4) if high60 and ref_price > 0 else None
     )
+    drawdown_20d_pct = round((ref_price / high20 - 1.0) * 100.0, 4) if high20 and high20 > 0 else None
+    drawdown_60d_pct = round((ref_price / high60 - 1.0) * 100.0, 4) if high60 and high60 > 0 else None
 
     atr14 = _compute_atr14(clean)
     atrp14_pct = round(atr14 / ref_price * 100.0, 4) if atr14 and ref_price > 0 else None
@@ -413,6 +669,19 @@ def compute_v1_5d_low_features(
             daily_vol_ratio = round(vols[-1] / avg20_v, 4)
     if daily_vol_ratio is None:
         missing.append("daily_vol_ratio")
+
+    # Distinguish shrink pullback vs normal pullback vs high-volume breakdown (point-in-time)
+    last_ret_pct = round((clean[-1]["close"] / clean[-2]["close"] - 1.0) * 100.0, 3) if len(clean) >= 2 and clean[-2]["close"] > 0 else None
+    if daily_vol_ratio is None or last_ret_pct is None:
+        pullback_volume_type = "unknown"
+    elif (last_ret_pct <= -2.5 or broken_l5) and daily_vol_ratio >= 1.35:
+        pullback_volume_type = "high_vol_breakdown"
+    elif last_ret_pct <= 0.3 and daily_vol_ratio <= 0.85:
+        pullback_volume_type = "shrink_pullback"
+    elif last_ret_pct > 0.3 and daily_vol_ratio >= 1.05:
+        pullback_volume_type = "volume_rebound"
+    else:
+        pullback_volume_type = "normal_pullback"
 
     # Verified intraday VWAP strictly on same-day completed real 1m bars
     vwap_info = {"vwap": None, "status": "unknown", "reason": "缺少真实已完成分钟线"}
@@ -449,7 +718,11 @@ def compute_v1_5d_low_features(
     if market_ret5 is None:
         missing.append("market_ret5")
 
-    return {
+    # Effective support & explicit invalidation rule
+    recent_support = round(min(x for x in (l5, ma_vals.get("20") if ma20_sustained_up and ma_vals.get("20") and ma_vals["20"] <= ref_price * 1.01 else l5) if x is not None), 4)
+    invalidation_rule = f"跌破前5完整交易日低点 {l5:.2f} 元（发生日 {l5_date}）或放量跌穿有效支撑 {recent_support:.2f} 元即结构失效"
+
+    feat_out: dict[str, Any] = {
         "ok": True,
         "completed_bar_count": len(clean),
         "completed_last_date": last_date,
@@ -457,23 +730,44 @@ def compute_v1_5d_low_features(
         "quote_date": q_date,
         "quote_meta": q_meta,
         "price_basis": price_basis,
+        "execution_price_basis": "raw_unadjusted" if (not raw_bases or "raw_unadjusted" in raw_bases) else sorted(raw_bases)[0],
+        "trend_price_basis": sorted(raw_bases)[0] if len(raw_bases) == 1 else ("mixed_inconsistent" if len(raw_bases) > 1 else "untagged_local"),
+        "price_basis_consistent": price_basis_consistent,
+        "corporate_action_warning": corporate_action_warning,
         "ref_price": round(ref_price, 4),
         "prior_l5": l5,
+        "prior_l5_date": l5_date,
         "prior_l5_dates": l5_dates,
+        "l5_calendar_expected_dates": expected_5_days,
+        "l5_calendar_missing_dates": l5_missing_dates,
+        "l5_calendar_complete": l5_calendar_complete,
         "today_low": today_low,
         "d5_pct": d5_pct,
         "broken_l5": broken_l5,
+        "recent_support": recent_support,
+        "structure_invalidation_rule": invalidation_rule,
         "ma": ma_vals,
         "ma_slope_3d_pct": ma_slopes_3d,
         "ma_bias_pct": ma_bias_pct,
         "ma_direction": ma_direction,
         "ma_alignment": ma_alignment,
+        "ma20_rising_days_5": ma20_rising_days_5,
+        "ma20_sustained_up": ma20_sustained_up,
+        "swing_structure_status": swing_structure_status,
+        "higher_highs": higher_highs,
+        "higher_lows": higher_lows,
+        "prior_10_low": round(prior_10_low, 4) if prior_10_low is not None else None,
+        "recent_10_low": round(recent_10_low, 4) if recent_10_low is not None else None,
+        "pullback_volume_type": pullback_volume_type,
+        "drawdown_20d_pct": drawdown_20d_pct,
+        "drawdown_60d_pct": drawdown_60d_pct,
         "yellow_line_disambiguation": {
             "daily_ma20": ma_vals.get("20"),
             "intraday_vwap": vwap_info.get("vwap"),
             "intraday_vwap_status": vwap_info.get("status"),
             "note": "日K黄线为 MA20，分时图黄线为当日累计均价 VWAP，两者口径完全不同，已分别计算与验证",
         },
+        "high20": high20,
         "high60": high60,
         "space_to_high60_pct": space_to_high60_pct,
         "atr14": atr14,
@@ -489,6 +783,261 @@ def compute_v1_5d_low_features(
         "market_ret5": market_ret5,
         "missing_fields": sorted(set(missing)),
     }
+    feat_out["ab_classification"] = classify_v1_5d_ab_type(feat_out)
+    return feat_out
+
+
+def classify_v1_5d_ab_type(features: dict[str, Any]) -> dict[str, Any]:
+    """P0-01: Pre-registered, strictly point-in-time A/B dual-type classifier.
+
+    Strictly separated from official V1 formal strategy qualification.
+    Never forces all stocks into A or B; preserves mixed_pattern / trend_broken / insufficient_evidence.
+    """
+    if not features or not features.get("ok"):
+        meta = AB_TYPE_META["insufficient_evidence"]
+        return {
+            "spec_version": AB_CLASSIFICATION_SPEC_VERSION,
+            "ab_type": meta["code"],
+            "ab_short": meta["short"],
+            "ab_label": meta["label"],
+            "ab_desc": meta["desc"],
+            "loose_ma_any_passed": False,
+            "strict_type_a_passed": False,
+            "strict_type_b_passed": False,
+            "evidence": [],
+            "risk_notes": [features.get("reason", "历史数据不足") if isinstance(features, dict) else "缺少特征"],
+            "overhead_ma_resistance": [],
+            "isolated_from_official_v1": True,
+        }
+
+    slopes = features.get("ma_slope_3d_pct") or {}
+    ma = features.get("ma") or {}
+    d5 = float(features.get("d5_pct") or 99.0)
+    broken_l5 = bool(features.get("broken_l5"))
+    cal_ok = bool(features.get("l5_calendar_complete", True))
+    pb_ok = bool(features.get("price_basis_consistent", True))
+    vol_type = str(features.get("pullback_volume_type") or "unknown")
+    sw_status = str(features.get("swing_structure_status") or "unknown")
+    ma20_up = bool(features.get("ma20_sustained_up"))
+    ref_p = float(features.get("ref_price") or 0.0)
+    sp60 = features.get("space_to_high60_pct")
+    dd60 = features.get("drawdown_60d_pct")
+    dd20 = features.get("drawdown_20d_pct")
+    s5 = slopes.get("5")
+    s10 = slopes.get("10")
+    s20 = slopes.get("20")
+    s60 = slopes.get("60")
+    loose_ma_any = any((slopes.get(k) or -99.0) > 0 for k in ("5", "10", "20"))
+
+    evidence: list[str] = []
+    risk_notes: list[str] = []
+    overhead: list[str] = []
+    for k in ("20", "60"):
+        mv = ma.get(k)
+        if mv is not None and ref_p > 0 and mv > ref_p * 1.005:
+            overhead.append(f"MA{k}({mv:.2f}, 上方+{(mv / ref_p - 1.0) * 100.0:.2f}%)")
+
+    # 1) Data integrity / observation zone guard -> insufficient_evidence
+    if (not cal_ok) or (not pb_ok):
+        if not cal_ok:
+            risk_notes.append(f"前5交易日历存在缺失/停牌({','.join(features.get('l5_calendar_missing_dates') or [])})")
+        if not pb_ok:
+            risk_notes.append("日线价格复权口径不一致，拒绝混合判断")
+        meta = AB_TYPE_META["insufficient_evidence"]
+        return {
+            "spec_version": AB_CLASSIFICATION_SPEC_VERSION,
+            "ab_type": meta["code"],
+            "ab_short": meta["short"],
+            "ab_label": meta["label"],
+            "ab_desc": meta["desc"],
+            "loose_ma_any_passed": loose_ma_any,
+            "strict_type_a_passed": False,
+            "strict_type_b_passed": False,
+            "evidence": evidence,
+            "risk_notes": risk_notes,
+            "overhead_ma_resistance": overhead,
+            "isolated_from_official_v1": True,
+        }
+
+    # 2) Trend broken check
+    all_ma_falling = (
+        features.get("ma_alignment") == "bearish"
+        and all((slopes.get(k) is not None and float(slopes[k]) < -0.10) for k in ("5", "10", "20"))
+    )
+    if broken_l5 or vol_type == "high_vol_breakdown" or (all_ma_falling and sw_status == "lower_high_lower_low"):
+        if broken_l5:
+            risk_notes.append(f"现价 {ref_p:.2f} 已跌破前5完整交易日低点 {features.get('prior_l5'):.2f}")
+        if vol_type == "high_vol_breakdown":
+            risk_notes.append("出现放量破位特征，排除正常低吸回踩")
+        if all_ma_falling:
+            risk_notes.append("MA5/MA10/MA20 空头排列且同步下行，高低点同步下移")
+        meta = AB_TYPE_META["trend_broken"]
+        return {
+            "spec_version": AB_CLASSIFICATION_SPEC_VERSION,
+            "ab_type": meta["code"],
+            "ab_short": meta["short"],
+            "ab_label": meta["label"],
+            "ab_desc": meta["desc"],
+            "loose_ma_any_passed": loose_ma_any,
+            "strict_type_a_passed": False,
+            "strict_type_b_passed": False,
+            "evidence": evidence,
+            "risk_notes": risk_notes,
+            "overhead_ma_resistance": overhead,
+            "isolated_from_official_v1": True,
+        }
+
+    # Outside near-L5 observation band (> 6.0%) -> insufficient_evidence (not forced into A/B)
+    if d5 > 6.0:
+        risk_notes.append(f"距前5日低点 +{d5:.2f}%，远离低点回踩观察区")
+        meta = AB_TYPE_META["insufficient_evidence"]
+        return {
+            "spec_version": AB_CLASSIFICATION_SPEC_VERSION,
+            "ab_type": meta["code"],
+            "ab_short": meta["short"],
+            "ab_label": meta["label"],
+            "ab_desc": meta["desc"],
+            "loose_ma_any_passed": loose_ma_any,
+            "strict_type_a_passed": False,
+            "strict_type_b_passed": False,
+            "evidence": evidence,
+            "risk_notes": risk_notes,
+            "overhead_ma_resistance": overhead,
+            "isolated_from_official_v1": True,
+        }
+
+    # 3) Evaluate Type A: intact uptrend pullback near L5
+    ma10_ge_ma20 = (ma.get("10") is not None and ma.get("20") is not None and float(ma["10"]) >= float(ma["20"]) * 0.995)
+    above_ma20_zone = (ma.get("20") is not None and ref_p >= float(ma["20"]) * 0.985)
+    ma60_ok = (s60 is None) or (float(s60) >= -0.05)
+    sw_uptrend_ok = sw_status in ("higher_high_higher_low", "higher_low_intact")
+    space_ok = (sp60 is None) or (float(sp60) >= 4.0)
+    near_l5_a = 0.0 <= d5 <= 4.0
+
+    type_a_ok = bool(near_l5_a and ma20_up and (ma10_ge_ma20 or above_ma20_zone) and ma60_ok and sw_uptrend_ok and space_ok)
+
+    # 4) Evaluate Type B: post-correction stabilization & repair near L5
+    prior_corrected = bool(
+        (dd60 is not None and float(dd60) <= -8.0)
+        or (dd20 is not None and float(dd20) <= -6.0)
+        or (ma.get("20") is not None and ref_p < float(ma["20"]) * 0.995)
+        or (s20 is not None and float(s20) <= 0.02)
+    )
+    lows_stopped_falling = bool((not broken_l5) and (bool(features.get("higher_lows")) or d5 <= 3.5))
+    short_ma_turning = bool(
+        (s5 is not None and float(s5) >= -0.05)
+        or (s10 is not None and float(s10) >= -0.05)
+    )
+    reclaim_short_ma = bool(ma.get("5") is not None and ref_p >= float(ma["5"]) * 0.99)
+    near_l5_b = 0.0 <= d5 <= 4.5
+    type_b_ok = bool((not type_a_ok) and near_l5_b and prior_corrected and lows_stopped_falling and short_ma_turning and reclaim_short_ma)
+
+    if type_a_ok:
+        evidence.append(f"MA20近5日持续向上({features.get('ma20_rising_days_5')}/5日, 3日斜率{s20:+.3f}%)")
+        evidence.append(f"波段高低点结构完整({sw_status})，距L5 +{d5:.2f}%")
+        if vol_type == "shrink_pullback":
+            evidence.append("量能呈缩量回调特征（研究观察项）")
+        if features.get("sector_rs5") is not None:
+            evidence.append(f"行业5日相对强弱 {features['sector_rs5']:+.2f}%")
+        if features.get("corporate_action_warning"):
+            risk_notes.append("近期存在疑似除权除息或大幅跳空缺口，请核对复权口径")
+        meta = AB_TYPE_META["type_a_uptrend_pullback"]
+    elif type_b_ok:
+        evidence.append(f"前期经历明确调整（距60日高点 {dd60 if dd60 is not None else '--'}%），近5日低点未继续下移")
+        evidence.append(f"短期均线趋平/转升(MA5斜率{s5 if s5 is not None else '--'}%)，股价位于MA5附近/上方")
+        if vol_type in ("shrink_pullback", "volume_rebound"):
+            evidence.append(f"量能配合({vol_type})")
+        if overhead:
+            risk_notes.append(f"上方仍存在中长期均线压制：{'、'.join(overhead)}，存在反弹遇阻回落风险")
+        else:
+            risk_notes.append("调整修复型仍存在二次探底与反弹回落风险，须结合盘中真实企稳与硬止损纪律")
+        meta = AB_TYPE_META["type_b_post_correction_repair"]
+    elif d5 <= 4.5 and (loose_ma_any or lows_stopped_falling):
+        evidence.append(f"距前5日低点 +{d5:.2f}%，满足部分宽松均线或低点未破条件")
+        risk_notes.append("未完整满足A型上涨趋势结构或B型调整修复条件，仅归类为混合形态研究观察")
+        meta = AB_TYPE_META["mixed_pattern"]
+    else:
+        risk_notes.append("趋势与修复证据均不充分，不强行归入A/B类")
+        meta = AB_TYPE_META["insufficient_evidence"]
+
+    return {
+        "spec_version": AB_CLASSIFICATION_SPEC_VERSION,
+        "ab_type": meta["code"],
+        "ab_short": meta["short"],
+        "ab_label": meta["label"],
+        "ab_desc": meta["desc"],
+        "loose_ma_any_passed": loose_ma_any,
+        "strict_type_a_passed": type_a_ok,
+        "strict_type_b_passed": type_b_ok,
+        "evidence": evidence,
+        "risk_notes": risk_notes,
+        "overhead_ma_resistance": overhead,
+        "isolated_from_official_v1": True,
+    }
+
+
+def _classify_fundamentals_status(
+    fundamentals: dict[str, Any] | None,
+    cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """P0-02: Explicit 5-state fundamentals classification (NEVER display disabled/missing as '基本面无问题')."""
+    fund = fundamentals or {}
+    req_ocf = bool(cfg.get("require_ocf_positive"))
+    req_ded = bool(cfg.get("require_deduct_positive"))
+    f_date = str(fund.get("report_date") or fund.get("data_date") or fund.get("updated_at") or "")
+    has_any_data = any(fund.get(k) is not None for k in ("ocf", "deduct_yoy", "roe", "pe_ttm", "profit_yoy"))
+
+    if not req_ocf and not req_ded:
+        if not has_any_data:
+            st = "filter_disabled"
+        elif fund.get("deduct_verified") or fund.get("verified"):
+            st = "filter_disabled"
+        else:
+            st = "filter_disabled"
+        return {
+            "status": st,
+            "label": FUNDAMENTALS_STATUS_META[st],
+            "passed_for_gate": True,  # filter explicitly disabled; UI MUST show filter_disabled, NEVER "基本面无问题"
+            "data_date": f_date,
+            "reasons": ["基本面筛选条件当前未启用（未执行基本面核验，不代表基本面无风险）"],
+        }
+
+    reasons: list[str] = []
+    missing_req = False
+    failed_req = False
+    if req_ocf:
+        if fund.get("ocf") is None:
+            missing_req = True
+            reasons.append("经营现金流数据缺失")
+        elif float(fund.get("ocf") or 0) <= 0:
+            failed_req = True
+            reasons.append("经营现金流为负")
+    if req_ded:
+        if fund.get("deduct_yoy") is None:
+            missing_req = True
+            reasons.append("扣非同比数据缺失")
+        elif not fund.get("deduct_verified"):
+            st = "unverified"
+            reasons.append("扣非同比未经核验")
+            return {
+                "status": st,
+                "label": FUNDAMENTALS_STATUS_META[st],
+                "passed_for_gate": False,
+                "data_date": f_date,
+                "reasons": reasons,
+            }
+        elif float(fund.get("deduct_yoy") or 0) <= 0:
+            failed_req = True
+            reasons.append("已核验扣非同比未达正值")
+
+    if failed_req:
+        st = "verified_fail"
+        return {"status": st, "label": FUNDAMENTALS_STATUS_META[st], "passed_for_gate": False, "data_date": f_date, "reasons": reasons}
+    if missing_req:
+        st = "data_insufficient"
+        return {"status": st, "label": FUNDAMENTALS_STATUS_META[st], "passed_for_gate": False, "data_date": f_date, "reasons": reasons}
+    st = "verified_pass"
+    return {"status": st, "label": FUNDAMENTALS_STATUS_META[st], "passed_for_gate": True, "data_date": f_date, "reasons": []}
 
 
 def evaluate_v1_5d_low_funnel(
@@ -632,13 +1181,13 @@ def evaluate_v1_5d_low_funnel(
     score_bd["sector_rs"] = round(min(8.0, max(0.0, 4.0 + (srs or 0.0))), 1) if srs is not None else 0.0
     total_score = round(min(100.0, sum(score_bd.values())), 1)
 
-    # Layer 4: Independent layered final audit (fundamentals, announcements, liquidity, freshness, market, plan/cash risk)
-    fund = fundamentals or {}
+    # Layer 4: Independent layered final audit (fundamentals 5-state, announcements, liquidity, freshness, market, plan/cash risk)
+    fund_info = _classify_fundamentals_status(fundamentals, cfg)
     layers = {
         "pattern_ok": filters_passed,
         "quote_fresh_ok": (not features.get("quote_meta", {}).get("present")) or bool(features.get("quote_meta", {}).get("fresh")),
         "market_formal_ok": market_level in ("green", "yellow"),
-        "fundamentals_ok": True,
+        "fundamentals_ok": bool(fund_info["passed_for_gate"]),
         "announcements_ok": ann_clean is True,
         "liquidity_ok": amt20_yi is not None and amt20_yi >= float(cfg["min_amt20_yi"]),
         "plan_risk_ok": False,
@@ -650,12 +1199,8 @@ def evaluate_v1_5d_low_funnel(
         risk_reasons.append("大盘红灯：正式入场受限，仅允许逆势观察（不占正式额度与资金）")
     elif market_level not in ("green", "yellow"):
         risk_reasons.append("大盘指数状态未确认：暂停正式入场")
-    if cfg.get("require_ocf_positive") and (fund.get("ocf") is None or float(fund.get("ocf") or 0) <= 0):
-        layers["fundamentals_ok"] = False
-        risk_reasons.append("经营现金流为负或缺失")
-    if cfg.get("require_deduct_positive") and (not fund.get("deduct_verified") or fund.get("deduct_yoy") is None or float(fund.get("deduct_yoy") or 0) <= 0):
-        layers["fundamentals_ok"] = False
-        risk_reasons.append("已核验扣非同比未达正值或缺失")
+    if not fund_info["passed_for_gate"]:
+        risk_reasons.extend(fund_info["reasons"])
     if ann_clean is False:
         risk_reasons.append("30天公告存在高危风险或拉取失败")
     elif ann_clean is None:
@@ -677,10 +1222,17 @@ def evaluate_v1_5d_low_funnel(
         risk_reasons.append("尚未执行仓位与费用终审")
 
     formal_ok = all(layers.values()) and not risk_reasons
+    ab_cls = features.get("ab_classification") or classify_v1_5d_ab_type(features)
+    ann_status = "verified_clean" if ann_clean is True else ("risk_or_failed" if ann_clean is False else "unverified_pending")
     return {
         "code": code,
         "name": name,
         "stage_passed": "formal_ready" if formal_ok else ("research_candidate" if filters_passed else "filtered_out"),
+        "ab_classification": ab_cls,
+        "fundamentals_status": fund_info["status"],
+        "fundamentals_label": fund_info["label"],
+        "fundamentals_data_date": fund_info["data_date"],
+        "announcements_status": ann_status,
         "hard_exclusions": [],
         "configurable_filters": filters,
         "research_score": total_score,
@@ -690,6 +1242,10 @@ def evaluate_v1_5d_low_funnel(
             "formal_executable": formal_ok,
             "formal_allowed": formal_ok,
             "observation_allowed": filters_passed,
+            "fundamentals_status": fund_info["status"],
+            "fundamentals_label": fund_info["label"],
+            "fundamentals_data_date": fund_info["data_date"],
+            "announcements_status": ann_status,
             "layers": layers,
             "reasons": risk_reasons,
             "space_to_high60_pct": sp,
@@ -707,6 +1263,33 @@ def _hhmm_to_min(hhmm: str) -> int | None:
     return h * 60 + m
 
 
+def _aggregate_session_bars(sess_bars: list[tuple[int, dict]], period_min: int) -> list[dict]:
+    """Aggregate strictly complete continuous 1m bars into completed 5m or 15m buckets (no partial buckets)."""
+    buckets: dict[int, list[dict]] = {}
+    for m_idx, b in sess_bars:
+        # 09:31..09:35 -> bucket ending 09:35, 13:01..13:05 -> bucket ending 13:05
+        base = 9 * 60 + 30 if m_idx <= 11 * 60 + 30 else 13 * 60
+        offset = m_idx - base
+        if offset <= 0:
+            continue
+        b_id = (offset - 1) // period_min
+        buckets.setdefault(base * 100 + b_id, []).append(b)
+    out = []
+    for k in sorted(buckets.keys()):
+        grp = buckets[k]
+        if len(grp) < period_min:
+            continue  # Never treat an incomplete 5m/15m bucket as completed!
+        out.append({
+            "time": grp[-1]["time"],
+            "open": grp[0]["open"],
+            "high": max(x["high"] for x in grp),
+            "low": min(x["low"] for x in grp),
+            "close": grp[-1]["close"],
+            "volume": sum(float(x.get("volume") or 0.0) for x in grp),
+        })
+    return out
+
+
 def _validate_three_consecutive_m1(
     m1_bars: list[dict] | None,
     *,
@@ -714,52 +1297,101 @@ def _validate_three_consecutive_m1(
     now_bj: dt.datetime | None = None,
     max_stale_sec: float = 180.0,
 ) -> dict[str, Any]:
-    """P0-2: Strictly validate last 3 completed 1m bars for date, 1-minute continuity,
-    single trading session (never crossing lunch), non-demo integrity, and freshness.
+    """P0-02/P0-03/P0-04: Strictly validate completed 1m bars for source, date, duplicates,
+    1-minute continuity, single trading session (never crossing lunch), price/volume consistency,
+    freshness, plus 5m/15m repair support and VWAP slope diagnostics.
     """
     valid: list[tuple[int, dict]] = []
+    dup_count = 0
+    incomplete_count = 0
+    invalid_count = 0
+    seen_mins: set[int] = set()
+    sources: set[str] = set()
+
     for b in m1_bars or []:
-        if b.get("is_demo") or b.get("complete") not in (1, True):
+        if b.get("is_demo"):
+            invalid_count += 1
+            continue
+        if b.get("complete") not in (1, True):
+            incomplete_count += 1
             continue
         t_day = str(b.get("trade_date") or "")[:10]
         if expected_day and t_day and t_day != expected_day:
+            invalid_count += 1
             continue
         t_str = str(b.get("time") or b.get("minute_time") or "")[:5]
         mins = _hhmm_to_min(t_str)
         if mins is None:
+            invalid_count += 1
             continue
-        # Only valid CN continuous trading minutes: 09:31..11:30 or 13:01..15:00
         in_am = (9 * 60 + 31) <= mins <= (11 * 60 + 30)
         in_pm = (13 * 60 + 1) <= mins <= (15 * 60)
         if not (in_am or in_pm):
+            invalid_count += 1
             continue
         o, h, l, c = (_finite_pos(b.get(k)) for k in ("open", "high", "low", "close"))
         if None in (o, h, l, c) or not (l <= min(o, c) <= max(o, c) <= h):
+            invalid_count += 1
             continue
+        # Volume / amount consistency check
+        vol_raw = b.get("volume")
+        amt_raw = b.get("amount")
+        if vol_raw is not None:
+            try:
+                if float(vol_raw) < 0:
+                    invalid_count += 1
+                    continue
+            except (TypeError, ValueError):
+                invalid_count += 1
+                continue
+        if amt_raw is not None:
+            try:
+                if float(amt_raw) < 0:
+                    invalid_count += 1
+                    continue
+            except (TypeError, ValueError):
+                invalid_count += 1
+                continue
+        if mins in seen_mins:
+            dup_count += 1
+        seen_mins.add(mins)
+        if b.get("source"):
+            sources.add(str(b.get("source")))
         valid.append((mins, {**b, "time": t_str, "open": o, "high": h, "low": l, "close": c}))
 
-    # Deduplicate by minute & sort ascending
     by_min = {m: b for m, b in valid}
     ordered = sorted(by_min.items(), key=lambda x: x[0])
+    diag_base = {
+        "valid_count": len(ordered),
+        "duplicate_count": dup_count,
+        "incomplete_count": incomplete_count,
+        "invalid_count": invalid_count,
+        "sources": sorted(sources),
+        "session_bars": [],
+    }
     if len(ordered) < 3:
-        return {"ok": False, "reason": f"本半场有效已完成1m线不足3根（当前 {len(ordered)} 根）", "bars": []}
+        return {**diag_base, "ok": False, "reason": f"本半场有效已完成1m线不足3根（当前 {len(ordered)} 根），分钟数据不足", "bars": []}
 
-    # Keep latest trading session only (AM or PM, never stitch across lunch!)
     last_min = ordered[-1][0]
     if last_min >= 13 * 60 + 1:
         sess = [(m, b) for m, b in ordered if m >= 13 * 60 + 1]
     else:
         sess = [(m, b) for m, b in ordered if m <= 11 * 60 + 30]
+    diag_base["session_bars"] = [x[1] for x in sess]
     if len(sess) < 3:
-        return {"ok": False, "reason": f"本半场已完成1m线不足3根（当前 {len(sess)} 根）", "bars": []}
+        return {**diag_base, "ok": False, "reason": f"本半场已完成1m线不足3根（当前 {len(sess)} 根），分钟数据不足", "bars": []}
 
     tail3 = sess[-3:]
     m0, m1, m2 = tail3[0][0], tail3[1][0], tail3[2][0]
     if (m1 - m0) != 1 or (m2 - m1) != 1:
         times_txt = ",".join(x[1]["time"] for x in tail3)
-        return {"ok": False, "reason": f"近3根分钟线时间不连续(缺分钟：{times_txt})，不得视为连续企稳", "bars": []}
+        return {**diag_base, "ok": False, "reason": f"近3根分钟线时间不连续(缺分钟：{times_txt})，不得视为连续企稳", "bars": []}
 
-    # Freshness check against now_bj (reject stale historical minutes!)
+    # Check total missing minutes inside the observed session span
+    span_expected = (sess[-1][0] - sess[0][0]) + 1
+    missing_in_span = max(0, span_expected - len(sess))
+    diag_base["missing_in_span"] = missing_in_span
+
     if now_bj is not None and expected_day:
         ref_now = now_bj if now_bj.tzinfo is not None else now_bj.replace(tzinfo=BJ_TZ)
         last_hh, last_mm = divmod(m2, 60)
@@ -767,13 +1399,201 @@ def _validate_three_consecutive_m1(
             last_dt = dt.datetime.fromisoformat(f"{expected_day}T{last_hh:02d}:{last_mm:02d}:00+08:00")
             age = (ref_now - last_dt).total_seconds()
             if age < -60.0:
-                return {"ok": False, "reason": f"分钟时间戳({tail3[-1][1]['time']})超前当前时间，拒判", "bars": []}
+                return {**diag_base, "ok": False, "reason": f"分钟时间戳({tail3[-1][1]['time']})超前当前时间，拒判", "bars": []}
             if age > max_stale_sec:
-                return {"ok": False, "reason": f"最新分钟线({tail3[-1][1]['time']})已过期 {age:.0f}s (>{max_stale_sec:.0f}s)", "bars": []}
+                return {**diag_base, "ok": False, "reason": f"最新分钟线({tail3[-1][1]['time']})已过期 {age:.0f}s (>{max_stale_sec:.0f}s)，分钟数据过期", "bars": []}
         except ValueError:
-            return {"ok": False, "reason": "分钟交易日期无效", "bars": []}
+            return {**diag_base, "ok": False, "reason": "分钟交易日期无效", "bars": []}
 
-    return {"ok": True, "reason": "", "bars": [x[1] for x in tail3]}
+    # Compute incremental VWAP slope over last 3 bars (strictly verified cumulative amount / volume)
+    vwap_slope_improving: bool | None = None
+    sess_only = [x[1] for x in sess]
+    if len(sess_only) >= 4:
+        v_prev = rolling_forecast.compute_vwap_verified(sess_only[:-2], volume_in_lots=False)
+        v_now = rolling_forecast.compute_vwap_verified(sess_only, volume_in_lots=False)
+        if v_prev.get("status") != "verified":
+            v_prev = rolling_forecast.compute_vwap_verified(sess_only[:-2], volume_in_lots=True)
+            v_now = rolling_forecast.compute_vwap_verified(sess_only, volume_in_lots=True)
+        if v_prev.get("status") == "verified" and v_now.get("status") == "verified":
+            vwap_slope_improving = float(v_now["vwap"]) >= float(v_prev["vwap"]) - 1e-6
+
+    # Rebound volume improvement check (last 2 bars vs prior bars in session)
+    rebound_vol_ok: bool | None = None
+    if len(sess_only) >= 5:
+        prior_v = [float(b.get("volume") or 0.0) for b in sess_only[-5:-2]]
+        rec_v = [float(b.get("volume") or 0.0) for b in sess_only[-2:]]
+        if sum(prior_v) > 0 and sum(rec_v) > 0:
+            rebound_vol_ok = (sum(rec_v) / len(rec_v)) >= (sum(prior_v) / len(prior_v)) * 0.85
+
+    # 5m & 15m completed bar repair check
+    b5 = _aggregate_session_bars(sess, 5)
+    b15 = _aggregate_session_bars(sess, 15)
+    m5_support = "insufficient_m5"
+    if len(b5) >= 2:
+        if b5[-1]["low"] >= b5[-2]["low"] - 1e-9 and b5[-1]["close"] >= b5[-1]["open"] - 1e-9:
+            m5_support = "m5_repair_support"
+        else:
+            m5_support = "m5_weak_or_pending"
+    m15_support = "insufficient_m15"
+    if len(b15) >= 2:
+        if b15[-1]["low"] >= b15[-2]["low"] - 1e-9 and b15[-1]["close"] >= b15[-2]["low"]:
+            m15_support = "m15_repair_support"
+        else:
+            m15_support = "m15_weak_or_pending"
+
+    # Check if intraday continuous new lows have stopped over recent 5 bars
+    recent_lows = [float(b["low"]) for b in sess_only[-min(len(sess_only), 6):]]
+    session_min_low = min(float(b["low"]) for b in sess_only)
+    stopped_new_lows = bool(recent_lows[-1] > session_min_low - 1e-9 and tail3[0][1]["low"] <= tail3[1][1]["low"] + 1e-9 and tail3[1][1]["low"] <= tail3[2][1]["low"] + 1e-9)
+
+    return {
+        **diag_base,
+        "ok": True,
+        "reason": "",
+        "bars": [x[1] for x in tail3],
+        "session_bar_count": len(sess_only),
+        "stopped_new_lows": stopped_new_lows,
+        "vwap_slope_improving": vwap_slope_improving,
+        "rebound_vol_ok": rebound_vol_ok,
+        "m5_support": m5_support,
+        "m15_support": m15_support,
+    }
+
+
+def evaluate_breakout_retest_chronological(
+    session_bars: list[dict],
+    resistance: float | None,
+) -> dict[str, Any]:
+    """P0-03: Strict chronological breakout-retest detector (NEVER equates 'px >= resistance + 3 bars' to a confirmed retest!).
+
+    Distinguishes 7 explicit states:
+      not_broken / first_breakout / waiting_retest / retest_confirmed / retest_failed / false_breakout / insufficient_evidence
+    """
+    if resistance is None or resistance <= 0 or not session_bars or len(session_bars) < 3:
+        return {
+            "status": "insufficient_evidence",
+            "label": BREAKOUT_RETEST_META["insufficient_evidence"],
+            "resistance": resistance,
+            "path": [],
+            "detail": "缺少有效压力位或连续完整分钟路径不足3根，无法判定突破/回踩",
+        }
+    res = float(resistance)
+    # Find earliest completed bar closing cleanly above resistance (t1)
+    break_idx: int | None = None
+    spike_only_idx: int | None = None
+    for i, b in enumerate(session_bars):
+        if float(b["close"]) > res * 1.0005:
+            break_idx = i
+            break
+        if spike_only_idx is None and float(b["high"]) > res * 1.001 and float(b["close"]) < res:
+            spike_only_idx = i
+
+    if break_idx is None:
+        if spike_only_idx is not None and float(session_bars[-1]["close"]) < res * 0.996:
+            return {
+                "status": "false_breakout",
+                "label": BREAKOUT_RETEST_META["false_breakout"],
+                "resistance": round(res, 4),
+                "path": [f"冲高未站稳({session_bars[spike_only_idx]['time']})", f"回落收盘({session_bars[-1]['time']}:{session_bars[-1]['close']:.2f})"],
+                "detail": f"盘中于 {session_bars[spike_only_idx]['time']} 冲过压力位 {res:.2f} 但未站稳收盘，随后回落（假突破）",
+            }
+        return {
+            "status": "not_broken",
+            "label": BREAKOUT_RETEST_META["not_broken"],
+            "resistance": round(res, 4),
+            "path": [],
+            "detail": f"尚未出现收盘突破压力位 {res:.2f} 的完成分钟K线",
+        }
+
+    # Broke out at break_idx! Inspect strictly chronological bars AFTER break_idx
+    after = session_bars[break_idx + 1 :]
+    if len(after) == 0:
+        return {
+            "status": "first_breakout",
+            "label": BREAKOUT_RETEST_META["first_breakout"],
+            "resistance": round(res, 4),
+            "path": [f"首次收盘突破({session_bars[break_idx]['time']}:{session_bars[break_idx]['close']:.2f})"],
+            "detail": f"刚于 {session_bars[break_idx]['time']} 首次收盘突破 {res:.2f}，尚未经过回踩检验",
+        }
+
+    # Look for a pullback bar t2 > t1 touching [res * 0.994, res * 1.006]
+    retest_idx: int | None = None
+    failed_idx: int | None = None
+    for j, b in enumerate(after):
+        lo = float(b["low"])
+        cl = float(b["close"])
+        if cl < res * 0.992:
+            failed_idx = j
+            break
+        if lo <= res * 1.006:
+            retest_idx = j
+            break
+
+    if failed_idx is not None:
+        fb = after[failed_idx]
+        last_c = float(session_bars[-1]["close"])
+        st = "retest_failed" if last_c < res else "false_breakout"
+        return {
+            "status": st,
+            "label": BREAKOUT_RETEST_META[st],
+            "resistance": round(res, 4),
+            "path": [f"突破({session_bars[break_idx]['time']})", f"跌回压力下方({fb['time']}:{fb['close']:.2f})"],
+            "detail": f"突破 {res:.2f} 后于 {fb['time']} 收盘跌回压力下方({fb['close']:.2f})，回踩失败/假突破",
+        }
+
+    if retest_idx is None:
+        st = "first_breakout" if len(after) <= 1 else "waiting_retest"
+        return {
+            "status": st,
+            "label": BREAKOUT_RETEST_META[st],
+            "resistance": round(res, 4),
+            "path": [f"突破({session_bars[break_idx]['time']})", f"维持上方({after[-1]['time']}:{after[-1]['close']:.2f})"],
+            "detail": f"于 {session_bars[break_idx]['time']} 突破 {res:.2f} 后尚未回踩压力带，禁止冒充已回踩确认",
+        }
+
+    # Retest happened at after[retest_idx]! Require chronological stabilization AFTER retest (t3 > t2)
+    post_retest = after[retest_idx + 1 :]
+    rt_bar = after[retest_idx]
+    if not post_retest:
+        return {
+            "status": "waiting_retest",
+            "label": BREAKOUT_RETEST_META["waiting_retest"],
+            "resistance": round(res, 4),
+            "path": [f"突破({session_bars[break_idx]['time']})", f"正在回踩({rt_bar['time']}:{rt_bar['low']:.2f})"],
+            "detail": f"正在 {rt_bar['time']} 回踩压力位 {res:.2f}，仍需后续完成分钟线确认不跌破且收回",
+        }
+
+    # Check if any post-retest bar failed below resistance
+    for pb in post_retest:
+        if float(pb["close"]) < res * 0.992:
+            return {
+                "status": "retest_failed",
+                "label": BREAKOUT_RETEST_META["retest_failed"],
+                "resistance": round(res, 4),
+                "path": [f"突破({session_bars[break_idx]['time']})", f"回踩({rt_bar['time']})", f"跌破({pb['time']}:{pb['close']:.2f})"],
+                "detail": f"回踩后于 {pb['time']} 收盘跌破压力位 {res:.2f}，回踩失败",
+            }
+
+    last_b = post_retest[-1]
+    if float(last_b["close"]) >= res and float(last_b["low"]) >= float(rt_bar["low"]) - 1e-9:
+        return {
+            "status": "retest_confirmed",
+            "label": BREAKOUT_RETEST_META["retest_confirmed"],
+            "resistance": round(res, 4),
+            "path": [
+                f"突破({session_bars[break_idx]['time']}:{session_bars[break_idx]['close']:.2f})",
+                f"回踩不破({rt_bar['time']}:低{rt_bar['low']:.2f})",
+                f"企稳确认({last_b['time']}:收{last_b['close']:.2f})",
+            ],
+            "detail": f"满足先后路径：突破({session_bars[break_idx]['time']}) -> 回踩压力带不破({rt_bar['time']}) -> 后续收稳({last_b['time']})",
+        }
+    return {
+        "status": "waiting_retest",
+        "label": BREAKOUT_RETEST_META["waiting_retest"],
+        "resistance": round(res, 4),
+        "path": [f"突破({session_bars[break_idx]['time']})", f"回踩观察({rt_bar['time']})"],
+        "detail": "已回踩压力带，等待后续完成分钟线低点抬高并站稳压力位上方",
+    }
 
 
 def evaluate_signal_state_machine(
@@ -790,19 +1610,20 @@ def evaluate_signal_state_machine(
     now_bj: dt.datetime | None = None,
     final_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Unified 6-stage signal state machine with strict minute continuity & layered final audit.
+    """Unified 6-stage signal state machine with strict minute integrity, chronological breakout-retest,
+    A/B research tags, and layered final audit.
 
     P0-3 invariant: `formal_allowed` NEVER becomes True from market green/yellow + technical pattern alone!
-    It ONLY becomes True when an independent `final_audit` (announcements + fundamentals + liquidity +
-    quote freshness + plan/cash risk + market formal gate) explicitly passes ALL layers!
     """
     ts = now_bj.isoformat(timespec="seconds") if now_bj else str(features.get("data_as_of") or "")
     expected_day = (
         features.get("quote_date")
         or (now_bj.date().isoformat() if now_bj else "")
     )
+    ab_cls = (features.get("ab_classification") if isinstance(features, dict) else None) or classify_v1_5d_ab_type(features)
+    br_empty = {"status": "insufficient_evidence", "label": BREAKOUT_RETEST_META["insufficient_evidence"], "resistance": resistance, "path": [], "detail": ""}
     if not features.get("ok"):
-        return _stage_res("voided", ts, None, market_level, prior_stage, [], [features.get("reason", "日线或行情数据无效")], final_audit)
+        return _stage_res("voided", ts, None, market_level, prior_stage, [], [features.get("reason", "日线或行情数据无效")], final_audit, ab_cls=ab_cls, breakout_info=br_empty)
 
     px = float(features["ref_price"])
     l5 = float(features["prior_l5"])
@@ -812,26 +1633,46 @@ def evaluate_signal_state_machine(
     unmet: list[str] = []
 
     if hard_stop and px <= float(hard_stop):
-        return _stage_res("voided", ts, px, market_level, prior_stage, [], [f"现价 {px:.2f} 跌破硬止损 {hard_stop:.2f}"], final_audit)
+        return _stage_res("voided", ts, px, market_level, prior_stage, [], [f"现价 {px:.2f} 跌破硬止损 {hard_stop:.2f}"], final_audit, ab_cls=ab_cls, breakout_info=br_empty, rearm_cond="需重新站回有效支撑并形成新独立企稳结构")
     if features.get("broken_l5"):
-        return _stage_res("voided", ts, px, market_level, prior_stage, [], [f"现价 {px:.2f} 跌破前5完整交易日低点 {l5:.2f}"], final_audit)
+        return _stage_res("voided", ts, px, market_level, prior_stage, [], [f"现价 {px:.2f} 跌破前5完整交易日低点 {l5:.2f}"], final_audit, ab_cls=ab_cls, breakout_info=br_empty, rearm_cond=f"需重新站回前5日低点 {l5:.2f} 上方并出现连续3根完成1m企稳")
     if open_price and prev_close and prev_close > 0 and (open_price / prev_close - 1.0) * 100.0 > 3.0:
-        return _stage_res("voided", ts, px, market_level, prior_stage, [], [f"高开超 3%（开 {open_price:.2f} vs 昨收 {prev_close:.2f}），低吸剧本自动作废"], final_audit)
+        return _stage_res("voided", ts, px, market_level, prior_stage, [], [f"高开超 3%（开 {open_price:.2f} vs 昨收 {prev_close:.2f}），低吸剧本自动作废"], final_audit, ab_cls=ab_cls, breakout_info=br_empty, rearm_cond="当日低吸剧本因高开作废，等待后续交易日重新验证")
 
-    # P0-2: Strict 3-bar consecutive minute check (date, 1-min continuity, same session, complete, fresh)
+    # P0-02/03/04: Strict completed 1m check + VWAP slope + volume + 5m/15m support
     m1_chk = _validate_three_consecutive_m1(m1_bars, expected_day=expected_day, now_bj=now_bj)
     vwap = features.get("intraday_vwap")
     vwap_ok = features.get("intraday_vwap_status") == "verified" and vwap is not None
     stabilized_3bar = False
+    stab_evidence: dict[str, Any] = {
+        "m1_valid": bool(m1_chk.get("ok")),
+        "m1_reason": m1_chk.get("reason", ""),
+        "stopped_new_lows": bool(m1_chk.get("stopped_new_lows")),
+        "vwap_reclaimed": False,
+        "vwap_slope_improving": m1_chk.get("vwap_slope_improving"),
+        "rebound_vol_ok": m1_chk.get("rebound_vol_ok"),
+        "m5_support": m1_chk.get("m5_support", "insufficient_m5"),
+        "m15_support": m1_chk.get("m15_support", "insufficient_m15"),
+    }
+
     if m1_chk["ok"]:
         tail3 = m1_chk["bars"]
         lows3 = [float(b["low"]) for b in tail3]
         closes3 = [float(b["close"]) for b in tail3]
         non_lower_lows = lows3[0] <= lows3[1] + 1e-9 and lows3[1] <= lows3[2] + 1e-9
         reclaimed_vwap = (closes3[-1] >= float(vwap)) if vwap_ok else False
+        stab_evidence["vwap_reclaimed"] = reclaimed_vwap
         if non_lower_lows and closes3[-1] >= closes3[0] and reclaimed_vwap:
             stabilized_3bar = True
             evidence.append(f"本半场连续3根无缺口完成1m线({tail3[0]['time']}~{tail3[-1]['time']})低点未下移且收回VWAP({vwap:.2f})")
+            if m1_chk.get("vwap_slope_improving"):
+                evidence.append("VWAP斜率趋平/改善")
+            if m1_chk.get("rebound_vol_ok"):
+                evidence.append("反弹成交量配合合理")
+            if m1_chk.get("m5_support") == "m5_repair_support":
+                evidence.append("5分钟完成K线结构支持短线修复")
+            if m1_chk.get("m15_support") == "m15_repair_support":
+                evidence.append("15分钟完成K线结构支持短线修复")
         else:
             if not non_lower_lows:
                 unmet.append("近3根连续完成分钟线仍有新低")
@@ -842,6 +1683,13 @@ def evaluate_signal_state_machine(
     else:
         unmet.append(m1_chk["reason"])
 
+    # P0-03: Strict chronological breakout-retest check (NEVER promote on mere px >= res_lvl!)
+    br_info = evaluate_breakout_retest_chronological(m1_chk.get("session_bars") or [], res_lvl)
+    if br_info["status"] in ("first_breakout", "waiting_retest"):
+        unmet.append(br_info["detail"])
+    elif br_info["status"] in ("retest_failed", "false_breakout"):
+        unmet.append(br_info["detail"])
+
     slopes = features.get("ma_slope_3d_pct") or {}
     ma_up = any((slopes.get(k) or -1) > 0 for k in ("5", "10", "20"))
     if ma_up:
@@ -849,24 +1697,24 @@ def evaluate_signal_state_machine(
     else:
         unmet.append("MA5/10/20 三日斜率均未向上")
 
-    if res_lvl and px >= float(res_lvl) and stabilized_3bar:
-        evidence.append(f"价格 {px:.2f} 突破或回踩确认压力位 {res_lvl:.2f}")
-        return _stage_res("breakout_retest", ts, px, market_level, prior_stage, evidence, unmet, final_audit)
+    if br_info["status"] == "retest_confirmed" and stabilized_3bar:
+        evidence.append(br_info["detail"])
+        return _stage_res("breakout_retest", ts, px, market_level, prior_stage, evidence, unmet, final_audit, ab_cls=ab_cls, breakout_info=br_info, stab_evidence=stab_evidence)
 
     if d5 <= 3.5:
         evidence.append(f"距前5日低点 {l5:.2f} 仅 +{d5:.2f}%")
         if stabilized_3bar and ma_up:
-            return _stage_res("condition_met_obs", ts, px, market_level, prior_stage, evidence, unmet, final_audit)
+            return _stage_res("condition_met_obs", ts, px, market_level, prior_stage, evidence, unmet, final_audit, ab_cls=ab_cls, breakout_info=br_info, stab_evidence=stab_evidence)
         if stabilized_3bar:
-            return _stage_res("stabilizing", ts, px, market_level, prior_stage, evidence, unmet, final_audit)
-        return _stage_res("pullback", ts, px, market_level, prior_stage, evidence, unmet, final_audit)
+            return _stage_res("stabilizing", ts, px, market_level, prior_stage, evidence, unmet, final_audit, ab_cls=ab_cls, breakout_info=br_info, stab_evidence=stab_evidence)
+        return _stage_res("pullback", ts, px, market_level, prior_stage, evidence, unmet, final_audit, ab_cls=ab_cls, breakout_info=br_info, stab_evidence=stab_evidence)
 
     if d5 <= 6.0:
         evidence.append(f"接近前5日低点支撑区（距L5 +{d5:.2f}%）")
-        return _stage_res("approaching", ts, px, market_level, prior_stage, evidence, unmet, final_audit)
+        return _stage_res("approaching", ts, px, market_level, prior_stage, evidence, unmet, final_audit, ab_cls=ab_cls, breakout_info=br_info, stab_evidence=stab_evidence)
 
     unmet.append(f"距前5日低点 +{d5:.2f}%，尚未进入观察区")
-    return _stage_res("approaching", ts, px, market_level, prior_stage, evidence, unmet, final_audit)
+    return _stage_res("approaching", ts, px, market_level, prior_stage, evidence, unmet, final_audit, ab_cls=ab_cls, breakout_info=br_info, stab_evidence=stab_evidence)
 
 
 def _stage_res(
@@ -878,6 +1726,11 @@ def _stage_res(
     evidence: list[str],
     unmet: list[str],
     final_audit: dict[str, Any] | None,
+    *,
+    ab_cls: dict[str, Any] | None = None,
+    breakout_info: dict[str, Any] | None = None,
+    stab_evidence: dict[str, Any] | None = None,
+    rearm_cond: str = "",
 ) -> dict[str, Any]:
     info = STAGE_MAP[stage]
     prior_rank = STAGE_MAP.get(str(prior_stage or ""), {}).get("rank", 0)
@@ -886,8 +1739,6 @@ def _stage_res(
     tech_met = stage in ("condition_met_obs", "breakout_retest")
     unmet_list = list(unmet)
 
-    # P0-3: State machine ALONE NEVER grants formal_allowed=True!
-    # Requires explicit independent final_audit with ALL layers verified.
     audit_layers = (final_audit or {}).get("layers") if isinstance(final_audit, dict) else None
     if not final_audit:
         formal_allowed = False
@@ -909,6 +1760,8 @@ def _stage_res(
     elif market_level not in ("green", "yellow", "red") and not any("未确认" in u for u in unmet_list):
         unmet_list.append("大盘状态未确认，不得冒充正式有效入场")
 
+    ab_obj = ab_cls or AB_TYPE_META["insufficient_evidence"]
+    br_obj = breakout_info or {"status": "insufficient_evidence", "label": BREAKOUT_RETEST_META["insufficient_evidence"], "path": [], "detail": ""}
     return {
         "stage": stage,
         "stage_label": info["label"],
@@ -919,6 +1772,14 @@ def _stage_res(
         "formal_allowed": formal_allowed,
         "red_countertrend": red_ct,
         "observation_active": stage != "voided",
+        "ab_classification": ab_obj,
+        "ab_type": ab_obj.get("ab_type") or ab_obj.get("code") or "insufficient_evidence",
+        "ab_label": ab_obj.get("ab_label") or ab_obj.get("label") or "",
+        "breakout_retest_status": br_obj.get("status", "insufficient_evidence"),
+        "breakout_retest_label": br_obj.get("label", BREAKOUT_RETEST_META["insufficient_evidence"]),
+        "breakout_retest_detail": br_obj,
+        "stabilization_evidence": stab_evidence or {},
+        "rearm_condition": rearm_cond,
         "evidence": evidence,
         "unmet_conditions": unmet_list,
         "layered_audit": audit_layers or {},
@@ -938,24 +1799,23 @@ def process_and_dispatch_v1_research_signal(
     market_light: str = "",
     hard_stop: float | None = None,
     target_price: float | None = None,
+    resistance: float | None = None,
     final_audit: dict[str, Any] | None = None,
     now_bj: dt.datetime | None = None,
     dispatch_fn=None,
 ) -> dict[str, Any]:
-    """P0-1: End-to-end stateful 6-stage signal evaluation -> persistence -> escalation/re-arming ->
-    opportunity_events observation reservation (zero formal cash/quota!) -> local alert (popup/TTS)
-    -> external notification dispatch (DingTalk/Feishu/Email).
+    """P0-01/P0-03: End-to-end stateful 6-stage signal evaluation -> decoupled state persistence
+    (current_stage ALWAYS updates even on degradation or alert dedup!) -> cross-pool alert dedup
+    -> observation reservation (zero formal cash/quota!) -> local alert -> optional external dispatch.
     """
     ref_now = now_bj or dt.datetime.now(BJ_TZ)
     trade_date = ref_now.date().isoformat()
     now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Never emit live signals during lunch break (11:30 < t < 13:00)
     mins = ref_now.hour * 60 + ref_now.minute
     if (11 * 60 + 30) < mins < (13 * 60):
         return {"ok": False, "dispatched": False, "reason": "lunch_break"}
 
-    # Strict point-in-time check (reject demo / stale quote!)
     feat = compute_v1_5d_low_features(
         daily_bars, today_quote=quote, m1_bars=m1_bars,
         now_bj=ref_now, require_fresh_quote=True,
@@ -964,34 +1824,101 @@ def process_and_dispatch_v1_research_signal(
         return {"ok": False, "dispatched": False, "reason": feat.get("reason", "data_invalid"), "features": feat}
 
     prev = get_persisted_state(trade_date, code, source)
-    prior_stage = prev["last_stage"] if prev else None
+    prior_cur_stage = (prev.get("current_stage") or prev.get("last_stage")) if prev else None
+    prior_hi_stage = (prev.get("highest_stage") or prev.get("last_stage")) if prev else ""
+    prior_hi_rank = int(prev.get("highest_rank") or prev.get("last_rank") or 0) if prev else 0
+    prior_not_stage = (prev.get("notified_stage") or "") if prev else ""
+    prior_not_rank = int(prev.get("notified_rank") or 0) if prev else 0
+    prior_event_id = str(prev.get("event_id") or "") if prev else ""
+    prior_changed_at = str(prev.get("state_changed_at") or prev.get("updated_at") or "") if prev else ""
     cycle_id = int(prev["cycle_id"]) if prev else 1
 
     sig = evaluate_signal_state_machine(
         feat, m1_bars,
         hard_stop=hard_stop,
         target_price=target_price,
+        resistance=resistance,
         open_price=_finite_pos((quote or {}).get("open")),
         prev_close=_finite_pos((quote or {}).get("prev_close")),
         market_level=market_level,
-        prior_stage=prior_stage,
+        prior_stage=prior_cur_stage,
         now_bj=ref_now,
         final_audit=final_audit,
     )
     stage = sig["stage"]
     rank = sig["rank"]
+    ab_type = sig["ab_type"]
+    br_status = sig["breakout_retest_status"]
 
-    # Skip pure non-interesting approaching unless already inside observation zone (d5 <= 6%)
     if stage == "approaching" and float(feat.get("d5_pct") or 99.0) > 6.0:
-        return {"ok": True, "dispatched": False, "reason": "outside_watch_zone", "signal_state": sig}
+        return {"ok": True, "dispatched": False, "reason": "outside_watch_zone", "signal_state": sig, "features": feat}
 
-    # Check whether stage actually changed / escalated / voided / re-armed after voided
-    if prior_stage == stage:
-        return {"ok": True, "dispatched": False, "reason": "same_stage_dedup", "signal_state": sig}
-    if stage != "voided" and not sig["can_escalate"]:
-        return {"ok": True, "dispatched": False, "reason": "lower_or_equal_stage_dedup", "signal_state": sig}
+    rearmed = (prior_cur_stage == "voided" and stage != "voided")
+    new_cycle = cycle_id + 1 if rearmed else cycle_id
+    state_changed = (prior_cur_stage != stage) or rearmed
+    changed_at = now_str if state_changed else (prior_changed_at or now_str)
 
-    new_cycle = cycle_id + 1 if (prior_stage == "voided" and stage != "voided") else cycle_id
+    # Track historical peak within the active cycle separately from current live stage!
+    if rearmed or not prior_hi_stage:
+        new_hi_stage, new_hi_rank = stage, rank
+    elif stage == "voided":
+        new_hi_stage, new_hi_rank = prior_hi_stage, prior_hi_rank
+    elif rank > prior_hi_rank:
+        new_hi_stage, new_hi_rank = stage, rank
+    else:
+        new_hi_stage, new_hi_rank = prior_hi_stage, prior_hi_rank
+
+    event_id = prior_event_id if (prior_event_id and not rearmed) else f"{trade_date}:{code}:c{new_cycle}:{uuid.uuid4().hex[:8]}"
+
+    # Determine whether an outbound notification is allowed (dedup NEVER blocks persisting current_stage!)
+    should_notify = False
+    skip_reason = ""
+    if stage == "voided":
+        if prior_not_stage == "voided" and not rearmed:
+            skip_reason = "same_stage_dedup"
+        elif has_cross_pool_notified(trade_date, code, new_cycle, stage, rank):
+            skip_reason = "cross_pool_dedup"
+        else:
+            should_notify = True
+    else:
+        if rearmed or not prior_not_stage:
+            if has_cross_pool_notified(trade_date, code, new_cycle, stage, rank):
+                skip_reason = "cross_pool_dedup"
+            else:
+                should_notify = True
+        elif prior_not_stage == stage:
+            skip_reason = "same_stage_dedup"
+        elif rank <= prior_not_rank and prior_not_stage != "voided":
+            skip_reason = "lower_or_equal_stage_dedup"
+        elif has_cross_pool_notified(trade_date, code, new_cycle, stage, rank):
+            skip_reason = "cross_pool_dedup"
+        else:
+            should_notify = True
+
+    if not should_notify:
+        # P0-03 INVARIANT: Always update current_stage / highest_stage / evidence in SQLite even when alert is deduplicated!
+        save_persisted_state(
+            trade_date, code, source,
+            stage=stage, rank=rank, cycle_id=new_cycle,
+            price=sig["price"], formal_allowed=sig["formal_allowed"],
+            evidence=sig["evidence"], updated_at=now_str,
+            current_stage=stage, current_rank=rank,
+            highest_stage=new_hi_stage, highest_rank=new_hi_rank,
+            notified_stage=prior_not_stage, notified_rank=prior_not_rank,
+            event_id=event_id, ab_type=ab_type, breakout_status=br_status,
+            state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
+            unmet=sig.get("unmet_conditions") or [],
+        )
+        return {
+            "ok": True,
+            "dispatched": False,
+            "state_updated": state_changed,
+            "reason": skip_reason or "same_stage_dedup",
+            "event_id": event_id,
+            "cycle_id": new_cycle,
+            "signal_state": sig,
+            "features": feat,
+        }
 
     # Map to observation reservation stage (strictly non-formal: zero formal cash, zero formal quota!)
     stage_map_ev = {
@@ -1024,10 +1951,14 @@ def process_and_dispatch_v1_research_signal(
             "cash_released": 1,
             "market_today_light": market_light or market_level,
             "stk_quote_time": str(feat.get("data_as_of") or ""),
-            "reason_text": f"V1五日低点研究·{sig['stage_label']}（不替代官方V1，正式放行={'是' if sig['formal_allowed'] else '否'}）",
+            "reason_text": f"V1五日低点研究·{sig['ab_label']}·{sig['stage_label']}（不替代官方V1，正式放行={'是' if sig['formal_allowed'] else '否'}）",
             "event_stage": ev_stage,
             "payload": {
                 "event_stage": ev_stage,
+                "event_id": event_id,
+                "ab_type": ab_type,
+                "ab_label": sig["ab_label"],
+                "breakout_retest_status": br_status,
                 "v1_research_stage": stage,
                 "cycle_id": new_cycle,
                 "formal_allowed": sig["formal_allowed"],
@@ -1043,14 +1974,33 @@ def process_and_dispatch_v1_research_signal(
         observation_mode=True,
     )
     if not resv.get("ok"):
-        return {"ok": True, "dispatched": False, "reason": resv.get("reason", "obs_dedup"), "signal_state": sig, "reservation": resv}
+        # Still persist latest live state even when reservation dedup blocked dispatch!
+        save_persisted_state(
+            trade_date, code, source,
+            stage=stage, rank=rank, cycle_id=new_cycle,
+            price=sig["price"], formal_allowed=sig["formal_allowed"],
+            evidence=sig["evidence"], updated_at=now_str,
+            current_stage=stage, current_rank=rank,
+            highest_stage=new_hi_stage, highest_rank=new_hi_rank,
+            notified_stage=prior_not_stage, notified_rank=prior_not_rank,
+            event_id=event_id, ab_type=ab_type, breakout_status=br_status,
+            state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
+            unmet=sig.get("unmet_conditions") or [],
+        )
+        return {"ok": True, "dispatched": False, "state_updated": state_changed, "reason": resv.get("reason", "obs_dedup"), "signal_state": sig, "features": feat, "reservation": resv}
 
-    # Persist state transition in SQLite so restarts preserve cycle & stage!
+    # Persist state transition + notified_stage in SQLite
     save_persisted_state(
         trade_date, code, source,
         stage=stage, rank=rank, cycle_id=new_cycle,
         price=sig["price"], formal_allowed=sig["formal_allowed"],
         evidence=sig["evidence"], updated_at=now_str,
+        current_stage=stage, current_rank=rank,
+        highest_stage=new_hi_stage, highest_rank=new_hi_rank,
+        notified_stage=stage, notified_rank=rank,
+        event_id=event_id, ab_type=ab_type, breakout_status=br_status,
+        state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
+        unmet=sig.get("unmet_conditions") or [],
     )
 
     # Local alert (drives desktop popup & TTS voice in browser!)
@@ -1150,5 +2100,6 @@ def process_and_dispatch_v1_research_signal(
         "title": title,
         "message": msg,
         "signal_state": sig,
+        "features": feat,
         "external_dispatch": ext_res,
     }

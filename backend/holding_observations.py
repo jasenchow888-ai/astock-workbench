@@ -613,6 +613,42 @@ def holding_conditional_outlook(
     if not sch.get("holding_add_observation"):
         events_notes.append("持仓企稳复核提醒当前默认关闭，可在「设置与 AI」中按需开启")
 
+    ab_cls = (v1_feat.get("ab_classification") if v1_feat.get("ok") else None) or {}
+    # P1-10: Compute where current price sits relative to frozen/readonly T+1..T+3 80%/90% forecast intervals & model spread
+    band_positions: dict[str, Any] = {}
+    tmp_h = (trained_model_parallel.get("horizons") or {}) if isinstance(trained_model_parallel, dict) else {}
+    if ref_exit_px and tmp_h:
+        for hk in ("T+1_open", "T+1_close", "T+2_close", "T+3_close"):
+            h_obj = tmp_h.get(hk) or {}
+            m_map = h_obj.get("models") or {}
+            pts, l80s, h80s = [], [], []
+            for mk in ("naive_persistence", "ridge", "gbr_l1", "lightgbm_l1"):
+                mo = m_map.get(mk) or {}
+                if mo.get("pred_price") is not None:
+                    pts.append(float(mo["pred_price"]))
+                if mo.get("low80") is not None and mo.get("high80") is not None:
+                    l80s.append(float(mo["low80"]))
+                    h80s.append(float(mo["high80"]))
+            if pts:
+                lo_ref = min(l80s) if l80s else min(pts)
+                hi_ref = max(h80s) if h80s else max(pts)
+                if ref_exit_px < lo_ref:
+                    pos_lbl = "低于80%预测区间下沿"
+                elif ref_exit_px > hi_ref:
+                    pos_lbl = "高于80%预测区间上沿"
+                else:
+                    pct_pos = round(100.0 * (ref_exit_px - lo_ref) / max(hi_ref - lo_ref, 1e-6), 1)
+                    pos_lbl = f"位于80%预测区间内（分位约 {pct_pos}%）"
+                band_positions[hk] = {
+                    "target_date": h_obj.get("target_date") or "",
+                    "position_label": pos_lbl,
+                    "model_price_min": round(min(pts), 2),
+                    "model_price_max": round(max(pts), 2),
+                    "model_spread_yuan": round(max(pts) - min(pts), 3),
+                    "band80_low_ref": round(lo_ref, 2),
+                    "band80_high_ref": round(hi_ref, 2),
+                }
+
     return {
         "ok": True,
         "code": c6,
@@ -643,6 +679,13 @@ def holding_conditional_outlook(
         "barriers": barriers,
         "structure": {
             "prior_l5": prior_l5,
+            "prior_l5_date": v1_feat.get("prior_l5_date") if v1_feat.get("ok") else "",
+            "d5_pct": v1_feat.get("d5_pct") if v1_feat.get("ok") else None,
+            "ab_type": ab_cls.get("ab_type", "insufficient_evidence"),
+            "ab_label": ab_cls.get("ab_label", "证据不足"),
+            "ab_evidence": ab_cls.get("evidence") or [],
+            "ab_risk_notes": ab_cls.get("risk_notes") or [],
+            "swing_structure_status": v1_feat.get("swing_structure_status") if v1_feat.get("ok") else "unknown",
             "daily_ma20": daily_ma20,
             "ma_direction": ma_dir,
             "intraday_vwap": intraday_vwap,
@@ -653,6 +696,7 @@ def holding_conditional_outlook(
             "trend_status_label": trend_status_label,
             "invalidation_condition": invalidation_condition,
         },
+        "current_price_band_position": band_positions,
         "today_remaining_session": today_remaining_session,
         "short_horizon_5_15_30m": short_horizons,
         "short_horizon_5_15_30_60m": short_horizons,
@@ -664,5 +708,5 @@ def holding_conditional_outlook(
         },
         "audit_notes": events_notes,
         "observation_only": True,
-        "disclaimer": "持仓条件风险观察仅呈现客观价位、费用、结构与未校准研究参考，不构成买卖或加仓指令，绝不放宽任何原批次硬保护。",
+        "disclaimer": "持仓条件风险观察仅呈现客观价位、费用、A/B趋势结构与未校准研究参考，绝不因预测反弹或摊低成本自动建议补仓、延迟硬止损或修改原交易计划。",
     }

@@ -3322,15 +3322,66 @@ def query_daily_forecasts_readonly(
         finally:
             conn.close()
 
-    # Build model × horizon grid from frozen rows
+    # P0-05: Strict horizontal comparison alignment — NEVER mix different info_cutoff, model_version,
+    # feature_mode, price_basis, or record_class across models in the same comparison table!
+    cohort_buckets: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = {}
+    for r in db_rows:
+        ck = (
+            str(r.get("info_cutoff") or ""),
+            str(r.get("model_version") or ""),
+            str(r.get("feature_mode") or "full_18f"),
+            str(r.get("price_basis") or "unknown"),
+            str(r.get("record_class") or "official_forward"),
+        )
+        cohort_buckets.setdefault(ck, []).append(r)
+
+    def _cohort_rank(item: tuple[tuple[str, str, str, str, str], list[dict[str, Any]]]) -> tuple:
+        (ic, mv, fm, pb, rc), rows_c = item
+        is_off = 1 if rc == "official_forward" else 0
+        is_raw = 1 if pb == "raw_unadjusted" else 0
+        is_18f = 1 if fm == "full_18f" else 0
+        n_models = len({str(x.get("model_name") or "") for x in rows_c if x.get("model_name") in DAILY_MODEL_ORDER})
+        n_fe = sum(1 for x in rows_c if int(x.get("forward_eligible") or 0) == 1)
+        latest_fr = max((str(x.get("frozen_at") or x.get("generated_at") or "") for x in rows_c), default="")
+        return (is_off, is_raw, n_fe > 0, n_models, is_18f, latest_fr)
+
+    selected_cohort_key: tuple[str, str, str, str, str] | None = None
+    aligned_rows: list[dict[str, Any]] = []
+    available_cohorts: list[dict[str, Any]] = []
+    if cohort_buckets:
+        ranked_cohorts = sorted(cohort_buckets.items(), key=_cohort_rank, reverse=True)
+        for ck, rows_c in ranked_cohorts:
+            available_cohorts.append({
+                "info_cutoff": ck[0],
+                "model_version": ck[1],
+                "feature_mode": ck[2],
+                "price_basis": ck[3],
+                "record_class": ck[4],
+                "models": sorted({str(x.get("model_name") or "") for x in rows_c}),
+                "row_count": len(rows_c),
+            })
+        selected_cohort_key, aligned_rows = ranked_cohorts[0]
+
+    mismatch_excluded_count = max(0, len(db_rows) - len(aligned_rows))
+
+    # Build strictly aligned model × horizon grid from the single selected cohort
     grid: dict[str, dict[str, dict[str, Any]]] = {m: {} for m in DAILY_MODEL_ORDER}
     meta_anchor: dict[str, Any] = {}
+    canonical_targets: dict[str, tuple[str, str]] = {}
 
-    for r in db_rows:
+    for r in aligned_rows:
         m = str(r.get("model_name") or "")
         h = str(r.get("horizon") or "")
         if m not in grid or h not in DAILY_HORIZON_META or h in grid[m]:
             continue
+        t_date = str(r.get("target_date") or "")
+        t_time = str(r.get("target_time") or ("09:30" if h == "T+1_open" else "15:00"))
+        if h not in canonical_targets:
+            canonical_targets[h] = (t_date, t_time)
+        elif canonical_targets[h] != (t_date, t_time):
+            mismatch_excluded_count += 1
+            continue
+
         pid = str(r.get("prediction_id") or "")
         aud_st, aud_rsn = audited_map.get(pid, (str(r.get("audit_status") or "clean"), str(r.get("audit_reason") or "")))
         rc = str(r.get("record_class") or "official_forward")
@@ -3346,8 +3397,8 @@ def query_daily_forecasts_readonly(
             "short_name": DAILY_MODEL_META[m]["short_name"],
             "horizon": h,
             "horizon_label": DAILY_HORIZON_META[h]["label"],
-            "target_date": str(r.get("target_date") or ""),
-            "target_time": str(r.get("target_time") or ("09:30" if h == "T+1_open" else "15:00")),
+            "target_date": t_date,
+            "target_time": t_time,
             "anchor_price": round(ref_p, 4) if ref_p > 0 else None,
             "pred_price": round(pred_p, 4) if pred_p > 0 else None,
             "pred_chg_pct": chg_pct,
@@ -3395,6 +3446,7 @@ def query_daily_forecasts_readonly(
                 "price_basis_source": entry["price_basis_source"],
                 "feature_mode": entry["feature_mode"],
                 "model_version": entry["model_version"],
+                "record_class": entry["record_class"],
                 "band_method": entry["band_method"],
                 "band_method_label": entry["band_method_label"],
             }
@@ -3449,6 +3501,7 @@ def query_daily_forecasts_readonly(
                     "price_basis_source": str(fresh_res.get("price_basis_source") or ""),
                     "feature_mode": str(pv.get("feature_mode") or ""),
                     "model_version": str(pv.get("bundle_version") or ""),
+                    "record_class": "research_preview",
                     "band_method": "volatility_normalized_conformal",
                     "band_method_label": "固定共形校准（研究预览）",
                 }
@@ -3534,7 +3587,10 @@ def query_daily_forecasts_readonly(
                 if not is_active:
                     sc, sl = "inactive", "未激活"
                     note = inact_reason
-                elif not frozen_available and not preview_used:
+                elif frozen_available:
+                    sc, sl = "missing_in_cohort", "同口径缺失"
+                    note = "当前同口径冻结批次缺少该模型预测，严禁混用其他日期、特征模式或研究预览填充"
+                elif not preview_used:
                     sc, sl = "not_frozen", "尚未冻结"
                     note = preview_reason or "后台尚未在正式冻结窗口生成该股预测（可点击查看研究预览，不入正式库）"
                 else:
@@ -3576,6 +3632,60 @@ def query_daily_forecasts_readonly(
             "horizons": h_entries,
         })
 
+    # Part II §7: Strictly descriptive model consensus & divergence stats per horizon (NEVER converts agreement to win probability!)
+    consensus_by_horizon: dict[str, dict[str, Any]] = {}
+    anchor_px_val = float(meta_anchor.get("anchor_price") or 0.0)
+    flat_thresh_pct = 0.30
+    for h in DAILY_HORIZON_ORDER:
+        pts = []
+        lo80s, hi80s = [], []
+        up_n = dn_n = fl_n = 0
+        for m in DAILY_MODEL_ORDER:
+            cell = grid[m].get(h)
+            if not cell or cell.get("pred_price") is None:
+                continue
+            pp = float(cell["pred_price"])
+            pts.append(pp)
+            chg = float(cell["pred_chg_pct"]) if cell.get("pred_chg_pct") is not None else (
+                ((pp / anchor_px_val) - 1.0) * 100.0 if anchor_px_val > 0 else 0.0
+            )
+            if chg > flat_thresh_pct:
+                up_n += 1
+            elif chg < -flat_thresh_pct:
+                dn_n += 1
+            else:
+                fl_n += 1
+            if cell.get("pred_low80") is not None and cell.get("pred_high80") is not None:
+                lo80s.append(float(cell["pred_low80"]))
+                hi80s.append(float(cell["pred_high80"]))
+        n_m = len(pts)
+        spread_y = round(max(pts) - min(pts), 4) if n_m >= 2 else (0.0 if n_m == 1 else None)
+        spread_pct = round(100.0 * spread_y / anchor_px_val, 3) if (spread_y is not None and anchor_px_val > 0) else None
+        std_y = round(math.sqrt(sum((x - sum(pts) / n_m) ** 2 for x in pts) / n_m), 4) if n_m >= 2 else (0.0 if n_m == 1 else None)
+        overlap_pct = None
+        if len(lo80s) >= 2:
+            union_w = max(hi80s) - min(lo80s)
+            inter_w = max(0.0, min(hi80s) - max(lo80s))
+            overlap_pct = round(100.0 * inter_w / union_w, 1) if union_w > 1e-9 else 100.0
+        same_max = max(up_n, dn_n, fl_n) if n_m > 0 else 0
+        opp_n = min(up_n, dn_n) if (up_n > 0 and dn_n > 0) else 0
+        consensus_by_horizon[h] = {
+            "horizon": h,
+            "label": DAILY_HORIZON_META[h]["label"],
+            "aligned_model_count": n_m,
+            "bullish_count": up_n,
+            "bearish_count": dn_n,
+            "flat_count": fl_n,
+            "flat_threshold_pct": flat_thresh_pct,
+            "same_direction_count": same_max,
+            "opposite_direction_count": opp_n,
+            "max_price_diff_yuan": spread_y,
+            "max_price_diff_pct": spread_pct,
+            "price_std_yuan": std_y,
+            "interval80_overlap_pct": overlap_pct,
+            "note": "仅描述已对齐模型的方向与价差离散度；模型一致绝不等于真实上涨概率，不虚构综合置信分数。",
+        }
+
     # Freshness summary for UI badge
     sig_d = str(meta_anchor.get("signal_date") or "")
     if frozen_available:
@@ -3604,6 +3714,21 @@ def query_daily_forecasts_readonly(
         "preview_used": preview_used,
         "preview_reason": preview_reason,
         "available_signal_dates": available_dates,
+        "alignment_cohort": {
+            "strict_aligned": True,
+            "info_cutoff": meta_anchor.get("info_cutoff", ""),
+            "model_version": meta_anchor.get("model_version", ""),
+            "feature_mode": meta_anchor.get("feature_mode", ""),
+            "price_basis": meta_anchor.get("price_basis", ""),
+            "record_class": meta_anchor.get("record_class", ""),
+            "aligned_models_count": sum(1 for m in DAILY_MODEL_ORDER if bool(grid[m])),
+            "mismatch_excluded_count": mismatch_excluded_count,
+            "available_cohorts": available_cohorts,
+        },
+        "consensus_divergence": {
+            "by_horizon": consensus_by_horizon,
+            "disclaimer": "模型一致性、统计置信度与真实上涨概率完全不同；四个模型同向绝不代表100%上涨概率，不虚构综合置信分数。",
+        },
         "freshness_state": fresh_state,
         "freshness_label": fresh_lbl,
         "local_freshness": local_freshness,
@@ -3988,112 +4113,261 @@ def export_stock_forecast_history_readonly(
 
 
 def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any]:
-    """v1.10.4.6 P1 (§7/§9): Strictly READ-ONLY summary of 2027 forward milestones, today-cumulative deduplicated counts,
-    minute-archive complete trading days (with stock coverage & completeness criteria), and runtime environment."""
+    """v1.10.4.7 P0-04 / P1-11 / Part II §8: Strictly READ-ONLY summary of 2027 forward milestones,
+    exact today-vs-cumulative matured/verified counts, per-group 20/30/40-day progress,
+    strict multi-stock minute-archive completeness, interval quality monitoring, and runtime environment."""
     from . import market_data as _md
 
     now_bj = _md.now_beijing()
     today_str = now_bj.date().isoformat()
+    now_hhmm = now_bj.strftime("%H:%M")
     lb_2027 = get_daily_model_leaderboard(cohort="forward_2027", model_dir=model_dir)
     rows_2027 = lb_2027.get("rows") or []
     non_base_rows = [r for r in rows_2027 if r.get("model_name") != "naive_persistence"]
-    paired_days_2027 = max((int(r.get("paired_days") or 0) for r in non_base_rows), default=0)
-    verified_days_2027 = int((lb_2027.get("cohorts_summary") or {}).get("forward_2027", {}).get("distinct_days") or 0)
 
-    # Rolling conformal independent 40-day progress per (horizon, model_name, feature_mode)
-    rolling_conformal_ready = []
+    # P1-11: Per-(horizon, model_name, feature_mode, model_version, protocol_version) 20/30/40d progress!
+    group_progress: list[dict[str, Any]] = []
     for r in rows_2027:
         dd = int(r.get("distinct_days") or 0)
-        rolling_conformal_ready.append({
+        pd_cnt = int(r.get("paired_days") or 0)
+        group_progress.append({
             "horizon": r["horizon"],
             "model_name": r["model_name"],
             "feature_mode": r["feature_mode"],
+            "model_version": r.get("model_version") or "",
+            "protocol_version": FORWARD_PROTOCOL_VERSION,
+            "paired_days": pd_cnt,
             "verified_days": dd,
-            "target_days": 40,
-            "ready": dd >= 40,
+            "reached_20d": pd_cnt >= 20,
+            "reached_30d": pd_cnt >= 30,
+            "reached_40d_rolling_conformal": dd >= 40,
+            "target_days_conformal": 40,
         })
-    max_single_model_days = max((x["verified_days"] for x in rolling_conformal_ready), default=0)
+
+    fastest_paired_group = max(non_base_rows, key=lambda x: int(x.get("paired_days") or 0), default=None)
+    paired_days_2027 = int(fastest_paired_group.get("paired_days") or 0) if fastest_paired_group else 0
+    fastest_paired_label = (
+        f"{fastest_paired_group['horizon']}·{fastest_paired_group['model_name']}·{fastest_paired_group['feature_mode']}"
+        if fastest_paired_group else "暂无分组"
+    )
+    fastest_conformal_group = max(group_progress, key=lambda x: x["verified_days"], default=None)
+    max_single_model_days = int(fastest_conformal_group["verified_days"]) if fastest_conformal_group else 0
+    fastest_conformal_label = (
+        f"{fastest_conformal_group['horizon']}·{fastest_conformal_group['model_name']}·{fastest_conformal_group['feature_mode']}"
+        if fastest_conformal_group else "暂无分组"
+    )
+    verified_days_2027 = int((lb_2027.get("cohorts_summary") or {}).get("forward_2027", {}).get("distinct_days") or 0)
+
+    # Part II §8: Interval quality monitor (fixed vs online rolling conformal, degradation flags — NEVER auto-retrains!)
+    interval_alerts: list[dict[str, Any]] = []
+    interval_comparison: list[dict[str, Any]] = []
+    for r in rows_2027:
+        dd = int(r.get("distinct_days") or 0)
+        cov80 = r.get("cov80_pct")
+        f_cov80 = r.get("fixed_cov80_pct")
+        is80 = r.get("interval_score_80")
+        f_is80 = r.get("fixed_interval_score_80")
+        w80 = r.get("mean_width80")
+        sk = r.get("skill_pct")
+        flags: list[str] = []
+        if dd >= 10:
+            if cov80 is not None and float(cov80) < 68.0:
+                flags.append(f"80%区间真实覆盖率偏低({cov80:.1f}% < 68%)")
+            if cov80 is not None and float(cov80) > 94.0:
+                flags.append(f"80%区间可能异常偏宽(覆盖率 {cov80:.1f}%，须核查均宽与Interval Score)")
+            if r.get("model_name") != "naive_persistence" and sk is not None and float(sk) < -3.0:
+                flags.append(f"研究表现退化：较现价基准 Skill={sk:+.2f}%（仅提示，不自动重训或修改模型）")
+        item = {
+            "horizon": r["horizon"],
+            "model_name": r["model_name"],
+            "feature_mode": r["feature_mode"],
+            "distinct_days": dd,
+            "verified_n": int(r.get("verified_n") or 0),
+            "cov80_pct": cov80,
+            "cov90_pct": r.get("cov90_pct"),
+            "mean_width80": w80,
+            "interval_score_80": is80,
+            "fixed_cov80_pct": f_cov80,
+            "fixed_interval_score_80": f_is80,
+            "rolling_conformal_eligible": dd >= 40,
+            "degradation_flags": flags,
+        }
+        interval_comparison.append(item)
+        if flags:
+            interval_alerts.append({
+                "group": f"{r['horizon']}·{r['model_name']}·{r['feature_mode']}",
+                "distinct_days": dd,
+                "flags": flags,
+            })
 
     today_cum = {
         "date": today_str,
         "new_frozen_today": 0,
+        "reused_frozen_today": 0,
         "expected_events_today": 0,
-        "matured_today": 0,
+        "due_today": 0,
+        "matured_as_of_now_today": 0,
+        "matured_today": 0,  # Strictly today's matured count (NOT historical cumulative!)
         "verified_today": 0,
+        "cumulative_matured_2027": 0,
+        "cumulative_verified_2027": 0,
         "missing_retry_total": 0,
         "excluded_today": 0,
         "last_forecast_frozen_at": "",
         "last_verified_at": "",
     }
+
     minute_days_complete = 0
     minute_days_any = 0
     minute_stock_coverage = 0
     minute_latest_date = ""
-    minute_criteria = "单日至少 1 只股票拥有 ≥240 根已完成 1 分钟真实 OHLCV K线（排除未完成分钟与模拟数据）"
+    per_stock_complete_days: dict[str, int] = {}
+    daily_minute_breakdown: list[dict[str, Any]] = []
+    sample_completeness_rate_pct: float | None = None
+    protocol_valid_trading_days = 0
+    single_stock_warning = False
+    minute_criteria = (
+        "正式研究有效日要求：真实交易日、单股≥240根已完成1m真实OHLCV、且当日完整股票覆盖率≥80%（目标池≥3只时方免单股样本警告）"
+    )
 
     conn = _open_readonly_conn()
     if conn is not None:
         try:
             if _table_exists_ro(conn, "daily_model_forecasts"):
+                # Strictly exclude historical_2026 / non-official / unverified price_basis from 2027 official forward counters
+                off_where = (
+                    "record_class='official_forward' AND forward_eligible=1 "
+                    "AND target_date>='2027-01-01' "
+                    "AND price_basis='raw_unadjusted' "
+                    "AND price_basis_source IN ('tencent_day_raw','sina_day_raw','exchange_raw_official') "
+                    "AND COALESCE(price_basis_evidence,'')!=''"
+                )
                 r1 = conn.execute(
-                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(NULLIF(frozen_at,''), generated_at),1,10)=? AND forward_eligible=1",
+                    f"SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(NULLIF(frozen_at,''), generated_at),1,10)=? AND {off_where}",
                     (today_str,),
                 ).fetchone()
                 today_cum["new_frozen_today"] = int(r1[0] or 0) if r1 else 0
+
+                r_due = conn.execute(
+                    f"SELECT target_time, verify_status FROM daily_model_forecasts WHERE target_date=? AND {off_where}",
+                    (today_str,),
+                ).fetchall()
+                today_cum["due_today"] = len(r_due)
+                mat_now = 0
+                for row_d in r_due:
+                    tt = str(row_d[0] or "15:00")[:5]
+                    if now_hhmm >= tt or str(row_d[1] or "") in ("verified", "missing_data_retry", "unobservable_suspended", "unobservable_corporate_action"):
+                        mat_now += 1
+                today_cum["matured_as_of_now_today"] = mat_now
+                today_cum["matured_today"] = mat_now
+
                 r2 = conn.execute(
-                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(verified_at,''),1,10)=? AND verify_status='verified'",
+                    f"SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(verified_at,''),1,10)=? AND verify_status='verified' AND {off_where}",
                     (today_str,),
                 ).fetchone()
                 today_cum["verified_today"] = int(r2[0] or 0) if r2 else 0
-                r3 = conn.execute(
-                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE target_date<=? AND verify_status IN ('verified','missing_data_retry','unobservable_suspended','unobservable_corporate_action')",
-                    (today_str,),
+
+                r_cum_mat = conn.execute(
+                    f"SELECT COUNT(*) FROM daily_model_forecasts WHERE target_date<=? AND {off_where} AND (target_date<? OR target_time<=? OR verify_status!='pending')",
+                    (today_str, today_str, now_hhmm),
                 ).fetchone()
-                today_cum["matured_today"] = int(r3[0] or 0) if r3 else 0
+                today_cum["cumulative_matured_2027"] = int(r_cum_mat[0] or 0) if r_cum_mat else 0
+
+                r_cum_ver = conn.execute(
+                    f"SELECT COUNT(*) FROM daily_model_forecasts WHERE verify_status='verified' AND {off_where}"
+                ).fetchone()
+                today_cum["cumulative_verified_2027"] = int(r_cum_ver[0] or 0) if r_cum_ver else 0
+
                 r4 = conn.execute(
-                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE verify_status='missing_data_retry'"
+                    f"SELECT COUNT(*) FROM daily_model_forecasts WHERE verify_status='missing_data_retry' AND {off_where}"
                 ).fetchone()
                 today_cum["missing_retry_total"] = int(r4[0] or 0) if r4 else 0
+
                 r5 = conn.execute(
-                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(NULLIF(frozen_at,''), generated_at),1,10)=? AND (forward_eligible=0 OR record_class!='official_forward')",
+                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(NULLIF(frozen_at,''), generated_at),1,10)=? AND (forward_eligible=0 OR record_class!='official_forward' OR price_basis!='raw_unadjusted')",
                     (today_str,),
                 ).fetchone()
                 today_cum["excluded_today"] = int(r5[0] or 0) if r5 else 0
+
                 r6 = conn.execute(
                     "SELECT MAX(COALESCE(NULLIF(frozen_at,''), generated_at)), MAX(NULLIF(verified_at,'')) FROM daily_model_forecasts"
                 ).fetchone()
                 if r6:
                     today_cum["last_forecast_frozen_at"] = str(r6[0] or "")
                     today_cum["last_verified_at"] = str(r6[1] or "")
+
             if _table_exists_ro(conn, "daily_forecast_events"):
                 re1 = conn.execute(
-                    "SELECT COUNT(*) FROM daily_forecast_events WHERE event_date=?",
+                    "SELECT COUNT(*), COALESCE(SUM(reused_frozen_count),0) FROM daily_forecast_events WHERE event_date=?",
                     (today_str,),
                 ).fetchone()
-                today_cum["expected_events_today"] = int(re1[0] or 0) if re1 else 0
+                if re1:
+                    today_cum["expected_events_today"] = int(re1[0] or 0)
+                    today_cum["reused_frozen_today"] = int(re1[1] or 0)
+
             if _table_exists_ro(conn, "minute_bars"):
+                # P0-04: Strictly count valid CN trading dates & complete stocks vs monitored target pool!
                 m_rows = conn.execute(
-                    """SELECT trade_date, code, COUNT(*) AS cnt
+                    """SELECT trade_date, code, COUNT(DISTINCT minute_time) AS cnt
                        FROM minute_bars
                        WHERE bar_kind='minute_ohlc' AND complete=1
+                         AND open > 0 AND high >= low AND close > 0
                        GROUP BY trade_date, code"""
                 ).fetchall()
-                by_d: dict[str, int] = {}
+                target_by_day: dict[str, set[str]] = {}
+                if _table_exists_ro(conn, "minute_monitor_windows"):
+                    for wr in conn.execute("SELECT trade_date, code FROM minute_monitor_windows").fetchall():
+                        tdw, cdw = str(wr[0] or ""), str(wr[1] or "")
+                        if tdw and cdw and ledger.trading(tdw):
+                            target_by_day.setdefault(tdw, set()).add(cdw)
+
+                complete_by_day: dict[str, set[str]] = {}
+                observed_by_day: dict[str, set[str]] = {}
                 stocks_complete: set[str] = set()
                 all_d: set[str] = set()
+                total_pairs = 0
+                complete_pairs = 0
+
                 for mr in m_rows:
                     td = str(mr[0] or "")
                     cd = str(mr[1] or "")
                     cnt = int(mr[2] or 0)
-                    if td:
-                        all_d.add(td)
+                    if not td or not ledger.trading(td):
+                        continue
+                    all_d.add(td)
+                    observed_by_day.setdefault(td, set()).add(cd)
                     if cnt >= 240:
-                        by_d[td] = by_d.get(td, 0) + 1
+                        complete_by_day.setdefault(td, set()).add(cd)
                         stocks_complete.add(cd)
+                        per_stock_complete_days[cd] = per_stock_complete_days.get(cd, 0) + 1
+
+                for td in sorted(all_d | set(target_by_day.keys()), reverse=True):
+                    tgt_set = target_by_day.get(td) or observed_by_day.get(td) or set()
+                    comp_set = complete_by_day.get(td) or set()
+                    tgt_n = len(tgt_set | comp_set)
+                    comp_n = len(comp_set)
+                    cov_pct = round(100.0 * comp_n / tgt_n, 1) if tgt_n > 0 else 0.0
+                    total_pairs += tgt_n
+                    complete_pairs += comp_n
+                    is_proto_day = bool(comp_n >= 1 and cov_pct >= 80.0 and (tgt_n >= 3 or (tgt_n > 0 and comp_n == tgt_n)))
+                    if is_proto_day:
+                        protocol_valid_trading_days += 1
+                    daily_minute_breakdown.append({
+                        "trade_date": td,
+                        "complete_stock_count": comp_n,
+                        "target_stock_count": tgt_n,
+                        "stock_coverage_pct": cov_pct,
+                        "protocol_valid": is_proto_day,
+                        "single_stock_only": comp_n == 1 and tgt_n < 3,
+                    })
+
                 minute_days_any = len(all_d)
-                minute_days_complete = len(by_d)
+                minute_days_complete = len(complete_by_day)
                 minute_stock_coverage = len(stocks_complete)
                 minute_latest_date = max(all_d) if all_d else ""
+                sample_completeness_rate_pct = round(100.0 * complete_pairs / total_pairs, 1) if total_pairs > 0 else None
+                if minute_days_complete > 0 and minute_stock_coverage < 3:
+                    single_stock_warning = True
         finally:
             conn.close()
 
@@ -4115,27 +4389,216 @@ def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any
         "today_cumulative": today_cum,
         "forward_2027": {
             "paired_trading_days": paired_days_2027,
+            "fastest_paired_group": fastest_paired_label,
             "verified_trading_days": verified_days_2027,
             "max_single_model_verified_days": max_single_model_days,
+            "fastest_conformal_group": fastest_conformal_label,
+            "group_progress": group_progress,
             "cohorts_summary": lb_2027.get("cohorts_summary"),
             "coverage_summary": lb_2027.get("coverage_summary"),
+            "interval_quality_monitor": {
+                "groups": interval_comparison,
+                "degradation_alerts": interval_alerts,
+                "note": "同步监控80%/90%覆盖率、区间均宽、Interval Score及固定共形vs在线滚动共形对照；退化仅作研究提示，绝不自动重训或修改模型。",
+            },
             "milestones": [
-                _ms("初步观察门槛", paired_days_2027, 20, "个独立配对交易日", "达到 20 个独立配对交易日后开启初步观察"),
-                _ms("候选评价门槛", paired_days_2027, 30, "个独立配对交易日", "达到 30 个独立配对交易日后允许候选模型正式评价"),
-                _ms("在线滚动共形启用", max_single_model_days, 40, "个单模型核验交易日", "单个模型独立达到 40 个有效核验交易日后自动启用在线因果滚动共形"),
+                _ms(f"初步观察门槛（进度最快的单组：{fastest_paired_label}）", paired_days_2027, 20, "个独立配对交易日", "仅显示进度最快的单组，不代表全部模型均已达标"),
+                _ms(f"候选评价门槛（进度最快的单组：{fastest_paired_label}）", paired_days_2027, 30, "个独立配对交易日", "每个模型/周期/特征模式须独立达到30个配对交易日"),
+                _ms(f"在线滚动共形启用（进度最快的单组：{fastest_conformal_label}）", max_single_model_days, 40, "个单组核验交易日", "按模型×周期×特征×版本独立满足40个有效核验日后启用"),
             ],
-            "note": "所有进度均严格按独立交易日统计，绝不用预测记录条数代替交易日数。",
+            "note": "所有进度均严格按独立交易日与模型×周期×特征×版本分组统计；顶部进度条仅代表进度最快的单组，绝不暗示全部模型已达标。",
         },
         "minute_archive_progress": {
             "complete_trading_days": minute_days_complete,
+            "protocol_valid_trading_days": protocol_valid_trading_days,
             "any_trading_days": minute_days_any,
             "complete_stock_coverage": minute_stock_coverage,
+            "per_stock_complete_days": per_stock_complete_days,
+            "daily_breakdown": daily_minute_breakdown[:30],
+            "sample_completeness_rate_pct": sample_completeness_rate_pct,
+            "single_stock_warning": single_stock_warning,
             "latest_minute_date": minute_latest_date,
             "criteria": minute_criteria,
             "milestones": [
-                _ms("分钟探索研究", minute_days_complete, 30, "个完整分钟交易日", "积累 30 个完整分钟交易日后开展探索研究"),
-                _ms("分钟正式留出研究", minute_days_complete, 50, "个完整分钟交易日", "积累 50 个完整分钟交易日后开展严格时间留出验证"),
+                _ms("分钟探索研究（协议有效交易日）", protocol_valid_trading_days, 30, "个协议有效完整交易日", "须满足单股≥240根完成1m且当日覆盖率≥80%，单日仅1股完整会显式警告"),
+                _ms("分钟正式留出研究（后续独立样本）", protocol_valid_trading_days, 50, "个协议有效完整交易日", "在探索样本之后独立积累满足50日协议的留出验证日"),
             ],
         },
         "runtime_env": get_runtime_environment_summary(model_dir),
+    }
+
+
+def load_v11047_precision_study() -> dict[str, Any] | None:
+    """Load the versioned v1.10.4.7 A/B + 471-stock deep precision breakdown study JSON if present."""
+    p = BASE_DIR / "docs" / "reports" / "v11047" / "v11047_ab_and_precision_study.json"
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def get_model_growth_archives(model_dir: Path | None = None) -> dict[str, Any]:
+    """Part II §9: Long-term Model Growth Archives for all 4 daily models and 3 minute models.
+
+    Tracks model version, training range, feature set & price basis, artifact SHA-256 hashes,
+    initial historical review evaluation, 2027 live forward performance & coverage, environment summary,
+    version history, and strict manual-approval promotion governance (never overwrites old predictions).
+    """
+    from . import market_data as _md, rolling_forecast as _rf, rolling_models as _rm
+
+    now_bj = _md.now_beijing()
+    mdir = Path(model_dir or _default_model_dir())
+    man_path = mdir / "manifest.json"
+    man: dict[str, Any] = {}
+    if man_path.is_file():
+        try:
+            man = json.loads(man_path.read_text(encoding="utf-8"))
+        except Exception:
+            man = {}
+    arts = man.get("artifacts") or {}
+    bstat = get_bundle_status(mdir)
+    pms = bstat.get("per_model_status") or {}
+    lb_2027 = get_daily_model_leaderboard(cohort="forward_2027", model_dir=mdir)
+    rows_2027 = lb_2027.get("rows") or []
+    study47 = load_v11047_precision_study() or {}
+    dp47 = study47.get("daily_precision_breakdown") or {}
+
+    daily_archives: list[dict[str, Any]] = []
+    for m_name in DAILY_MODEL_ORDER:
+        meta = DAILY_MODEL_META[m_name]
+        st = pms.get(m_name) or {}
+        is_active = True if m_name == "naive_persistence" else bool(st.get("active"))
+        # Initial 2026 historical review snapshot (5~45 yuan focus + overall)
+        hist_eval = {}
+        env_perf = {}
+        for h_k in DAILY_HORIZON_ORDER:
+            h_node = dp47.get(h_k) or {}
+            ov = (h_node.get("overall") or {}).get(m_name)
+            f5 = (h_node.get("focus_5_45") or {}).get(m_name)
+            if ov or f5:
+                hist_eval[h_k] = {
+                    "overall_mae": (ov or {}).get("mae_yuan"),
+                    "overall_skill_pct": (ov or {}).get("skill_pct"),
+                    "focus_5_45_mae": (f5 or {}).get("mae_yuan"),
+                    "focus_5_45_rel_pct": (f5 or {}).get("mean_rel_err_pct"),
+                    "focus_5_45_skill_pct": (f5 or {}).get("skill_pct"),
+                    "focus_5_45_cov80_pct": (f5 or {}).get("cov80_pct"),
+                    "evidence_status": (f5 or ov or {}).get("evidence_status"),
+                }
+            if h_k == "T+1_close" and h_node:
+                for env_k in ("by_market_light", "by_volatility"):
+                    env_sub = {}
+                    for bucket_k, bucket_m in (h_node.get(env_k) or {}).items():
+                        bm = bucket_m.get(m_name) or {}
+                        if bm.get("n"):
+                            env_sub[bucket_k] = {
+                                "n": bm.get("n"),
+                                "mae_yuan": bm.get("mae_yuan"),
+                                "skill_pct": bm.get("skill_pct"),
+                                "cov80_pct": bm.get("cov80_pct"),
+                            }
+                    env_perf[env_k] = env_sub
+
+        # 2027 live forward performance per horizon
+        fw_rows = [r for r in rows_2027 if r.get("model_name") == m_name]
+        fw_2027 = {
+            f"{r['horizon']}|{r['feature_mode']}": {
+                "horizon": r["horizon"],
+                "feature_mode": r["feature_mode"],
+                "paired_days": r.get("paired_days", 0),
+                "verified_n": r.get("verified_n", 0),
+                "pred_coverage_pct": r.get("pred_coverage_pct"),
+                "mae": r.get("mae"),
+                "skill_pct": r.get("skill_pct"),
+                "cov80_pct": r.get("cov80_pct"),
+                "interval_score_80": r.get("interval_score_80"),
+                "lifecycle": r.get("lifecycle"),
+            }
+            for r in fw_rows
+        }
+
+        daily_archives.append({
+            "model_scope": "daily_close_only",
+            "model_name": m_name,
+            "display_name": meta["display_name"],
+            "short_name": meta["short_name"],
+            "description": meta["desc"],
+            "active": is_active,
+            "inactive_reason": "" if is_active else str(st.get("reason") or ""),
+            "model_version": str(man.get("model_bundle_version") or "v1.10.4.1-leakfree-calibrated-1"),
+            "trained_at": str(man.get("trained_at") or ""),
+            "training_window": "2021-01 ~ 2024-12 训练，2025 校准，2026 历史复核（471只主板股票，654,019条特征行）；2027 起正式前向冻结验证",
+            "features_and_basis": {
+                "feature_version_full": str(man.get("feature_version") or "v11041-causal-daily-18f"),
+                "feature_version_degraded": str(man.get("feature_version_degraded") or "v11041-causal-daily-17f-nobreadth"),
+                "price_basis": "raw_unadjusted（强制可追溯原始未复权确认日线）",
+                "calibration_method": str(man.get("calibration_method") or "vol_normalized_conformal"),
+            },
+            "artifact_hashes": {
+                "data_sha256": str(man.get("data_sha256") or ""),
+                "json_sha256": str(arts.get("json_sha256") or ""),
+                "pkl_sha256": str(arts.get("pkl_sha256") or ""),
+            },
+            "initial_historical_review_2026": hist_eval,
+            "environment_performance_t1_close": env_perf,
+            "forward_2027_live": fw_2027,
+            "version_history": [
+                {"version": "v1.10.4.1-leakfree-calibrated-1", "date": "2027-01-01", "reason": "初始471股无泄漏日线收盘模型包与波动率标准化共形校准冻结为长期基线"},
+                {"version": "v1.10.4.7-eval-only", "date": "2027-01-02", "reason": "保持模型零重训，补充7档价格分层、三分类混淆矩阵、A/B候选专项拆解与成长档案"},
+            ],
+            "governance": {
+                "baseline_preserved": True,
+                "candidate_promotion_rule": "任何新特征/新算法仅作为独立版本并行预测，严禁覆盖旧预测或回填历史榜；晋升须经独立前向验证及人工批准。",
+            },
+        })
+
+    # Minute models (3 families across 1/3/5/15/30/60m)
+    m_lb = _rf.compute_leaderboard()
+    m_entries = m_lb.get("horizons") or []
+    minute_archives: list[dict[str, Any]] = []
+    for fam in _rm.MODEL_ORDER:
+        fam_rows = [e for e in m_entries if e.get("model_family") == fam]
+        minute_archives.append({
+            "model_scope": "intraday_rolling_1_to_60m",
+            "model_name": fam,
+            "display_name": _rm.LABELS.get(fam, fam),
+            "description": _rm.DESCRIPTIONS.get(fam, ""),
+            "active": True,
+            "model_version": str(_rf.ROLLING_MODEL_VERSION),
+            "training_window": "无历史参数拟合（纯因果在线公式模型）；待积累30个协议有效完整分钟交易日探索研究、50日独立留出验证",
+            "features_and_basis": {
+                "price_basis": "real_completed_1m_ohlcv（排除形成中分钟与演示数据）",
+                "calibration_method": "uncalibrated_ewma_reference_band（未校准参考带）",
+            },
+            "forward_by_horizon": {
+                f"{e['horizon_min']}m": {
+                    "verified_samples": e.get("verified_samples", 0),
+                    "distinct_days": e.get("distinct_days", 0),
+                    "mae": e.get("mae"),
+                    "baseline_mae": e.get("baseline_mae"),
+                    "skill": e.get("skill"),
+                    "band_hit_rate_pct": e.get("band_hit_rate_pct"),
+                    "coverage": e.get("coverage"),
+                    "status": e.get("status"),
+                }
+                for e in fam_rows
+            },
+            "version_history": [
+                {"version": str(_rf.ROLLING_MODEL_VERSION), "date": "2027-01-01", "reason": "保持三分钟模型参数不变，统一覆盖1/3/5/15/30/60分钟并行竞争与核验"},
+            ],
+            "governance": {
+                "baseline_preserved": True,
+                "candidate_promotion_rule": "研究观察状态，不得自动升级为正式交易依据或放宽持仓硬止损。",
+            },
+        })
+
+    return {
+        "ok": True,
+        "protocol_version": FORWARD_PROTOCOL_VERSION,
+        "generated_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        "daily_models": daily_archives,
+        "minute_models": minute_archives,
+        "governance_note": "保留现有全部模型作为长期基线；未来任何新算法仅能以独立版本并行运行，严禁覆盖旧预测或回填历史排行榜；模型晋升须独立前向验证及人工批准。",
     }
