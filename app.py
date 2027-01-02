@@ -242,11 +242,13 @@ def api_quant_research_minute_protocol():
 
 @app.get(READ_ONLY_RESEARCH_PREFIX + "v1104-summary")
 def api_quant_research_v1104_summary():
-    """Return latest v1.10.4.1 & v1.10.4 leak-free expanded studies + historical comparison (never mutates old reports)."""
+    """Return latest v1.10.4.7, v1.10.4.1 & v1.10.4 leak-free expanded studies + historical comparison (never mutates old reports)."""
+    v11047_path = Path(BASE_DIR) / "docs" / "reports" / "v11047" / "v11047_ab_and_precision_study.json"
     v11041_path = Path(BASE_DIR) / "docs" / "reports" / "v11041" / "v11041_study.json"
     v1104_path = Path(BASE_DIR) / "docs" / "reports" / "v1104" / "v1104_leakfree_study.json"
     v1103_path = Path(BASE_DIR) / "docs" / "reports" / "v1103" / "expanded_2021_2026_benchmark.json"
     out = {
+        "has_v11047": v11047_path.is_file(),
         "has_v11041": v11041_path.is_file(),
         "has_v1104": v1104_path.is_file(),
         "has_v1103": v1103_path.is_file(),
@@ -255,6 +257,20 @@ def api_quant_research_v1104_summary():
         "v1104": None,
         "history_comparison": [],
     }
+    if v11047_path.is_file():
+        try:
+            d47 = json.loads(v11047_path.read_text(encoding="utf-8"))
+            dm47 = d47.get("dataset_meta") or {}
+            out["history_comparison"].append({
+                "version": "v1.10.4.7",
+                "label": "A/B双类型5日低点实证 + 473股冻结四模型7档价位/环境/三分类深度精度拆解（零重训）",
+                "symbols": dm47.get("stock_count", 473),
+                "rows": dm47.get("total_panel_rows", 686198),
+                "test_window": "2026-01-05..2026-12-31 (2026历史复核，2027前向协议冻结)",
+                "leak_free": True,
+            })
+        except Exception:
+            pass
     if v11041_path.is_file():
         data41 = json.loads(v11041_path.read_text(encoding="utf-8"))
         out["v11041"] = data41
@@ -351,6 +367,266 @@ def api_operations_forecast_dashboard():
     """v1.10.4.6 P1 (§7): Strictly read-only background forecast runtime dashboard & 2027 forward milestones."""
     from backend import forecast_scheduler
     return forecast_scheduler.get_forecast_dashboard()
+
+
+@app.get("/api/research/ab-pool")
+def api_research_ab_pool(ab_type: str = "all"):
+    """v1.10.4.7 P1-07: Strictly read-only A/B dual-type dynamic observation pool & daily counts."""
+    from backend import intraday_scanner
+    return intraday_scanner.get_ab_observation_pool(
+        ab_filter=ab_type.strip() or "all",
+        today_str=now_beijing().date().isoformat(),
+        include_scanner_meta=True,
+    )
+
+
+@app.get("/api/research/v11047-study")
+def api_research_v11047_study():
+    """v1.10.4.7 P1-08 & Part II §1-§5: Read-only 471-stock A/B empirical & frozen 4-model precision study."""
+    from backend import model_inference
+    data = model_inference.load_v11047_precision_study()
+    if not data:
+        raise HTTPException(404, "v1.10.4.7 深度实证报告文件未找到")
+    return data
+
+
+@app.get("/api/models/growth-archives")
+def api_models_growth_archives():
+    """v1.10.4.7 Part II §9: Strictly read-only long-term Model Growth Archives (4 daily + 3 minute models)."""
+    from backend import model_inference
+    return model_inference.get_model_growth_archives()
+
+
+@app.get("/api/research/accuracy-summary")
+def api_research_accuracy_summary(
+    model_type: str = "daily",
+    horizon: str = "T+1_close",
+    price_tier: str = "focus_5_45",
+    market_state: str = "all",
+    ab_type: str = "all",
+    cohort: str = "review_2026",
+    window_days: int = 0,
+):
+    """v1.10.4.7 Part II §10: Concise, user-friendly unified Model Accuracy Table with multi-dimension filters."""
+    from backend import model_inference, rolling_forecast, rolling_models
+
+    mtype = (model_type or "daily").strip().lower()
+    coh = (cohort or "review_2026").strip().lower()
+    wd = int(window_days or 0)
+
+    def _ev_label(code_s: str, distinct_days: int, beats: bool | None) -> str:
+        c = str(code_s or "")
+        if c == "baseline":
+            return "永久基准"
+        if c == "statistically_better_than_baseline" or beats is True:
+            return "优于基准(95%CI显著)"
+        if c == "statistically_worse_than_baseline":
+            return "劣于基准(95%CI)"
+        if distinct_days < 20 or c in ("insufficient_evidence", "observing", "unverified"):
+            return f"证据不足({distinct_days}交易日)"
+        if distinct_days < 30:
+            return f"初步观察({distinct_days}日，未满30日)"
+        return "与基准无显著差异"
+
+    # 1) Minute models (3 families × 1/3/5/15/30/60m)
+    if mtype == "minute":
+        h_min = 5
+        try:
+            h_min = int("".join(ch for ch in str(horizon) if ch.isdigit()) or 5)
+        except Exception:
+            h_min = 5
+        if h_min not in (1, 3, 5, 15, 30, 60):
+            h_min = 5
+        lb = rolling_forecast.compute_leaderboard(window_days=wd if wd > 0 else 60)
+        entries = [e for e in (lb.get("horizons") or []) if int(e.get("horizon_min") or 0) == h_min]
+        rows = []
+        for e in entries:
+            d3 = e.get("three_class") or {}
+            d_days = int(e.get("distinct_days") or 0)
+            sk = e.get("skill")
+            sk_pct = round(float(sk) * 100.0, 2) if sk is not None else None
+            rows.append({
+                "model_name": e.get("model_family"),
+                "display_name": rolling_models.LABELS.get(e.get("model_family"), e.get("label")),
+                "horizon": f"{h_min}m",
+                "n": int(e.get("verified_samples") or 0),
+                "distinct_days": d_days,
+                "mae_yuan": e.get("mae"),
+                "mean_rel_err_pct": e.get("rel_error_pct"),
+                "hit_001": None,
+                "hit_003": None,
+                "hit_005": None,
+                "hit_010": None,
+                "direction_acc_pct": e.get("direction_hit_rate_pct"),
+                "balanced_acc_pct": d3.get("balanced_accuracy_pct"),
+                "three_class": d3 if d3.get("per_class") else None,
+                "cov80_pct": e.get("band_hit_rate_pct"),
+                "cov90_pct": None,
+                "width80_yuan": e.get("avg_band_width_pct"),
+                "interval_score_80": e.get("interval_score"),
+                "skill_pct": sk_pct,
+                "beats_baseline": bool(sk_pct is not None and sk_pct > 0 and d_days >= 30),
+                "evidence_status": e.get("status", "unverified"),
+                "evidence_label": _ev_label(str(e.get("status") or ""), d_days, None),
+                "coverage_info": e.get("coverage"),
+                "slices": {
+                    "by_session": e.get("by_session") or {},
+                    "by_volatility": e.get("by_volatility") or {},
+                    "by_ab_type": e.get("by_ab_type") or {},
+                },
+            })
+        return {
+            "ok": True,
+            "model_type": "minute",
+            "cohort": "forward_2027",
+            "cohort_label": "真实分钟滚动前向核验（未校准参考带）",
+            "horizon": f"{h_min}m",
+            "slice_label": f"未来{h_min}分钟 · 窗口{wd if wd > 0 else '全部'}交易日",
+            "rows": rows,
+            "note": "三分钟模型共用同一股票、同一信息截止与目标时刻；现有区间为未校准EWMA参考带，不代表真实80%覆盖概率；缺分钟、午休、收盘及停牌均在coverage中公开剔除原因与分母。",
+        }
+
+    # 2) Daily models — 2027 live forward cohort (from SQLite strictly read-only)
+    h_daily = horizon if horizon in model_inference.DAILY_HORIZON_ORDER else "T+1_close"
+    if coh == "forward_2027":
+        lb27 = model_inference.get_daily_model_leaderboard(
+            horizon=h_daily,
+            window_days=wd if wd > 0 else None,
+            cohort="forward_2027",
+        )
+        rows = []
+        for r in (lb27.get("rows") or []):
+            m_k = str(r.get("model_name") or "")
+            meta = model_inference.DAILY_MODEL_META.get(m_k) or {}
+            p_days = int(r.get("paired_days") or 0)
+            sk = r.get("skill_pct")
+            beats = True if (sk is not None and float(sk) > 0 and p_days >= 30 and (r.get("skill_ci95_pct") or [-1])[0] > 0) else False
+            rows.append({
+                "model_name": m_k,
+                "display_name": f"{meta.get('display_name', m_k)} ({r.get('feature_mode', '')})",
+                "horizon": h_daily,
+                "feature_mode": r.get("feature_mode"),
+                "n": int(r.get("verified_n") or 0),
+                "distinct_days": p_days,
+                "mae_yuan": r.get("mae"),
+                "mean_rel_err_pct": r.get("mean_rel_err_pct"),
+                "hit_001": r.get("hit_1fen_pct"),
+                "hit_003": r.get("hit_3fen_pct"),
+                "hit_005": r.get("hit_5fen_pct"),
+                "hit_010": r.get("hit_1jiao_pct"),
+                "direction_acc_pct": r.get("dir_acc_pct"),
+                "balanced_acc_pct": None,
+                "cov80_pct": r.get("cov80_pct"),
+                "cov90_pct": r.get("cov90_pct"),
+                "width80_yuan": r.get("avg_width80"),
+                "interval_score_80": r.get("interval_score_80"),
+                "skill_pct": sk,
+                "skill_ci95_pct": r.get("skill_ci95_pct"),
+                "beats_baseline": None if m_k == "naive_persistence" else beats,
+                "evidence_status": "baseline" if m_k == "naive_persistence" else str(r.get("lifecycle") or "observing"),
+                "evidence_label": _ev_label("baseline" if m_k == "naive_persistence" else str(r.get("lifecycle") or "observing"), p_days, beats if m_k != "naive_persistence" else None),
+            })
+        return {
+            "ok": True,
+            "model_type": "daily",
+            "cohort": "forward_2027",
+            "cohort_label": "2027 正式前向验证（实时冻结·按特征模式隔离）",
+            "horizon": h_daily,
+            "slice_label": f"{h_daily} · 最近{wd if wd > 0 else '全部'}交易日",
+            "rows": rows,
+            "note": "仅纳入符合2027-forward-protocol-v1且价格口径已证实的正式冻结记录；迟到、历史补算与未证实口径记录已严格排除。",
+        }
+
+    # 3) Daily models — 2026 historical review (471 stocks, frozen v1.10.4.1 models, zero retraining)
+    study47 = model_inference.load_v11047_precision_study() or {}
+    h_node = (study47.get("daily_precision_breakdown") or {}).get(h_daily) or {}
+    bucket: dict = {}
+    slice_desc = "全样本"
+
+    ab_f = (ab_type or "all").strip()
+    mkt_f = (market_state or "all").strip()
+    pt_f = (price_tier or "focus_5_45").strip()
+
+    if ab_f and ab_f != "all":
+        bucket = (h_node.get("by_v1_ab_candidate") or {}).get(ab_f) or {}
+        slice_desc = f"五日低点研究分组：{ab_f}"
+    elif mkt_f and mkt_f != "all":
+        for env_key in ("by_market_light", "by_market_trend", "by_volatility", "by_relative_strength", "posthoc_open_gap_attribution"):
+            if mkt_f in (h_node.get(env_key) or {}):
+                bucket = (h_node.get(env_key) or {}).get(mkt_f) or {}
+                posthoc_tag = "（事后归因，非在线输入）" if env_key == "posthoc_open_gap_attribution" else ""
+                slice_desc = f"市场环境：{mkt_f}{posthoc_tag}"
+                break
+    elif pt_f == "focus_5_45":
+        bucket = h_node.get("focus_5_45") or {}
+        slice_desc = "重点关注价格层：5~45元"
+    elif pt_f and pt_f != "all":
+        bucket = (h_node.get("by_price_tier") or {}).get(pt_f) or {}
+        slice_desc = f"信号时点股价层：{pt_f}"
+    else:
+        bucket = h_node.get("overall") or {}
+        slice_desc = "全市场471股全部价位"
+
+    rows = []
+    for m_k in model_inference.DAILY_MODEL_ORDER:
+        m = bucket.get(m_k)
+        if not isinstance(m, dict):
+            continue
+        meta = model_inference.DAILY_MODEL_META[m_k]
+        hy = m.get("hit_yuan") or {}
+        hr = m.get("hit_rel_pct") or {}
+        tc = m.get("three_class") or {}
+        d_days = int(m.get("distinct_days") or 0)
+        beats = None if m_k == "naive_persistence" else bool(m.get("beats_baseline_95ci"))
+        rows.append({
+            "model_name": m_k,
+            "display_name": meta["display_name"],
+            "horizon": h_daily,
+            "n": int(m.get("n") or 0),
+            "distinct_days": d_days,
+            "mae_yuan": m.get("mae_yuan"),
+            "rmse_yuan": m.get("rmse_yuan"),
+            "medae_yuan": m.get("medae_yuan"),
+            "p90_err_yuan": m.get("p90_err_yuan"),
+            "p95_err_yuan": m.get("p95_err_yuan"),
+            "mean_rel_err_pct": m.get("mean_rel_err_pct"),
+            "hit_001": hy.get("0.01"),
+            "hit_003": hy.get("0.03"),
+            "hit_005": hy.get("0.05"),
+            "hit_010": hy.get("0.10"),
+            "hit_020": hy.get("0.20"),
+            "hit_050": hy.get("0.50"),
+            "hit_rel_025": hr.get("0.25"),
+            "hit_rel_050": hr.get("0.50"),
+            "hit_rel_100": hr.get("1.00"),
+            "hit_rel_200": hr.get("2.00"),
+            "hit_rel_300": hr.get("3.00"),
+            "direction_acc_pct": m.get("direction_acc_pct"),
+            "balanced_acc_pct": tc.get("balanced_accuracy_pct"),
+            "three_class": tc,
+            "cov80_pct": m.get("cov80_pct"),
+            "cov90_pct": m.get("cov90_pct"),
+            "width80_yuan": m.get("mean_width80_yuan"),
+            "width90_yuan": m.get("mean_width90_yuan"),
+            "interval_score_80": m.get("interval_score_80"),
+            "skill_pct": m.get("skill_pct"),
+            "skill_ci95_pct": m.get("skill_ci95_pct"),
+            "beats_baseline": beats,
+            "evidence_status": m.get("evidence_status", ""),
+            "evidence_label": _ev_label(str(m.get("evidence_status") or ""), d_days, beats),
+        })
+
+    return {
+        "ok": True,
+        "model_type": "daily",
+        "cohort": "review_2026",
+        "cohort_label": "2026 历史复核（471股·冻结v1.10.4.1四模型·非首次未揭封）",
+        "horizon": h_daily,
+        "slice_label": f"{h_daily} · {slice_desc}",
+        "rows": rows,
+        "causal_direction_baselines": h_node.get("causal_direction_baselines") or {},
+        "note": "本表使用已冻结的v1.10.4.1日线收盘模型在2026年471只主板股票上进行分价位/分环境/分A-B候选复核（零重训）；方向命中率≠扣费交易胜率，是否优于基准严格以按交易日分块95%置信区间判断。",
+    }
 
 
 def _clean_code6(code: str) -> str:
@@ -650,6 +926,15 @@ def api_overview():
     p_total_pnl = round(sum(t["net_pnl"] for t in paper_closed), 2)
     p_win_rate = round((p_win_cnt / len(paper_closed)) * 100.0, 1) if paper_closed else 0.0
 
+    from backend import forecast_scheduler as _fs_dash, intraday_scanner as _sc_dash, model_inference as _mi_dash
+    _fs_now = _fs_dash.get_scheduler_status(with_stats=False)
+    _bm_now = _mi_dash.get_bundle_status()
+    _pms_now = (_bm_now.get("per_model_status") or {}) if isinstance(_bm_now, dict) else {}
+    _m_active = sum(
+        1 for mk in _mi_dash.DAILY_MODEL_ORDER
+        if mk == "naive_persistence" or bool((_pms_now.get(mk) or {}).get("active"))
+    )
+
     return {
         "version": app.version,
         "plan_schema_version": CURRENT_PLAN_SCHEMA_VERSION,
@@ -682,6 +967,20 @@ def api_overview():
             "total_net_pnl": p_total_pnl,
         },
         "discovery": get_scanner_status(trade_date=now_bj.date().isoformat()),
+        "ab_observation_summary": _sc_dash.get_ab_observation_pool(
+            ab_filter="all",
+            today_str=now_bj.date().isoformat(),
+            include_scanner_meta=True,
+        ),
+        "forecast_status_brief": {
+            "scheduler_running": bool(_fs_now.get("running")),
+            "scheduler_thread_alive": bool(_fs_now.get("thread_alive")),
+            "models_active": _m_active,
+            "models_total": len(_mi_dash.DAILY_MODEL_ORDER),
+            "minute_active": len((_fs_now.get("queue_status") or {}).get("active_codes") or []),
+            "minute_capacity": int((_fs_now.get("queue_status") or {}).get("capacity") or 25),
+            "last_forecast_ok_at": str(_fs_now.get("last_daily_forecast_ok_at") or _fs_now.get("last_rolling_ok_at") or ""),
+        },
         "data_info": {
             "is_demo": not has_real,
             "data_dir": data_dir,
@@ -1415,7 +1714,22 @@ def v1_research_signal_state(code: str):
             market_level=str(mkt.get("level") or "unknown"),
             now_bj=now_dt,
         )
-        return {"code": c6, "features": feat, "signal_state": sig}
+        strat_cfg = (db.get_settings().get("strategies") or {}).get("v1") or {}
+        fmap = market_data.load_fundamentals_map() or {}
+        fund_status = v1r._classify_fundamentals_status(fmap.get(c6), strat_cfg)
+        persisted = None
+        try:
+            persisted = v1r.get_persisted_state(day, c6, "dynamic") or v1r.get_persisted_state(day, c6, "star")
+        except Exception:
+            persisted = None
+        return {
+            "code": c6,
+            "features": feat,
+            "signal_state": sig,
+            "fundamentals_status": fund_status,
+            "announcements_status": "请在公告区单独核验最近公告（研究状态机不替代公告排雷）",
+            "persisted_state": persisted,
+        }
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 

@@ -563,8 +563,158 @@ async function loadOverview() {
     positionsView.render(data);
     // Latest Scan Preview with 30-day risk badge & preliminary filter
     renderDashCandidates();
+    // v1.10.4.7 P2-12: Dashboard A/B dynamic research & forecast brief
+    renderDashAbSummary(data.ab_observation_summary, data.forecast_status_brief);
   } catch (e) {
     toast("加载首页失败：" + e.message);
+  }
+}
+
+function renderDashAbSummary(abSum, fBrief) {
+  const row = $("dashAbKpiRow");
+  const badge = $("dashAbStatusBadge");
+  if (!row) return;
+  const c = (abSum && abSum.counts) || {};
+  const sc = (abSum && abSum.scanner) || {};
+  const fb = fBrief || {};
+  const scLabel = ({
+    healthy: "轮转正常",
+    idle_closed: "休市待机",
+    idle_lunch: "午休静默",
+    degraded: "行情降级",
+    disabled: "已关闭",
+    not_started: "未启动",
+  })[sc.status] || (sc.status || "待机");
+  if (badge) {
+    badge.className = `badge ${sc.status === "healthy" ? "badge-green" : (sc.status === "degraded" ? "badge-yellow" : "badge-gray")}`;
+    badge.textContent = `${scLabel} · 覆盖 ${sc.cumulative_coverage_pct ?? 0}%`;
+  }
+  const tile = (title, val, sub, cls = "") =>
+    `<div class="stat-card"><div class="stat-label">${esc(title)}</div><div class="stat-val num ${cls}" style="font-size:18px">${val}</div><div class="stat-sub">${esc(sub)}</div></div>`;
+  row.innerHTML = [
+    tile("A型 · 上涨趋势回踩", `${c.type_a_count ?? 0} 只`, `混合形态 ${c.mixed_count ?? 0} 只 · 严格隔离官方V1`),
+    tile("B型 · 调整后企稳修复", `${c.type_b_count ?? 0} 只`, `等待企稳 ${c.waiting_stabilize_count ?? 0} 只 · 结构破位 ${c.trend_broken_count ?? 0} 只`),
+    tile("今日企稳 / 失效事件", `${c.stabilized_today_count ?? 0} 企稳 / ${c.voided_today_count ?? 0} 失效`, `当日累计观察池 ${c.total ?? 0} 只（红/黄/绿灯独立观察）`),
+    tile("预测模型与分钟采集", `${fb.models_active ?? 0}/${fb.models_total ?? 4} 日线模型`, `${fb.scheduler_thread_alive ? "后台运行中" : "后台未运行"} · 分钟队列 ${fb.minute_active ?? 0}/${fb.minute_capacity ?? 25}${fb.last_forecast_ok_at ? " · 近冻 " + fb.last_forecast_ok_at : ""}`),
+  ].join("");
+}
+
+let _abPoolFilter = "all";
+let _abFilterWired = false;
+async function loadAbObservationPool(filterOverride) {
+  const body = $("abPoolBody");
+  if (!body) return;
+  if (filterOverride !== undefined) _abPoolFilter = filterOverride;
+  if (!_abFilterWired) {
+    _abFilterWired = true;
+    const bar = $("abFilterBar");
+    if (bar) {
+      bar.querySelectorAll("button[data-ab-filter]").forEach((btn) => {
+        btn.onclick = () => {
+          _abPoolFilter = btn.dataset.abFilter || "all";
+          bar.querySelectorAll("button[data-ab-filter]").forEach((b) => b.classList.toggle("btn-primary", b === btn));
+          loadAbObservationPool();
+        };
+      });
+    }
+    const btnRef = $("btnRefreshAbPool");
+    if (btnRef) btnRef.onclick = () => loadAbObservationPool();
+  }
+  try {
+    const res = await api("/api/research/ab-pool?ab_type=" + encodeURIComponent(_abPoolFilter));
+    const cnts = res.counts || {};
+    const bar = $("abFilterBar");
+    if (bar) {
+      bar.querySelectorAll("[data-ab-cnt]").forEach((sp) => {
+        const k = sp.dataset.abCnt;
+        if (k && cnts[k] !== undefined) sp.textContent = cnts[k];
+      });
+    }
+    const sc = res.scanner || {};
+    const metaB = $("abPoolMetaBadge");
+    if (metaB) {
+      metaB.className = `badge ${sc.status === "healthy" ? "badge-green" : (sc.status === "degraded" ? "badge-yellow" : "badge-gray")}`;
+      metaB.textContent = `状态 ${sc.status || "待机"} · 今日已查 ${sc.cumulative_scanned_today ?? 0}/${sc.pool_total ?? 0} (${sc.cumulative_coverage_pct ?? 0}%) · 最近 ${sc.last_success_at || "未运行"}`;
+    }
+    const items = res.items || [];
+    if (!items.length) {
+      body.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:14px">当前筛选（${esc(_abPoolFilter)}）暂无候选；盘中轮转发现会自动归类 A型 / B型 / 混合 / 企稳 / 破位（红黄绿灯均独立观察）。</td></tr>`;
+      return;
+    }
+    const abBadgeCls = (t) => t === "type_a_uptrend_pullback" ? "badge-green" : (t === "type_b_post_correction_repair" ? "badge-blue" : (t === "trend_broken" ? "badge-red" : "badge-gray"));
+    const fundBadgeCls = (s) => s === "verified_pass" ? "badge-green" : (s === "verified_fail" ? "badge-red" : "badge-yellow");
+    body.innerHTML = items.map((x) => {
+      const px = x.price != null ? Number(x.price).toFixed(2) : "--";
+      const l5 = x.prior_l5 != null ? `${Number(x.prior_l5).toFixed(2)} (${x.d5_pct != null ? (x.d5_pct >= 0 ? "+" : "") + Number(x.d5_pct).toFixed(2) + "%" : "--"})` : "--";
+      const sr = `${x.support_price != null ? Number(x.support_price).toFixed(2) : "--"} / ${x.resistance_price != null ? Number(x.resistance_price).toFixed(2) : "--"}`;
+      return `<tr>
+        <td><b>${esc(x.name || x.code)}</b><div class="num muted" style="font-size:11px">${esc(x.code)}</div></td>
+        <td><span class="badge ${abBadgeCls(x.ab_type)}">${esc(x.ab_short || x.ab_label || x.ab_type)}</span><div class="muted" style="font-size:10.5px;margin-top:2px">${esc(x.stage_label || x.stage)}</div></td>
+        <td class="num"><b>${px}</b><div class="muted" style="font-size:10.5px">L5: ${esc(l5)}${x.prior_l5_date ? " · " + esc(x.prior_l5_date.slice(5)) : ""}${x.l5_broken ? ' <span style="color:#dc2626">已破</span>' : ""}</div></td>
+        <td style="font-size:11.5px;max-width:190px;word-break:break-word">${esc(x.trend_evidence || "--")}</td>
+        <td style="font-size:11.5px;max-width:190px;word-break:break-word">${esc(x.stabilization_evidence || "--")}</td>
+        <td class="num" style="font-size:11.5px">${sr}</td>
+        <td style="font-size:11px"><span class="badge ${fundBadgeCls(x.fundamentals_status)}">${esc(x.fundamentals_label || "未核验")}</span><div class="muted" style="font-size:10.5px;margin-top:2px">${esc(x.announcements_status || "待公告终审")}</div></td>
+        <td style="font-size:11px"><span class="badge ${x.formal_allowed ? "badge-green" : "badge-gray"}">${x.formal_allowed ? "正式放行" : "仅观察"}</span><div class="muted" style="font-size:10.5px;margin-top:2px">${esc(x.formal_gate_summary || "")}</div></td>
+        <td style="white-space:nowrap"><div class="num muted" style="font-size:10.5px">${esc((x.updated_at || "").slice(11, 19) || "--")}</div><button class="btn btn-sm" type="button" onclick="openStockFromList('${esc(x.code)}')">看图</button> <button class="btn btn-sm" type="button" onclick="quickStarFromAbPool('${esc(x.code)}','${esc(x.name || x.code)}')">☆星标</button></td>
+      </tr>`;
+    }).join("");
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="9" class="muted">加载 A/B 动态观察池失败：${esc(e.message)}</td></tr>`;
+  }
+}
+
+async function quickStarFromAbPool(code, name) {
+  try {
+    await api("/api/watchlist", { method: "POST", body: { code, name, status: "focus", notes: "来自五日低点A/B研究观察池" } });
+    toast(`已加入星标观察：${name}(${code})`);
+  } catch (e) {
+    toast("加星标失败：" + e.message);
+  }
+}
+window.quickStarFromAbPool = quickStarFromAbPool;
+
+async function loadChartAbResearchStrip(code, generation) {
+  const box = $("chartAbResearchStrip");
+  if (!box || !code) return;
+  box.innerHTML = `<span class="muted">正在读取 ${esc(code)} 前五日低点 L5、A/B 研究分类与企稳轨迹…</span>`;
+  try {
+    const res = await api(`/api/v1-research/signal-state/${encodeURIComponent(code)}`);
+    if (generation !== chartGeneration) return;
+    const f = res.features || {};
+    const s = res.signal_state || {};
+    const fund = res.fundamentals_status || {};
+    const ps = res.persisted_state || null;
+    if (!f.ok) {
+      box.innerHTML = `<span class="badge badge-yellow">研究数据不足</span> ${esc(f.reason || "历史日线或行情不足")} · 基本面：<span class="badge badge-yellow">${esc(fund.label || "未核验")}</span>`;
+      return;
+    }
+    const abCls = s.ab_type === "type_a_uptrend_pullback" ? "badge-green" : (s.ab_type === "type_b_post_correction_repair" ? "badge-blue" : (s.ab_type === "trend_broken" ? "badge-red" : "badge-gray"));
+    const fundCls = fund.status === "verified_pass" ? "badge-green" : (fund.status === "verified_fail" ? "badge-red" : "badge-yellow");
+    const sl = f.ma_slope_3d_pct || {};
+    const slopeTxt = ["5", "10", "20", "60"].map((k) => sl[k] != null ? `MA${k}:${sl[k] >= 0 ? "+" : ""}${Number(sl[k]).toFixed(2)}%` : `MA${k}:--`).join(" ");
+    const trailTxt = ps
+      ? `今日轨迹：当前 <b>${esc(ps.current_stage || s.stage)}</b> · 最高 ${esc(ps.highest_stage || "--")} · 已提醒 ${esc(ps.notified_stage || "无")}${ps.state_changed_at ? "（" + esc(ps.state_changed_at.slice(11, 19)) + "）" : ""}`
+      : `当前阶段：<b>${esc(s.stage_label || s.stage)}</b>（今日尚无持久化提醒记录）`;
+    const evList = (s.evidence || []).slice(0, 3).join("；");
+    const unmetList = (s.unmet_conditions || []).slice(0, 2).join("；");
+    box.innerHTML = `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:3px">
+        <b>五日低点研究</b>
+        <span class="badge ${abCls}">${esc(s.ab_label || s.ab_type || "证据不足")}</span>
+        <span class="badge badge-blue">突破回踩：${esc(s.breakout_retest_label || "证据不足")}</span>
+        <span class="badge ${fundCls}" title="${esc((fund.reasons || []).join('；'))}">基本面：${esc(fund.label || "该条件未启用")}${fund.data_date ? " (" + esc(fund.data_date) + ")" : ""}</span>
+        <span class="badge ${s.formal_allowed ? "badge-green" : "badge-gray"}">${s.formal_allowed ? "正式终审通过" : "仅研究观察（不替代官方V1）"}</span>
+      </div>
+      <div class="num">
+        前5完整交易日低点 L5 <b>${f.prior_l5 != null ? Number(f.prior_l5).toFixed(2) : "--"}</b>（${esc(f.prior_l5_date || "--")}）· 距L5 <b>${f.d5_pct != null ? (f.d5_pct >= 0 ? "+" : "") + Number(f.d5_pct).toFixed(2) + "%" : "--"}</b>${f.l5_broken ? ' <span style="color:#dc2626">已跌破L5</span>' : ""} · 均线3日斜率 ${esc(slopeTxt)} · 结构 ${esc(f.swing_structure_status || "--")} · 口径 ${esc(f.price_basis_status || "unknown")}
+      </div>
+      <div style="margin-top:2px">${trailTxt}${evList ? " ｜ 依据：" + esc(evList) : ""}${unmetList ? ' ｜ <span style="color:#b45309">待核/限制：' + esc(unmetList) + "</span>" : ""}</div>
+    `;
+  } catch (e) {
+    if (generation === chartGeneration) {
+      box.innerHTML = `<span class="muted">五日低点研究状态暂不可用：${esc(e.message)}</span>`;
+    }
   }
 }
 
@@ -596,6 +746,7 @@ async function loadSectorsDropdown() {
 }
 
 async function loadScreenerPage() {
+  loadAbObservationPool();
   const res = await api("/api/strategies");
   state.strategies = res.strategies || [];
   if (!state.strategies.some((s) => s.id === state.activeStrategyId) && state.strategies.length) {
@@ -1249,6 +1400,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     chartCoach.refresh(detail.code,chartGeneration);
     if (window.trajectoryView) trajectoryView.load(detail.code);
     if (window.dailyForecastView) dailyForecastView.load(detail.code);
+    loadChartAbResearchStrip(detail.code, generation);
 
     $("cStockName").textContent = detail.name;
     $("cStockCode").textContent = detail.code;
@@ -1588,7 +1740,21 @@ async function loadTradeReplay() {
       const smallSampleWarn = (data.complete_count || 0) < 20
         ? `<span style="color:#b45309;font-weight:600"> ⚠️ 小样本提示：当前完整可复盘样本仅 ${data.complete_count || 0} 笔（不足 20 笔），个人复盘仅作行为反思参考，不可当作已验证稳定策略优势。</span><br>`
         : "";
-      evBox.innerHTML = `${smallSampleWarn}<b>四类证据严格分离</b>：① <b>真实成交结果</b>（毛/净盈亏、实际费用与已冻结硬止损）；② <b>反事实规则研究</b>（保本/止损、利润保护及补仓前后费用/亏损/尾部风险对照，含 T+1 与跌停限制）；③ <b>日线触价统计</b>（仅表示行情到价，不等于必然成交）；④ <b>真实分钟先触顺序</b>（缺少完整 1 分钟数据时如实标为缺失，绝不伪造买入日浮盈亏或先触顺序）。`;
+      const attrMap = ps.personal_attribution_by_type || {};
+      const attrRows = Object.entries(attrMap)
+        .filter(([, v]) => v && Number(v.count || 0) > 0)
+        .map(([, v]) => `<tr>
+          <td><b>${esc(v.label || v.type)}</b></td>
+          <td class="num">${v.count} 笔</td>
+          <td class="num">${v.win_rate_pct != null ? Number(v.win_rate_pct).toFixed(1) + "%" : "--"}</td>
+          <td class="num ${Number(v.net_pnl_sum || 0) >= 0 ? "up" : "down"}">${Number(v.net_pnl_sum || 0).toFixed(2)} 元</td>
+          <td class="num">${Number(v.fee_sum || 0).toFixed(2)} 元</td>
+          <td class="num">${v.avg_net_pct != null ? Number(v.avg_net_pct).toFixed(2) + "%" : "--"}</td>
+        </tr>`).join("");
+      const attrHtml = attrRows
+        ? `<div style="margin-top:8px"><b>个人交易六类归因对照（仅基于本机真实账本，样本不足时不可推论为规律）</b><div class="table-wrap" style="margin-top:4px"><table><thead><tr><th>交易类型</th><th>笔数</th><th>胜率</th><th>合计净盈亏</th><th>手续费</th><th>均值收益率</th></tr></thead><tbody>${attrRows}</tbody></table></div></div>`
+        : "";
+      evBox.innerHTML = `${smallSampleWarn}<b>四类证据严格分离</b>：① <b>真实成交结果</b>（毛/净盈亏、实际费用与已冻结硬止损）；② <b>反事实规则研究</b>（保本/止损、利润保护及补仓前后费用/亏损/尾部风险对照，含 T+1 与跌停限制）；③ <b>日线触价统计</b>（仅表示行情到价，不等于必然成交）；④ <b>真实分钟先触顺序</b>（缺少完整 1 分钟数据时如实标为缺失，绝不伪造买入日浮盈亏或先触顺序）。${attrHtml}`;
       evBox.style.display = "block";
     }
 
@@ -1613,6 +1779,16 @@ async function loadTradeReplay() {
     const simCell = (r) => {
       const s = r.rule_simulations || {};
       const lines = [];
+      const ca = r.case_analysis || null;
+      if (ca) {
+        const abTag = ca.personal_trade_type_label || ca.pre_buy_ab_label || "";
+        const l5Txt = ca.pre_buy_l5 != null ? ` · 买前L5 ${px(ca.pre_buy_l5)} (${ca.buy_dist_to_l5_pct != null ? (ca.buy_dist_to_l5_pct >= 0 ? "+" : "") + Number(ca.buy_dist_to_l5_pct).toFixed(1) + "%" : "--"})` : "";
+        lines.push(`<b>[归因]</b> ${esc(abTag)}${l5Txt}`);
+        if (ca.pre_buy_stabilization_note) lines.push(`<span class="muted">${esc(ca.pre_buy_stabilization_note)}</span>`);
+        if (Array.isArray(ca.plan_execution_notes) && ca.plan_execution_notes.length) {
+          lines.push(`<span class="muted">${esc(ca.plan_execution_notes.slice(0, 2).join("；"))}</span>`);
+        }
+      }
       const bd = r.buy_day_intraday || {};
       if (bd.status === "complete") {
         lines.push(`买入日浮盈 ${bd.max_float_gain_pct >= 0 ? "+" : ""}${Number(bd.max_float_gain_pct).toFixed(2)}% / 浮亏 ${Number(bd.max_float_loss_pct).toFixed(2)}%`);
@@ -2854,12 +3030,21 @@ function bindEvents() {
           : (tmp.reason ? `<br><span class="muted" style="color:#b45309">在线并行日线模型未激活：${esc(tmp.reason)}</span>` : "");
         const staleWarn = d.quote && d.quote.fresh === false ? `<span style="color:#b91c1c;font-weight:600"> ⚠️ 实时报价已过期或非交易时段（${esc(d.quote.source_time || "未知")}）</span>` : "";
         const trendColor = st.trend_status === "improving" ? "#15803d" : (st.trend_status === "weakening" ? "#b91c1c" : "#475569");
+        const bp = d.current_price_band_position || {};
+        const bpLines = Object.entries(bp).map(([hk, info]) =>
+          `${esc(hk)}：现价位于 <b>${esc(info.position_label || info.position || "--")}</b>（参考80%带 ${f(info.band80_low)}~${f(info.band80_high)} · 模型价差 ${info.model_spread_yuan != null ? Number(info.model_spread_yuan).toFixed(3) + "元" : "--"}）`
+        ).join(" ｜ ");
+        const abLine = st.ab_label
+          ? `A/B研究归类：<b>${esc(st.ab_label)}</b>${st.prior_l5_date ? `（前5日低 ${f(st.prior_l5)} @ ${esc(st.prior_l5_date)}，距L5 ${st.d5_pct != null ? (st.d5_pct >= 0 ? "+" : "") + Number(st.d5_pct).toFixed(2) + "%" : "--"}）` : ""}${st.swing_structure_status ? ` · 波段结构 ${esc(st.swing_structure_status)}` : ""}<br>`
+          : "";
         out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">
           <b>持仓条件风险观察 · ${esc(d.code)}（${d.account_type === "paper" ? "模拟盘" : "实盘"}）</b>（仅观察，不放宽硬保护）${staleWarn}<br>
           持仓成本 ${f(a.diluted_cost)} · 真实扣费保本 ${f(a.breakeven)} · 总股 ${a.total_shares}（可卖 ${a.sellable_shares} / T+1锁定 ${a.locked_shares}）<br>
           已存保护价：硬止损 ${f(a.strictest_hard_stop)} · 软止损 ${f(a.strictest_soft_stop)} · 当前形态：<b style="color:${trendColor}">${esc(st.trend_status_label || "待核")}</b><br>
+          ${abLine}
           参考价：最新 ${f(d.quote?.last_price)} / 买一 ${f(d.quote?.bid1)} / 卖一 ${f(d.quote?.ask1)} · 今日(${esc(trs.trade_date || "--")})高 ${f(trs.day_high)} / 低 ${f(trs.day_low)}<br>
           结构与失效：支撑 ${f(st.support_ref)} / 压力 ${f(st.resistance_ref)} · 前5日低 ${f(st.prior_l5)} · MA20 ${f(st.daily_ma20)} · VWAP ${st.intraday_vwap != null ? f(st.intraday_vwap) : "待核"}<br>
+          ${bpLines ? `<b>现价相对预测区间位置</b>：${bpLines}<br>` : ""}
           <span class="muted">结构失效条件：${esc(st.invalidation_condition || "--")}</span><br>
           <b>短周期 5/15/30/60 分条件观察（今日剩余时段）</b>：<br>${hLines}<br>
           <b>未来 T+1 / T+2 / T+3 交易日条件分布（严格自下一交易日起算）</b>：<br>${f3Lines}${mLines}<br>

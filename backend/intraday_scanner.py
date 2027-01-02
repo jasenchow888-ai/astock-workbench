@@ -68,6 +68,7 @@ _STAGE2_ROTATION_OFFSET: int = 0
 _V1_RESEARCH_ROTATION_OFFSET: int = 0
 _V1_RESEARCH_SEEN_DATE: str = ""
 _V1_RESEARCH_SEEN_CODES: set[str] = set()
+_V1_RESEARCH_AB_CACHE: dict[str, dict] = {}
 
 SCANNER_STATE: dict = {
     "running": False,
@@ -2166,11 +2167,12 @@ def run_discovery_round(
         # - Effective coverage counts ONLY stocks whose bars+quote+state-machine actually completed (`r_sig.ok`).
         # - Breaks minute-collection circular dependency: pre-screened candidates lacking 3 completed 1m bars
         #   are automatically registered into `forecast_scheduler`'s minute observation queue (below holdings/stars).
-        global _V1_RESEARCH_ROTATION_OFFSET, _V1_RESEARCH_SEEN_DATE, _V1_RESEARCH_SEEN_CODES
+        global _V1_RESEARCH_ROTATION_OFFSET, _V1_RESEARCH_SEEN_DATE, _V1_RESEARCH_SEEN_CODES, _V1_RESEARCH_AB_CACHE
         if _V1_RESEARCH_SEEN_DATE != today_str:
             _V1_RESEARCH_SEEN_DATE = today_str
             _V1_RESEARCH_SEEN_CODES = set()
             _V1_RESEARCH_ROTATION_OFFSET = 0
+            _V1_RESEARCH_AB_CACHE = {}
 
         v1r_enabled = bool(disc_cfg.get("v1_research_enabled", True))
         v1r_ext_push = bool(disc_cfg.get("v1_research_external_push", False))
@@ -2212,6 +2214,7 @@ def run_discovery_round(
                 rot_set = set(rot_batch)
                 ordered_batch = list(dict.fromkeys(priority_codes + rot_batch))
                 rot_advanced = 0
+                strat_cfg_now = (settings.get("strategies") or {}).get("v1") or {}
 
                 for cc in ordered_batch:
                     if time.monotonic() > _ROUND_CONTEXT.deadline or (
@@ -2243,22 +2246,80 @@ def run_discovery_round(
                             v1r_scanned += 1
                             _V1_RESEARCH_SEEN_CODES.add(cc)
                         sig_st = r_sig.get("signal_state") or {}
+                        feat_st = r_sig.get("features") or {}
                         st_name = sig_st.get("stage")
-                        if st_name and st_name != "voided" and r_sig.get("reason") != "outside_watch_zone":
+                        ab_cls = sig_st.get("ab_classification") or {}
+                        ab_type_c = str(sig_st.get("ab_type") or ab_cls.get("ab_type") or "insufficient_evidence")
+                        ab_label_c = str(sig_st.get("ab_label") or ab_cls.get("ab_label") or ab_type_c)
+                        in_pool = (
+                            (st_name is not None and r_sig.get("reason") != "outside_watch_zone")
+                            or ab_type_c in ("type_a_uptrend_pullback", "type_b_post_correction_repair", "mixed_pattern", "trend_broken")
+                        )
+                        if in_pool:
                             completed_m1_n = sum(1 for b in _m1_c if b.get("complete") in (1, True))
                             needs_m1 = completed_m1_n < 3
-                            if needs_m1 and cc not in v1r_need_m1_codes:
+                            if needs_m1 and st_name != "voided" and cc not in v1r_need_m1_codes:
                                 v1r_need_m1_codes.append(cc)
-                            v1r_active_cands.append({
+                            fund_info = _v1r._classify_fundamentals_status(meta_c.get("fundamentals"), strat_cfg_now)
+                            stab_ev = sig_st.get("stabilization_evidence") or {}
+                            trend_ev_list = list(ab_cls.get("evidence") or [])
+                            if not trend_ev_list:
+                                sw_s = feat_st.get("swing_structure_status") or ""
+                                if sw_s:
+                                    trend_ev_list.append(f"波段结构:{sw_s}")
+                            stab_summary_parts = []
+                            if stab_ev.get("m1_valid"):
+                                stab_summary_parts.append(f"1m连续({stab_ev.get('m1_count', 0)}根)")
+                                if stab_ev.get("reclaimed_vwap"):
+                                    stab_summary_parts.append("收回VWAP")
+                                if stab_ev.get("vwap_slope_improving"):
+                                    stab_summary_parts.append("VWAP斜率改善")
+                            else:
+                                stab_summary_parts.append(str(stab_ev.get("m1_reason") or ("分钟数据不足" if needs_m1 else "待企稳")))
+                            br_lbl = str(sig_st.get("breakout_retest_label") or "")
+                            if br_lbl:
+                                stab_summary_parts.append(f"突破:{br_lbl}")
+                            unmet_top = (sig_st.get("unmet_conditions") or [])[:2]
+                            formal_ok = bool(sig_st.get("formal_allowed"))
+                            formal_summary = (
+                                "正式放行通过"
+                                if formal_ok
+                                else ("大盘红灯：仅观察，不占资金/额度" if sig_st.get("red_countertrend") else ("；".join(unmet_top) or "未通过正式终审（仅观察）"))
+                            )
+                            item = {
                                 "code": cc,
                                 "name": c_name,
-                                "stage": st_name,
-                                "stage_label": sig_st.get("stage_label", st_name),
+                                "ab_type": ab_type_c,
+                                "ab_label": ab_label_c,
+                                "ab_short": str(ab_cls.get("ab_short") or ab_label_c),
+                                "stage": st_name or "approaching",
+                                "stage_label": sig_st.get("stage_label", st_name or "接近买点"),
                                 "price": sig_st.get("price"),
-                                "formal_allowed": bool(sig_st.get("formal_allowed")),
+                                "prior_l5": feat_st.get("prior_l5"),
+                                "prior_l5_date": feat_st.get("prior_l5_date") or "",
+                                "d5_pct": feat_st.get("d5_pct"),
+                                "l5_broken": bool(feat_st.get("l5_broken")),
+                                "support_price": feat_st.get("effective_support") or feat_st.get("prior_l5"),
+                                "resistance_price": feat_st.get("resistance_20d") or feat_st.get("high_20d"),
+                                "trend_evidence": "；".join(trend_ev_list[:2]) or "证据不足",
+                                "stabilization_evidence": " · ".join(stab_summary_parts),
+                                "stabilized": st_name in ("stabilizing", "condition_met_obs", "breakout_retest"),
+                                "breakout_retest_status": sig_st.get("breakout_retest_status", "insufficient_evidence"),
+                                "breakout_retest_label": br_lbl,
+                                "fundamentals_status": fund_info.get("status", "filter_disabled"),
+                                "fundamentals_label": fund_info.get("label", "该条件未启用"),
+                                "fundamentals_date": fund_info.get("data_date", ""),
+                                "announcements_status": "待单独公告终审（动态巡检不替代公告排雷）",
+                                "formal_allowed": formal_ok,
+                                "formal_gate_summary": formal_summary,
                                 "red_countertrend": bool(sig_st.get("red_countertrend")),
                                 "waiting_minute_data": needs_m1,
-                            })
+                                "price_basis_status": feat_st.get("price_basis_status", "unknown"),
+                                "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                            _V1_RESEARCH_AB_CACHE[cc] = item
+                            if st_name and st_name != "voided" and r_sig.get("reason") != "outside_watch_zone":
+                                v1r_active_cands.append(item)
                         if r_sig.get("dispatched"):
                             v1r_dispatched += 1
                             dispatched_results.append({
@@ -2267,6 +2328,7 @@ def run_discovery_round(
                                 "status": "v1_research_obs",
                                 "strategy_id": _v1r.V1_5D_RESEARCH_ID,
                                 "stage": st_name,
+                                "ab_type": ab_type_c,
                                 "formal_allowed": bool(sig_st.get("formal_allowed")),
                                 "delivery_outcome": (r_sig.get("external_dispatch") or {}).get("outcome", "local_only"),
                             })
@@ -2297,6 +2359,15 @@ def run_discovery_round(
             _qs = _fsched_q.get_scheduler_status(with_stats=False).get("queue_status") or {}
         except Exception:
             _qs = {}
+        # Cap daily A/B cache at 120 freshest items
+        if len(_V1_RESEARCH_AB_CACHE) > 120:
+            sorted_ab_keys = sorted(
+                _V1_RESEARCH_AB_CACHE.keys(),
+                key=lambda k: str(_V1_RESEARCH_AB_CACHE[k].get("updated_at") or ""),
+                reverse=True,
+            )[:120]
+            _V1_RESEARCH_AB_CACHE = {k: _V1_RESEARCH_AB_CACHE[k] for k in sorted_ab_keys}
+        ab_snap = get_ab_observation_pool(ab_filter="all", today_str=today_str, include_scanner_meta=False)
         SCANNER_STATE["v1_research_pool"] = {
             "enabled": v1r_enabled,
             "external_push_enabled": v1r_ext_push,
@@ -2316,6 +2387,7 @@ def run_discovery_round(
             "last_error": v1r_err,
             "last_error_at": v1r_err_at,
             "status": v1r_status,
+            "ab_counts": ab_snap.get("counts") or {},
             "candidates": v1r_active_cands[:25],
         }
 
@@ -2673,3 +2745,163 @@ def auto_start_scanner_if_enabled(*, poll_wait_override: float | None = None) ->
     if bool(get_settings().get("discovery", {}).get("enabled", True)):
         return start_scanner(poll_wait_override=poll_wait_override)
     return get_scanner_status()
+
+
+def get_ab_observation_pool(
+    ab_filter: str = "all",
+    today_str: str = "",
+    *,
+    include_scanner_meta: bool = True,
+) -> dict:
+    """P1-07: Strictly read-only A/B dual-type dynamic observation pool & daily counts.
+
+    Merges in-memory daily rotated scanner hits (`_V1_RESEARCH_AB_CACHE`) with persisted
+    SQLite `v1_research_signal_states` rows for `today_str` without issuing any DB writes.
+    """
+    from . import v1_research_chain as _v1r
+
+    t_day = str(today_str or now_beijing().date().isoformat())
+    merged: dict[str, dict] = {}
+
+    # 1) Pull persisted today states from SQLite (read-only)
+    try:
+        persisted = _v1r.list_persisted_states(t_day)
+    except Exception:
+        persisted = []
+
+    for row in persisted:
+        cc = str(row.get("code") or "")
+        if not cc:
+            continue
+        cur_st = str(row.get("current_stage") or row.get("last_stage") or "approaching")
+        ab_t = str(row.get("ab_type") or "insufficient_evidence")
+        ab_meta = _v1r.AB_TYPE_META.get(ab_t) or _v1r.AB_TYPE_META["insufficient_evidence"]
+        br_s = str(row.get("breakout_status") or "insufficient_evidence")
+        ev_list = row.get("evidence") or []
+        unmet_list = row.get("unmet") or []
+        formal_ok = bool(row.get("formal_allowed"))
+        item = {
+            "code": cc,
+            "name": str(row.get("name") or cc),
+            "source": str(row.get("source") or "dynamic"),
+            "ab_type": ab_t,
+            "ab_label": ab_meta["label"],
+            "ab_short": ab_meta["short"],
+            "stage": cur_st,
+            "stage_label": (_v1r.STAGE_MAP.get(cur_st) or {}).get("label", cur_st),
+            "highest_stage": str(row.get("highest_stage") or cur_st),
+            "notified_stage": str(row.get("notified_stage") or ""),
+            "event_id": str(row.get("event_id") or ""),
+            "price": row.get("last_price"),
+            "prior_l5": None,
+            "prior_l5_date": "",
+            "d5_pct": None,
+            "l5_broken": cur_st == "voided",
+            "support_price": None,
+            "resistance_price": None,
+            "trend_evidence": "；".join(ev_list[:2]) if ev_list else ab_meta["desc"],
+            "stabilization_evidence": f"突破:{_v1r.BREAKOUT_RETEST_META.get(br_s, br_s)}",
+            "stabilized": cur_st in ("stabilizing", "condition_met_obs", "breakout_retest"),
+            "breakout_retest_status": br_s,
+            "breakout_retest_label": _v1r.BREAKOUT_RETEST_META.get(br_s, br_s),
+            "fundamentals_status": "filter_disabled",
+            "fundamentals_label": _v1r.FUNDAMENTALS_STATUS_META["filter_disabled"],
+            "fundamentals_date": "",
+            "announcements_status": "待单独公告终审（动态巡检不替代公告排雷）",
+            "formal_allowed": formal_ok,
+            "formal_gate_summary": "正式放行通过" if formal_ok else ("；".join(unmet_list[:2]) or "仅观察，未通过正式终审"),
+            "red_countertrend": any("红灯" in str(u) for u in unmet_list),
+            "waiting_minute_data": any("分钟" in str(u) for u in unmet_list),
+            "updated_at": str(row.get("updated_at") or ""),
+        }
+        prev = merged.get(cc)
+        if prev is None or str(item["updated_at"]) >= str(prev.get("updated_at") or ""):
+            merged[cc] = item
+
+    # 2) Overlay richer live scanner cache from today
+    if _V1_RESEARCH_SEEN_DATE == t_day:
+        for cc, c_item in list(_V1_RESEARCH_AB_CACHE.items()):
+            prev = merged.get(cc)
+            if prev is None:
+                merged[cc] = dict(c_item)
+            else:
+                # Merge richer live fields while preserving persisted highest_stage / notified_stage / event_id
+                comb = dict(prev)
+                comb.update(c_item)
+                comb["highest_stage"] = prev.get("highest_stage") or comb.get("stage")
+                comb["notified_stage"] = prev.get("notified_stage") or ""
+                comb["event_id"] = prev.get("event_id") or ""
+                merged[cc] = comb
+
+    all_items = list(merged.values())
+    all_items.sort(
+        key=lambda x: (
+            0 if x.get("ab_type") == "type_a_uptrend_pullback" else (
+                1 if x.get("ab_type") == "type_b_post_correction_repair" else (
+                    2 if x.get("ab_type") == "mixed_pattern" else 3
+                )
+            ),
+            0 if x.get("stabilized") else 1,
+            str(x.get("updated_at") or ""),
+        )
+    )
+
+    counts = {
+        "total": len(all_items),
+        "type_a_count": sum(1 for x in all_items if x.get("ab_type") == "type_a_uptrend_pullback"),
+        "type_b_count": sum(1 for x in all_items if x.get("ab_type") == "type_b_post_correction_repair"),
+        "mixed_count": sum(1 for x in all_items if x.get("ab_type") == "mixed_pattern"),
+        "waiting_stabilize_count": sum(
+            1 for x in all_items
+            if (not x.get("stabilized")) and x.get("stage") != "voided" and x.get("ab_type") != "trend_broken"
+        ),
+        "stabilized_today_count": sum(1 for x in all_items if x.get("stabilized")),
+        "trend_broken_count": sum(1 for x in all_items if x.get("ab_type") == "trend_broken"),
+        "voided_today_count": sum(1 for x in all_items if x.get("stage") == "voided"),
+        "insufficient_count": sum(1 for x in all_items if x.get("ab_type") == "insufficient_evidence"),
+    }
+
+    flt = str(ab_filter or "all").strip().lower()
+    if flt in ("all", ""):
+        filtered = all_items
+    elif flt in ("type_a", "type_a_uptrend_pullback"):
+        filtered = [x for x in all_items if x.get("ab_type") == "type_a_uptrend_pullback"]
+    elif flt in ("type_b", "type_b_post_correction_repair"):
+        filtered = [x for x in all_items if x.get("ab_type") == "type_b_post_correction_repair"]
+    elif flt in ("mixed", "mixed_pattern"):
+        filtered = [x for x in all_items if x.get("ab_type") == "mixed_pattern"]
+    elif flt == "waiting_stabilize":
+        filtered = [
+            x for x in all_items
+            if (not x.get("stabilized")) and x.get("stage") != "voided" and x.get("ab_type") != "trend_broken"
+        ]
+    elif flt == "stabilized":
+        filtered = [x for x in all_items if x.get("stabilized")]
+    elif flt in ("trend_broken", "voided"):
+        filtered = [x for x in all_items if x.get("ab_type") == "trend_broken" or x.get("stage") == "voided"]
+    elif flt in ("insufficient", "insufficient_evidence"):
+        filtered = [x for x in all_items if x.get("ab_type") == "insufficient_evidence"]
+    else:
+        filtered = all_items
+
+    out = {
+        "ok": True,
+        "trade_date": t_day,
+        "filter": flt or "all",
+        "counts": counts,
+        "items": filtered[:120],
+        "isolation_note": "A/B双类型动态观察池完全独立于官方V1/V2.1正式策略与风控门禁；红/黄/绿灯均支持研究观察，绝不绕过正式限制或自动下单。",
+    }
+    if include_scanner_meta:
+        v1p = SCANNER_STATE.get("v1_research_pool") or {}
+        out["scanner"] = {
+            "status": v1p.get("status", "not_started"),
+            "enabled": bool(v1p.get("enabled", True)),
+            "external_push_enabled": bool(v1p.get("external_push_enabled", False)),
+            "pool_total": int(v1p.get("pool_total") or 0),
+            "cumulative_scanned_today": int(v1p.get("cumulative_scanned_today") or 0),
+            "cumulative_coverage_pct": float(v1p.get("cumulative_coverage_pct") or 0.0),
+            "last_success_at": str(v1p.get("last_success_at") or ""),
+            "waiting_minute_count": int(v1p.get("waiting_minute_count") or 0),
+        }
+    return out

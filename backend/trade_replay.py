@@ -575,6 +575,7 @@ def review(*, limit=100, account_type="real", now=None, since_date="2026-12-15")
         has_plans = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_plan_versions'").fetchone())
         cache = {}
         daily_close_cache = {}
+        daily_bars_cache = {}
         for row in sales:
             days = []
             last = row["buy_day"]
@@ -602,7 +603,6 @@ def review(*, limit=100, account_type="real", now=None, since_date="2026-12-15")
                 or not ledger.trading(row["sell_day"])
                 or row["sell_day"] <= row["buy_day"]
             )
-            # Determine original frozen hard stop (prefer lot trades.hard_stop, then trade_plan_versions, else mark assumed!)
             orig_stop = None
             orig_stop_source = None
             if row.get("frozen_hard_stop") is not None and float(row["frozen_hard_stop"]) > 0:
@@ -636,33 +636,37 @@ def review(*, limit=100, account_type="real", now=None, since_date="2026-12-15")
                     ]
                 data[day] = cache[key]
 
-            # Build real prev_close map from local daily bars (non-demo only) as fallback for gap_vs_prev_close & limit_down
             code_str = row["code"]
             if code_str not in daily_close_cache:
                 daily_close_cache[code_str] = {}
+                daily_bars_cache[code_str] = []
                 try:
                     from . import market_data
                     d_bars, is_demo = market_data.load_stock_bars(code_str)
                     if not is_demo and d_bars:
+                        daily_bars_cache[code_str] = list(d_bars)
                         for idx_b in range(1, len(d_bars)):
                             daily_close_cache[code_str][str(d_bars[idx_b]["date"])[:10]] = float(d_bars[idx_b - 1]["close"])
                 except Exception:
                     pass
             prev_closes = {d: daily_close_cache[code_str][d] for d in days if d and d in daily_close_cache[code_str]}
 
-            out.append(
-                replay_allocation(
-                    row,
-                    days,
-                    data,
-                    cfg,
-                    corporate=corp,
-                    incomplete_review=invalid,
-                    hard_stop=orig_stop,
-                    hard_stop_source=orig_stop_source,
-                    prev_closes=prev_closes,
-                )
+            rep = replay_allocation(
+                row,
+                days,
+                data,
+                cfg,
+                corporate=corp,
+                incomplete_review=invalid,
+                hard_stop=orig_stop,
+                hard_stop_source=orig_stop_source,
+                prev_closes=prev_closes,
             )
+            # P1-09: Pre-buy A/B case classification + post-sell path + plan execution diagnosis (strictly causal!)
+            rep["case_analysis"] = _analyze_personal_trade_case(
+                row, rep, daily_bars_cache.get(code_str) or [], data.get(row["buy_day"]) or [], cfg
+            )
+            out.append(rep)
     complete = [r for r in out if r["status"] == "complete"]
     touched = sum(r["all_three_touch"] is True for r in complete)
     assumed_stop_count = sum(1 for r in out if r.get("hard_stop_assumed"))
@@ -685,15 +689,145 @@ def review(*, limit=100, account_type="real", now=None, since_date="2026-12-15")
     )
 
 
+PERSONAL_TRADE_TYPES = {
+    "type_a_trade": "A型交易（上涨趋势五日低点回踩）",
+    "type_b_trade": "B型交易（调整后五日低点企稳修复）",
+    "unconfirmed_stabilization_trade": "未确认企稳交易",
+    "chase_high_trade": "追涨交易（远离前5日低点 > 6%）",
+    "trend_broken_trade": "结构破坏交易（跌破L5或空头破位）",
+    "unclassifiable_trade": "无法分类交易（缺历史数据或口径不全）",
+}
+
+
+def _analyze_personal_trade_case(
+    raw_row: dict,
+    replay_row: dict,
+    daily_bars: list[dict],
+    buy_day_m1: list[dict],
+    cfg: dict,
+) -> dict:
+    """P1-09: Strictly causal pre-buy A/B trade attribution, post-sell path, and plan execution check.
+    NEVER fabricates buy time or pre-buy stabilization when local minute history or clock is missing!
+    """
+    from . import v1_research_chain as v1r
+
+    buy_day = str(raw_row.get("buy_day") or "")[:10]
+    sell_day = str(raw_row.get("sell_day") or "")[:10]
+    buy_px = float(replay_row.get("buy_price") or 0.0)
+    sell_px = float(replay_row.get("sell_price") or 0.0)
+    buy_clock = str(raw_row.get("buy_clock") or "").strip()
+
+    pre_bars = [b for b in (daily_bars or []) if str(b.get("date") or "")[:10] < buy_day]
+    post_sell_bars = [b for b in (daily_bars or []) if str(b.get("date") or "")[:10] > sell_day][:3]
+    post_sell_path = [
+        {
+            "date": str(b.get("date") or "")[:10],
+            "close": round(float(b.get("close") or 0.0), 2),
+            "high": round(float(b.get("high") or 0.0), 2),
+            "low": round(float(b.get("low") or 0.0), 2),
+            "chg_vs_sell_pct": round((float(b.get("close") or 0.0) / sell_px - 1.0) * 100.0, 2) if sell_px > 0 else None,
+        }
+        for b in post_sell_bars
+    ]
+
+    # Check whether we actually have real pre-buy 1m bars AND a real buy clock
+    has_clock = len(buy_clock) >= 5 and ":" in buy_clock
+    pre_m1_stab = "missing_clock_or_minutes"
+    pre_m1_note = "缺少精确买入时刻或买入前真实 1 分钟归档，严禁事后假定买入前已出现企稳信号。"
+    if has_clock and buy_day_m1:
+        pre_m1 = [b for b in buy_day_m1 if str(b.get("time") or "")[:5] < buy_clock[:5]]
+        if len(pre_m1) >= 3:
+            tail3 = sorted(pre_m1, key=lambda x: str(x["time"]))[-3:]
+            if float(tail3[0]["low"]) <= float(tail3[1]["low"]) + 1e-9 and float(tail3[1]["low"]) <= float(tail3[2]["low"]) + 1e-9 and float(tail3[-1]["close"]) >= float(tail3[0]["close"]):
+                pre_m1_stab = "pre_buy_m1_stabilized"
+                pre_m1_note = f"买入前({tail3[0]['time']}~{tail3[-1]['time']})存在连续3根1m低点不降且收阳结构"
+            else:
+                pre_m1_stab = "pre_buy_m1_not_stabilized"
+                pre_m1_note = f"买入前({tail3[0]['time']}~{tail3[-1]['time']})1m结构尚未确认企稳"
+
+    # Evaluate pre-buy daily features strictly on bars < buy_day (anchored to actual buy_px)
+    if len(pre_bars) < 23 or buy_px <= 0:
+        return {
+            "personal_trade_type": "unclassifiable_trade",
+            "personal_trade_type_label": PERSONAL_TRADE_TYPES["unclassifiable_trade"],
+            "pre_buy_ab_type": "insufficient_evidence",
+            "pre_buy_ab_label": "证据不足（买入前历史日线不足23根）",
+            "pre_buy_l5": None,
+            "pre_buy_l5_date": "",
+            "buy_dist_to_l5_pct": None,
+            "pre_buy_trend_intact": None,
+            "pre_buy_stabilization_status": pre_m1_stab,
+            "pre_buy_stabilization_note": pre_m1_note,
+            "post_sell_path": post_sell_path,
+            "plan_execution_notes": ["缺少足够买入前日线，无法归类A/B形态，不编造结论。"],
+        }
+
+    pseudo_q = {
+        "price": buy_px,
+        "date": buy_day,
+        "time": f"{buy_clock[:5]}:00" if has_clock else "10:00:00",
+        "is_demo": False,
+    }
+    feat = v1r.compute_v1_5d_low_features(pre_bars, today_quote=pseudo_q, require_fresh_quote=False)
+    ab_c = feat.get("ab_classification") or {}
+    ab_code = str(ab_c.get("ab_type") or "insufficient_evidence")
+    d5_buy = feat.get("d5_pct")
+
+    # Map into the 6 personal attribution categories
+    if ab_code == "trend_broken" or feat.get("broken_l5"):
+        pt_code = "trend_broken_trade"
+    elif d5_buy is not None and float(d5_buy) > 6.0:
+        pt_code = "chase_high_trade"
+    elif ab_code == "type_a_uptrend_pullback":
+        pt_code = "unconfirmed_stabilization_trade" if pre_m1_stab == "pre_buy_m1_not_stabilized" else "type_a_trade"
+    elif ab_code == "type_b_post_correction_repair":
+        pt_code = "unconfirmed_stabilization_trade" if pre_m1_stab == "pre_buy_m1_not_stabilized" else "type_b_trade"
+    elif ab_code == "mixed_pattern":
+        pt_code = "unconfirmed_stabilization_trade"
+    else:
+        pt_code = "unclassifiable_trade"
+
+    exec_notes: list[str] = []
+    max_r = float((cfg or {}).get("max_risk_yuan") or 500.0)
+    stp = float(replay_row.get("hard_stop_ref") or 0.0)
+    qty = int(replay_row.get("shares") or 0)
+    if stp > 0 and qty > 0 and (buy_px - stp) * qty > max_r + 1e-6:
+        exec_notes.append(f"初始硬止损敞口约 {(buy_px - stp) * qty:.0f} 元，超出单笔预算 {max_r:.0f} 元")
+    if replay_row.get("hard_stop_assumed"):
+        exec_notes.append("原交易未留存冻结硬止损计划（按账户默认参数假设对照）")
+    if post_sell_path:
+        max_after = max(x["high"] for x in post_sell_path)
+        min_after = min(x["low"] for x in post_sell_path)
+        if sell_px > 0 and max_after >= sell_px * 1.02:
+            exec_notes.append(f"卖出后3日最高触及 {max_after:.2f}（较卖价 +{(max_after/sell_px-1)*100:.2f}%）")
+        elif sell_px > 0 and min_after <= sell_px * 0.98:
+            exec_notes.append(f"卖出后3日最低回落至 {min_after:.2f}（提前规避 {(min_after/sell_px-1)*100:.2f}% 回撤）")
+
+    return {
+        "personal_trade_type": pt_code,
+        "personal_trade_type_label": PERSONAL_TRADE_TYPES[pt_code],
+        "pre_buy_ab_type": ab_code,
+        "pre_buy_ab_label": ab_c.get("ab_label") or "",
+        "pre_buy_l5": feat.get("prior_l5"),
+        "pre_buy_l5_date": feat.get("prior_l5_date") or "",
+        "buy_dist_to_l5_pct": d5_buy,
+        "pre_buy_support": feat.get("recent_support"),
+        "pre_buy_trend_intact": bool(feat.get("ma20_sustained_up") and feat.get("swing_structure_status") in ("higher_high_higher_low", "higher_low_intact")),
+        "pre_buy_stabilization_status": pre_m1_stab,
+        "pre_buy_stabilization_note": pre_m1_note,
+        "post_sell_path": post_sell_path,
+        "plan_execution_notes": exec_notes,
+    }
+
+
 def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, since_date: str = "2026-12-15") -> dict:
-    """§8 & P2-11: Summarize personal real-trade patterns strictly from local/imported FIFO rows (since 2026-12-15 or all).
-    NEVER fabricates trades or minute paths when local records or minute history are missing.
+    """§8 & P1-09 & P2-11: Summarize personal real-trade patterns strictly from local/imported FIFO rows.
+    Includes 6-type personal A/B attribution and explicit small-sample disclaimer.
     """
     scoped = [r for r in rows if not since_date or str(r.get("buy_day") or r.get("buy_date") or "") >= since_date]
     complete = [r for r in scoped if r.get("status") == "complete"]
     max_risk_budget = float((cfg or {}).get("max_risk_yuan") or 500.0)
 
-    # Even if minute archive is incomplete, summarize fee drag & risk budget across all closed allocations!
     all_n = len(scoped)
     all_net = round(sum(float(r.get("realized_net") or 0.0) for r in scoped), 2) if scoped else 0.0
     assumed_stops = sum(1 for r in scoped if r.get("hard_stop_assumed"))
@@ -701,6 +835,9 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
     risk_over_budget = 0
     est_fees_total = 0.0
     gross_profit_sum = 0.0
+
+    # P1-09: 6-type personal attribution across ALL closed allocations in window (wins AND losses!)
+    attr_buckets: dict[str, list[dict]] = {k: [] for k in PERSONAL_TRADE_TYPES}
     for r in scoped:
         qty = int(r.get("shares") or 0)
         bpx = float(r.get("buy_price") or 0.0)
@@ -714,6 +851,27 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
             est_fees_total += max(5.0, gross_b * 0.00025) + max(5.0, gross_s * 0.00025) + gross_s * 0.0005 + (gross_b + gross_s) * 0.00001
             if stp > 0 and (bpx - stp) * qty > max_risk_budget + 1e-6:
                 risk_over_budget += 1
+        pt = str((r.get("case_analysis") or {}).get("personal_trade_type") or "unclassifiable_trade")
+        attr_buckets.setdefault(pt, []).append(r)
+
+    personal_attribution_by_type = {}
+    for pt_k, pt_lbl in PERSONAL_TRADE_TYPES.items():
+        items = attr_buckets.get(pt_k) or []
+        cnt = len(items)
+        net_s = round(sum(float(x.get("realized_net") or 0.0) for x in items), 2)
+        win_c = sum(1 for x in items if float(x.get("realized_net") or 0.0) > 0)
+        loss_c = sum(1 for x in items if float(x.get("realized_net") or 0.0) < 0)
+        personal_attribution_by_type[pt_k] = {
+            "label": pt_lbl,
+            "count": cnt,
+            "win_count": win_c,
+            "loss_count": loss_c,
+            "win_rate_pct": round(100.0 * win_c / cnt, 1) if cnt > 0 else None,
+            "realized_net_sum": net_s,
+            "sample_sufficient": cnt >= 20,
+            "sample_note": "样本充足" if cnt >= 20 else f"样本量不足（仅 {cnt} 笔，严禁过早判定该类打法优劣）",
+        }
+
     fee_to_gross_profit_pct = round(est_fees_total / gross_profit_sum * 100.0, 2) if gross_profit_sum > 0 else None
     bd_avail = sum(1 for r in scoped if (r.get("buy_day_intraday") or {}).get("status") == "complete")
     bd_miss = all_n - bd_avail
@@ -732,6 +890,8 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
             "frozen_plan_matched_count": frozen_plan_matched,
             "missing_stop_record_count": assumed_stops,
             "risk_budget_exceeded_count": risk_over_budget,
+            "personal_attribution_by_type": personal_attribution_by_type,
+            "sample_warning": "样本量不足（严禁仅凭少量盈利或亏损个例判定打法优劣）" if all_n < 20 else "",
             "note": (
                 f"自 {since_date} 起检测到 {all_n} 笔已平仓分配，但尚无满足完整三日分钟归档的记录；"
                 "已如实标注历史分钟缺失，绝不编造交割单或盘中路径。请在本机导入脱敏交割单并持续归档真实分钟后复盘。"
@@ -824,6 +984,8 @@ def build_personal_diagnostics(rows: list[dict], *, cfg: dict | None = None, sin
         "mean_mfe_pct": round(sum(mfe_vals) / len(mfe_vals), 3) if mfe_vals else None,
         "mean_mae_pct": round(sum(mae_vals) / len(mae_vals), 3) if mae_vals else None,
         "premature_exit_count": premature_exits,
+        "personal_attribution_by_type": personal_attribution_by_type,
+        "sample_warning": "样本量不足（严禁仅凭少量盈利或亏损个例判定打法优劣）" if all_n < 20 else "",
         "rule_comparison_net_sum": {
             "actual": actual_net,
             "hold_t1_close": t1_sum,

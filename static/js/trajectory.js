@@ -695,30 +695,36 @@ const trajectoryView = (() => {
       })
       .join("");
 
-    // Strict same-cutoff 3-model comparison table across 1/3/5/15/30/60m (§6.5)
+    // Strict same-cutoff 3-model comparison table across 1/3/5/15/30/60m (§6.5 + Part II §7 consensus/divergence)
     const scc = _data.rolling?.same_cutoff_comparison || {};
+    const mcd = (_data.rolling?.consensus_divergence && _data.rolling.consensus_divergence.by_horizon) || _data.rolling?.consensus_divergence || {};
     const cmpRows = [1, 3, 5, 15, 30, 60].map((h) => {
       const slot = scc[String(h)] || {};
       const mMap = slot.models || {};
+      const cd = mcd[String(h)] || null;
       const cell = (fam) => {
         const it = mMap[fam];
         if (!it || !it.available) return `<td class="muted">同截止暂无</td>`;
         const pct = it.ref_price > 0 ? (((it.pred_price - it.ref_price) / it.ref_price) * 100).toFixed(2) : "0.00";
         return `<td class="num"><b>${Number(it.pred_price).toFixed(2)}</b> (${pct}%)<div class="muted" style="font-size:10.5px">未校准 ${Number(it.pred_low).toFixed(2)}~${Number(it.pred_high).toFixed(2)}${it.actual_price != null ? ` · 实${Number(it.actual_price).toFixed(2)}` : ""}</div></td>`;
       };
+      const cdCell = (cd && cd.aligned_model_count > 0)
+        ? `<td class="num" style="font-size:11px">涨${cd.bullish_count ?? 0}/平${cd.flat_count ?? 0}/跌${cd.bearish_count ?? 0}<div class="muted" style="font-size:10px">差 ${cd.max_price_diff_yuan != null ? Number(cd.max_price_diff_yuan).toFixed(3) : "--"}元 · 重叠 ${cd.band_overlap_pct != null ? Number(cd.band_overlap_pct).toFixed(0) + "%" : "--"}</div></td>`
+        : `<td class="muted">--</td>`;
       return `<tr>
         <td><b>${h}分钟</b></td>
         <td class="num">${slot.data_cutoff_time ? `${esc(slot.data_cutoff_time)} → ${esc(slot.target_time)}` : '<span class="muted">--</span>'}</td>
         ${cell("ewma_log_return")}
         ${cell("momentum_reversion")}
         ${cell("kalman_local_trend")}
+        ${cdCell}
       </tr>`;
     }).join("");
 
     const sameCutoffHtml = `
       <div id="rolling3ModelCompareBox" style="margin-top:10px;border:1px solid #e2e8f0;border-radius:8px;padding:10px;background:#ffffff">
         <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px">
-          <b style="font-size:12.5px">三分钟模型同一截止时刻对照表（1/3/5/15/30/60 分钟）</b>
+          <b style="font-size:12.5px">三分钟模型同一截止时刻对照与分歧表（1/3/5/15/30/60 分钟）</b>
           <span class="badge badge-gray">严格对齐相同(股票, 截止时间, 目标时刻) · 绝不将不同时点混比</span>
         </div>
         <div class="table-wrap">
@@ -730,13 +736,14 @@ const trajectoryView = (() => {
                 <th>现价基准＋EWMA</th>
                 <th>动量与均值回归</th>
                 <th>卡尔曼局部趋势</th>
+                <th>一致性 / 分歧</th>
               </tr>
             </thead>
             <tbody>${cmpRows}</tbody>
           </table>
         </div>
         <div class="muted" style="font-size:11px;margin-top:5px">
-          ⚠️ ${esc(_data.rolling?.band_notice || "现有分钟预测区间尚未完成实盘校准，仅作未校准参考带，绝不冒充真实 80% 或 90% 覆盖概率；跨午休、跨收盘、过期及演示数据已严格排除正式评分。")}
+          ⚠️ ${esc(_data.rolling?.band_notice || "现有分钟预测区间尚未完成实盘校准，仅作未校准参考带，绝不冒充真实 80% 或 90% 覆盖概率；跨午休、跨收盘、过期及演示数据已严格排除正式评分；三模型同向绝不等同于真实上涨概率。")}
         </div>
       </div>
     `;
