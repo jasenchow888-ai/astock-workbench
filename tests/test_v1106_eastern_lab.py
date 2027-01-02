@@ -220,11 +220,16 @@ class TestV1106EasternQuantLab(unittest.TestCase):
         actual_day = [{
             "date": "2027-01-05", "open": 11.20, "high": 11.60, "low": 10.90, "close": 11.35, "volume": 1200000,
         }]
-        m1_day = [
-            {"time": "09:40", "open": 11.20, "high": 11.60, "low": 11.15, "close": 11.50},
-            {"time": "10:15", "open": 11.40, "high": 11.60, "low": 10.90, "close": 11.00},
-            {"time": "14:50", "open": 11.30, "high": 11.40, "low": 10.90, "close": 11.35},
-        ]
+        m1_day = []
+        for hm in elab.EXPECTED_TRADING_MINUTES_240:
+            hi, lo, cl = 11.40, 11.10, 11.25
+            if hm in ("09:40", "10:15"):
+                hi = 11.60
+            if hm in ("10:15", "14:50"):
+                lo = 10.90
+            if hm == "15:00":
+                cl = 11.35
+            m1_day.append({"time": hm, "open": 11.20, "high": hi, "low": lo, "close": cl, "volume": 10000})
         vr = elab.verify_pending_lab_predictions(
             now_bj="2027-01-05 15:25:00",
             daily_bars_by_code={"600519": actual_day},
@@ -235,11 +240,15 @@ class TestV1106EasternQuantLab(unittest.TestCase):
             tp_row = dict(c.execute(
                 "SELECT * FROM eastern_lab_predictions WHERE task_key='custom_target_price_hit'"
             ).fetchone())
+            hl_row = dict(c.execute(
+                "SELECT * FROM eastern_lab_predictions WHERE task_key='intraday_hl_time_window'"
+            ).fetchone())
         act = json.loads(tp_row["actual_json"])
+        hl_act = json.loads(hl_row["actual_json"])
         self.assertEqual(tp_row["status"], "verified")
         self.assertTrue(str(act["target_outcome"]).startswith("not_hit"), "Missed target must be logged as not_hit, NEVER deleted!")
-        self.assertEqual(act["high_time_first"], "09:40", "High tie must pick first occurrence minute!")
-        self.assertEqual(act["low_time_first"], "10:15", "Low tie must pick first occurrence minute!")
+        self.assertEqual(hl_act["high_time_first"], "09:40", "High tie must pick first occurrence minute!")
+        self.assertEqual(hl_act["low_time_first"], "10:15", "Low tie must pick first occurrence minute!")
 
     def test_06_dual_barrier_same_bar_unknown(self):
         bars = _synth_raw_bars(40, base=10.0, end_date="2027-01-04")
@@ -262,7 +271,7 @@ class TestV1106EasternQuantLab(unittest.TestCase):
     def test_07_isolation_disable_formal_lock_and_concurrent_patrol(self):
         # 1. Storage version & official ledger untouched
         self.assertEqual(storage.VERSION, "1.8.0")
-        self.assertEqual(version.APP_VERSION, "1.10.6")
+        self.assertIn(version.APP_VERSION, ("1.10.6", "1.10.6.1"))
         self.assertNotEqual(str(elab.lab_db_path()), str(db.DB_PATH))
 
         # 2. Attempting to enable formal_linkage_enabled MUST be rejected

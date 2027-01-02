@@ -211,6 +211,13 @@ def _on_startup():
         except Exception:
             pass
         try:
+            if not os.environ.get("ASTOCK_DISABLE_AUTO_MONITOR"):
+                from backend import eastern_lab as _elab, eastern_scheduler as _esched
+                if _elab.get_lab_settings().get("enabled", True):
+                    _esched.start_scheduler()
+        except Exception:
+            pass
+        try:
             if not get_latest_scan():
                 run_strategy_scan("v2_slowbull")
         except Exception:
@@ -224,6 +231,11 @@ def _on_shutdown():
     try:
         from backend.forecast_scheduler import stop_forecast_scheduler
         stop_forecast_scheduler()
+    except Exception:
+        pass
+    try:
+        from backend import eastern_scheduler as _esched
+        _esched.stop_scheduler()
     except Exception:
         pass
 
@@ -2548,7 +2560,7 @@ def api_v1105_why_no_alert():
     return _wb.why_no_alert_diagnostics()
 
 
-# ==================== v1.10.6 东方象数量化实验室（严格隔离实验路由） ====================
+# ==================== v1.10.6 / v1.10.6.1 东方象数量化实验室（严格隔离实验路由） ====================
 @app.get("/api/v1106/eastern/overview")
 def api_v1106_eastern_overview():
     from backend import eastern_lab as _elab
@@ -2557,9 +2569,14 @@ def api_v1106_eastern_overview():
 
 @app.post("/api/v1106/eastern/settings")
 def api_v1106_eastern_settings(payload: dict):
-    from backend import eastern_lab as _elab
+    from backend import eastern_lab as _elab, eastern_scheduler as _esched
     try:
-        return {"ok": True, "settings": _elab.save_lab_settings(payload or {})}
+        saved = _elab.save_lab_settings(payload or {})
+        if not saved.get("enabled", True):
+            _esched.stop_scheduler()
+        elif saved.get("paused", False):
+            _esched.pause_scheduler()
+        return {"ok": True, "settings": saved, "scheduler": _esched.get_scheduler_status()}
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
@@ -2569,6 +2586,7 @@ def api_v1106_eastern_predict(payload: dict):
     from backend import eastern_lab as _elab
     body = payload or {}
     try:
+        # Section 5: External HTTP API NEVER accepts client-forged historical timestamps for forward_2027 freeze!
         return _elab.run_comprehensive_prediction(
             str(body.get("query") or "上证指数"),
             horizon_days=int(body.get("horizon_days") or 1),
@@ -2577,7 +2595,28 @@ def api_v1106_eastern_predict(payload: dict):
             timeline_step_min=int(body.get("timeline_step_min") or 15),
             freeze=bool(body.get("freeze", False)),
             now_bj=body.get("now_bj"),
+            allow_custom_clock=False,
             allow_remote=bool(body.get("allow_remote", not TEST)),
+            extra_tasks=bool(body.get("extra_tasks", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/v1106/eastern/minute-rolling")
+def api_v1106_eastern_minute_rolling(payload: dict):
+    from backend import eastern_lab as _elab
+    body = payload or {}
+    if bool(body.get("freeze", False)) and body.get("now_bj") is not None:
+        raise HTTPException(400, "正式前向分钟滚动预测禁止外部指定历史时间（必须使用服务器真实北京时间）")
+    try:
+        ctx = _elab.fetch_subject_context(
+            str(body.get("query") or "上证指数"),
+            allow_remote=bool(body.get("allow_remote", not TEST)),
+        )
+        return _elab.run_intraday_minute_rolling(
+            ctx,
+            freeze=bool(body.get("freeze", False)),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -2586,14 +2625,34 @@ def api_v1106_eastern_predict(payload: dict):
 @app.post("/api/v1106/eastern/verify")
 def api_v1106_eastern_verify(payload: dict | None = Body(default=None)):
     from backend import eastern_lab as _elab
-    body = payload or {}
-    return _elab.verify_pending_lab_predictions(now_bj=body.get("now_bj"))
+    # Always verify against server real Beijing time via external HTTP
+    return _elab.verify_pending_lab_predictions(now_bj=None)
 
 
 @app.get("/api/v1106/eastern/leaderboard")
-def api_v1106_eastern_leaderboard(cohort: str = "forward_2027", task_key: str | None = None):
+def api_v1106_eastern_leaderboard(
+    cohort: str = "forward_2027",
+    task_key: str | None = None,
+    subject_code: str | None = None,
+    horizon_label: str | None = None,
+    session_group: str | None = None,
+    price_tier: str | None = None,
+    market_regime: str | None = None,
+    ab_type: str | None = None,
+    model_version: str | None = None,
+):
     from backend import eastern_lab as _elab
-    return _elab.get_forward_leaderboard(cohort=cohort, task_key=task_key)
+    return _elab.get_forward_leaderboard(
+        cohort=cohort,
+        task_key=task_key or None,
+        subject_code=subject_code or None,
+        horizon_label=horizon_label or None,
+        session_group=session_group or None,
+        price_tier=price_tier or None,
+        market_regime=market_regime or None,
+        ab_type=ab_type or None,
+        model_version=model_version or None,
+    )
 
 
 @app.get("/api/v1106/eastern/backtest")
@@ -2601,6 +2660,62 @@ def api_v1106_eastern_backtest():
     from backend import eastern_lab as _elab
     bt = _elab.load_backtest_report()
     return {"ok": bt is not None, "report": bt}
+
+
+@app.get("/api/v1106/eastern/scheduler/status")
+def api_v1106_eastern_sched_status():
+    from backend import eastern_scheduler as _esched
+    return {"ok": True, "scheduler": _esched.get_scheduler_status()}
+
+
+@app.post("/api/v1106/eastern/scheduler/start")
+def api_v1106_eastern_sched_start():
+    from backend import eastern_scheduler as _esched
+    return {"ok": True, "scheduler": _esched.start_scheduler()}
+
+
+@app.post("/api/v1106/eastern/scheduler/stop")
+def api_v1106_eastern_sched_stop():
+    from backend import eastern_scheduler as _esched
+    return {"ok": True, "scheduler": _esched.stop_scheduler()}
+
+
+@app.post("/api/v1106/eastern/scheduler/pause")
+def api_v1106_eastern_sched_pause():
+    from backend import eastern_scheduler as _esched
+    return {"ok": True, "scheduler": _esched.pause_scheduler()}
+
+
+@app.post("/api/v1106/eastern/scheduler/resume")
+def api_v1106_eastern_sched_resume():
+    from backend import eastern_scheduler as _esched
+    return {"ok": True, "scheduler": _esched.resume_scheduler()}
+
+
+@app.post("/api/v1106/eastern/scheduler/run-tick")
+def api_v1106_eastern_sched_run_tick(payload: dict | None = Body(default=None)):
+    from backend import eastern_scheduler as _esched
+    body = payload or {}
+    return _esched.run_scheduler_tick(now_bj=None, allow_remote=bool(body.get("allow_remote", not TEST)))
+
+
+@app.post("/api/v1106/eastern/backup")
+def api_v1106_eastern_backup():
+    from backend import eastern_lab as _elab
+    return _elab.backup_lab_db()
+
+
+@app.post("/api/v1106/eastern/restore")
+def api_v1106_eastern_restore(payload: dict):
+    from backend import eastern_lab as _elab
+    body = payload or {}
+    bp = str(body.get("backup_path") or "").strip()
+    if not bp:
+        raise HTTPException(400, "缺少 backup_path")
+    try:
+        return _elab.restore_lab_db(bp, expected_sha256=body.get("expected_sha256"))
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(400, str(exc))
 
 
 @app.post("/api/v1106/eastern/pool")

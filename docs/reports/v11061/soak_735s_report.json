@@ -1,0 +1,62 @@
+{
+  "version": "1.10.6.1",
+  "storage_version": "1.8.0",
+  "started_at_bj": "2027-01-03 02:31:54",
+  "finished_at_bj": "2027-01-03 02:44:11",
+  "real_clock_duration_sec": 737.66,
+  "meets_735s_requirement": true,
+  "patrol_rounds": 723,
+  "patrol_latency_ms": {
+    "p50": 17.19,
+    "p95": 38.07,
+    "max": 1239.6,
+    "target_p95_lt_100ms_met": true
+  },
+  "patrol_errors": [],
+  "patrol_error_count": 0,
+  "worker_errors": [],
+  "worker_error_count": 0,
+  "session_transitions": {
+    "pre_market": 91,
+    "morning_open": 91,
+    "morning_mid": 91,
+    "lunch_break": 90,
+    "afternoon": 90,
+    "tail_window": 90,
+    "post_close": 90,
+    "non_trading_day": 90
+  },
+  "concurrent_workload": {
+    "candidates_eval": 6950,
+    "minute_bars_written": 26880,
+    "minute_bars_rejected": 0,
+    "rolling_forecasts_generated": 2880,
+    "rolling_forecasts_verified": 2880,
+    "eastern_scheduler_ticks": 74,
+    "eastern_lab_frozen": 6675,
+    "eastern_lab_verified": 5568,
+    "eastern_lab_backups_ok": 4,
+    "eastern_lab_restore_verified": true,
+    "channel_failures_injected": 6,
+    "p0_triggered": 1,
+    "data_outage_rounds": 30,
+    "data_recovery_rounds": 90,
+    "cutoff_crossing_rejected": 1,
+    "network_calls": 0,
+    "queue_peak": 240
+  },
+  "db_persisted_counts": {
+    "minute_bars_rows": 26880,
+    "rolling_predictions_rows": 2880,
+    "rolling_predictions_verified": 2880,
+    "eastern_lab_predictions_rows": 6675,
+    "eastern_lab_predictions_verified": 5568,
+    "eastern_lab_independent_verified_days": 24
+  },
+  "main_db_has_eastern_tables": false,
+  "missed_p0_alerts": 0,
+  "duplicate_event_uids": 0,
+  "total_policy_events_logged": 51,
+  "network_requests_during_soak": 0,
+  "environment_note": "Linux 沙箱隔离并发连续运行压测（含正式持仓巡检+240股扫描+分钟归档+3模型滚动+东方实验室自动调度与备份恢复）；不代替 Windows 真机与2027真实交易日长期实盘观察。"
+}
