@@ -398,7 +398,7 @@ class TestV11049FinalIntegrity(unittest.TestCase):
 
     # ==================== PART III: Scope & Parameter Discipline ====================
     def test_08_version_storage_formal_budget_and_reports_discipline(self):
-        self.assertIn(APP_VERSION, ("1.10.4.9", "1.10.5"))
+        self.assertIn(APP_VERSION, ("1.10.4.9", "1.10.5", "1.10.6"))
         self.assertEqual(storage.VERSION, "1.8.0")
         settings = db.get_settings()
         acct = settings.get("account") or {}
