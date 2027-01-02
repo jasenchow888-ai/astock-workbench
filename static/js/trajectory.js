@@ -1,13 +1,27 @@
-/* v1.9.4 Integrated Trajectory, Independent Forecast Canvas, Rolling 1/3/5/15/30m, Deviation Attribution & Model Leaderboard UI */
+/* v1.10.4.6 Integrated Trajectory, Independent Forecast Canvas, Rolling 1/3/5/15/30/60m, 3-Model Same-Cutoff Comparison, Model Leaderboard & Historical Frozen Review UI */
 const trajectoryView = (() => {
   let _code = "";
   let _activeVer = "V0";
-  const rollingLabels = {ewma_log_return:"现价基准 + EWMA", momentum_reversion:"动量与均值回归", kalman_local_trend:"卡尔曼局部趋势"};
+  const rollingLabels = {
+    ewma_log_return: "现价基准＋EWMA",
+    momentum_reversion: "动量与均值回归",
+    kalman_local_trend: "卡尔曼局部趋势",
+  };
+  const rollingDescs = {
+    ewma_log_return: "价格中心保持基准，估算近期波动。",
+    momentum_reversion: "研究动量及回归近期均值。",
+    kalman_local_trend: "研究过滤噪声后的局部趋势。",
+  };
   let _rollingModel = "ewma_log_return";
-  let _activeHorizon = "day"; // 'day' | '1' | '3' | '5' | '15' | '30'
+  let _activeHorizon = "day"; // 'day' | '1' | '3' | '5' | '15' | '30' | '60'
   let _showCompareAll = true;
   let _lbWindow = 20;
+  let _lbScope = "all"; // 'all' | 'stock'
   let _data = null;
+  let _histData = null;
+  let _histFilterCode = "";
+  let _histFilterDate = "";
+  let _histFilterModel = "";
   let _busy = false;
   let _notice = "";
   let _noticeKind = "info";
@@ -61,7 +75,11 @@ const trajectoryView = (() => {
     if (!code) return;
     const changed = _code !== code;
     _code = code;
-    if (changed) _notice = "";
+    if (changed) {
+      _notice = "";
+      _histFilterCode = code;
+      _histFilterDate = "";
+    }
     const box = el("trajectoryBody");
     if (!box) return;
     try {
@@ -76,8 +94,20 @@ const trajectoryView = (() => {
         _ensureBuildPoll();
       }
       render();
+      loadHistoryReview({ silent: true });
     } catch (e) {
       box.innerHTML = `<div class="muted">走势推演暂不可用：${esc(e.message)}</div>`;
+    }
+  }
+
+  async function refreshRollingReadonly() {
+    if (!_code) return;
+    try {
+      const r = await api(`/api/stocks/${_code}/rolling-forecast/readonly`);
+      if (_data) _data.rolling = r;
+      _setNotice("✅ 已只读刷新 1/3/5/15/30/60 分钟滚动预测结果（未写入数据库）", "ok");
+    } catch (e) {
+      _setNotice(`⚠️ 只读刷新失败：${e.message}`, "warn");
     }
   }
 
@@ -112,12 +142,12 @@ const trajectoryView = (() => {
   async function runRolling() {
     if (!_code || _busy) return;
     _busy = true;
-    _setNotice("⏳ 正在基于真实已完成 1 分钟 K 线生成并核验 1/3/5/15/30 分钟滚动预测...", "info");
+    _setNotice("⏳ 正在基于真实已完成 1 分钟 K 线手动生成并核验 1/3/5/15/30/60 分钟三模型滚动预测...", "info");
     try {
       const r = await api(`/api/stocks/${_code}/rolling-forecast/run`, { method: "POST", body: {} });
       _busy = false;
       const msg = r.ok
-        ? `✅ 已生成 ${r.generated || 0} 条短周期预测，因果核验 ${r.verified || 0} 条到期预测`
+        ? `✅ 已生成 ${r.generated || 0} 条 1~60 分钟预测，因果核验 ${r.verified || 0} 条到期预测${r.fetch_warning ? "（注：" + r.fetch_warning + "）" : ""}`
         : `⚠️ ${r.reason || "暂无真实已完成 1 分钟数据"}`;
       toast(msg);
       _notice = msg;
@@ -131,13 +161,53 @@ const trajectoryView = (() => {
     }
   }
 
-  async function setLeaderboardWindow(days) {
-    _lbWindow = Number(days || 0);
+  async function _reloadLeaderboard() {
     try {
-      const r = await api(`/api/v19/leaderboard?window_days=${_lbWindow}`);
+      const qs = new URLSearchParams({ window_days: String(_lbWindow) });
+      if (_lbScope === "stock" && _code) qs.set("code", _code);
+      const r = await api(`/api/v19/leaderboard?${qs.toString()}`);
       if (_data) _data.leaderboard = r;
       renderVerifyAndLeaderboard();
     } catch (_) {}
+  }
+
+  async function setLeaderboardWindow(days) {
+    _lbWindow = Number(days || 0);
+    await _reloadLeaderboard();
+  }
+
+  async function setLeaderboardScope(scope) {
+    _lbScope = scope === "stock" ? "stock" : "all";
+    await _reloadLeaderboard();
+  }
+
+  async function loadHistoryReview(opts = {}) {
+    try {
+      const qs = new URLSearchParams();
+      if (_histFilterCode) qs.set("code", _histFilterCode);
+      if (_histFilterDate) qs.set("trade_date", _histFilterDate);
+      if (_histFilterModel) qs.set("model_name", _histFilterModel);
+      const r = await api(`/api/forecast-history${qs.toString() ? "?" + qs.toString() : ""}`);
+      _histData = r;
+      renderVerifyAndLeaderboard();
+    } catch (e) {
+      if (!opts.silent) toast("历史冻结预测复盘加载失败：" + e.message);
+    }
+  }
+
+  function setHistoryFilter(field, val) {
+    if (field === "code") _histFilterCode = String(val || "").trim();
+    if (field === "date") _histFilterDate = String(val || "").trim();
+    if (field === "model") _histFilterModel = String(val || "").trim();
+    loadHistoryReview();
+  }
+
+  function exportHistoryReview(fmt) {
+    const qs = new URLSearchParams({ fmt: fmt === "csv" ? "csv" : "md" });
+    if (_histFilterCode) qs.set("code", _histFilterCode);
+    if (_histFilterDate) qs.set("trade_date", _histFilterDate);
+    if (_histFilterModel) qs.set("model_name", _histFilterModel);
+    window.open(`/api/forecast-history/export?${qs.toString()}`, "_blank");
   }
 
   async function buildFeatureStore() {
@@ -339,17 +409,140 @@ const trajectoryView = (() => {
       )
       .join("");
 
+    const scopeBtns = `
+      <button class="btn btn-sm ${_lbScope === "all" ? "btn-primary" : ""}" onclick="trajectoryView.setLeaderboardScope('all')">全部股票</button>
+      <button class="btn btn-sm ${_lbScope === "stock" ? "btn-primary" : ""}" onclick="trajectoryView.setLeaderboardScope('stock')">当前个股(${esc(_code || "--")})</button>
+    `;
+
+    // Historical frozen forecast review (§8)
+    const hd = _histData || {};
+    const hDates = hd.available_dates || [];
+    const hStocks = hd.available_stocks || [];
+    const hDaily = hd.daily || [];
+    const hRoll = hd.rolling || [];
+    const hTraj = hd.trajectory || [];
+
+    const histDailyRows = hDaily.slice(0, 40).map((r) => `<tr>
+      <td><b>${esc(r.code)}</b></td>
+      <td class="num">${esc(r.signal_date)}</td>
+      <td>${esc(r.horizon_label)}<div class="muted num" style="font-size:10.5px">${esc(r.target_date)} ${esc(r.target_time)}</div></td>
+      <td>${esc(r.model_label)}<div class="muted" style="font-size:10.5px">${esc(r.feature_mode)}</div></td>
+      <td class="num"><b>${r.pred_price != null ? Number(r.pred_price).toFixed(2) : "--"}</b><div class="muted" style="font-size:10.5px">80%: ${r.pred_low80 != null ? Number(r.pred_low80).toFixed(2) : "--"}~${r.pred_high80 != null ? Number(r.pred_high80).toFixed(2) : "--"}</div></td>
+      <td class="num">${r.actual_price != null ? Number(r.actual_price).toFixed(2) : "--"}</td>
+      <td class="num">${r.abs_error != null ? Number(r.abs_error).toFixed(3) : "--"}${r.rel_error_pct != null ? ` (${Number(r.rel_error_pct).toFixed(2)}%)` : ""}</td>
+      <td>${r.in_80 === 1 ? "✅命中" : r.in_80 === 0 ? "⚠️偏离" : "--"}</td>
+      <td class="num" style="font-size:11px">截止 ${esc(r.info_cutoff)}<br>冻结 ${esc(r.frozen_at || "--")}${r.verified_at ? `<br>核验 ${esc(r.verified_at)}` : ""}</td>
+      <td><span class="badge ${r.forward_eligible ? "badge-green" : "badge-gray"}">${r.forward_eligible ? "正式前向" : "排除"}</span><div style="font-size:11px;margin-top:2px">${esc(r.status_label)}</div></td>
+    </tr>`).join("");
+
+    const histRollRows = hRoll.slice(0, 30).map((r) => `<tr>
+      <td><b>${esc(r.code)}</b></td>
+      <td class="num">${esc(r.trade_date)}</td>
+      <td>${esc(r.model_label)}</td>
+      <td class="num">${esc(r.info_cutoff)} → ${esc(r.target_time)}</td>
+      <td class="num">${r.pred_price != null ? Number(r.pred_price).toFixed(2) : "--"}（${r.pred_low != null ? Number(r.pred_low).toFixed(2) : "--"}~${r.pred_high != null ? Number(r.pred_high).toFixed(2) : "--"}）</td>
+      <td class="num">${r.actual_price != null ? Number(r.actual_price).toFixed(2) : "--"}</td>
+      <td class="num">${r.abs_error != null ? Number(r.abs_error).toFixed(3) : "--"}${r.rel_error_pct != null ? ` (${Number(r.rel_error_pct).toFixed(2)}%)` : ""}</td>
+      <td><span class="badge ${r.forward_eligible ? "badge-green" : "badge-gray"}">${r.forward_eligible ? "正式" : "排除"}</span> ${esc(r.status_label)}</td>
+    </tr>`).join("");
+
+    const histTrajRows = hTraj.slice(0, 20).map((r) => `<tr>
+      <td><b>${esc(r.code)}</b></td>
+      <td class="num">${esc(r.trade_date)}</td>
+      <td><b>${esc(r.version)}</b></td>
+      <td class="num">${r.pred_price != null ? Number(r.pred_price).toFixed(2) : "--"}（${r.pred_low != null ? Number(r.pred_low).toFixed(2) : "--"}~${r.pred_high != null ? Number(r.pred_high).toFixed(2) : "--"}）</td>
+      <td class="num">${r.actual_price != null ? Number(r.actual_price).toFixed(2) : "--"}</td>
+      <td class="num">${r.abs_error != null ? Number(r.abs_error).toFixed(3) : "--"}${r.rel_error_pct != null ? ` (${Number(r.rel_error_pct).toFixed(2)}%)` : ""}</td>
+      <td class="num" style="font-size:11px">截止 ${esc(r.info_cutoff)}<br>冻结 ${esc(r.frozen_at)}</td>
+      <td><span class="badge ${r.forward_eligible ? "badge-green" : "badge-gray"}">${r.forward_eligible ? "正式" : "补算"}</span> ${esc(r.status_label)}</td>
+    </tr>`).join("");
+
     lbEl.innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <div><b>长期模型排行榜（按交易日分组防重叠虚增）</b> <span class="muted" style="font-size:12px">版本 ${esc(lb.model_version || "v1.9.4")}</span></div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">${winBtns}</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <div><b>1/3/5/15/30/60 分钟三模型长期排行榜（按交易日分组防重叠虚增）</b> <span class="muted" style="font-size:12px">维度：${_lbScope === "stock" ? "个股 " + esc(_code) : "全部股票"}</span></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">${scopeBtns}<span style="color:#cbd5e1">|</span>${winBtns}</div>
       </div>
-      <div class="muted" style="font-size:12px;margin-bottom:8px">${esc(lb.note || "")}</div>
+      <div class="muted" style="font-size:12px;margin-bottom:8px">${esc(lb.note || "")}（分钟参考带尚未完成实盘校准，不代表真实 80%/90% 覆盖概率。）</div>
       <div class="table-wrap" style="margin-bottom:14px">
         <table>
-          <thead><tr><th>周期</th><th>模型状态</th><th>样本(天数)</th><th>MAE / 基准MAE</th><th>Skill改善</th><th>区间命中率(宽度)</th><th>Interval Score</th><th>先触压/支统计</th></tr></thead>
+          <thead><tr><th>周期 · 分钟模型</th><th>模型状态</th><th>样本(天数)</th><th>MAE / 基准MAE</th><th>Skill改善</th><th>区间命中率(宽度)</th><th>Interval Score</th><th>先触压/支统计</th></tr></thead>
           <tbody>${lbRows || '<tr><td colspan="8" class="muted">暂无已核验短周期样本</td></tr>'}</tbody>
         </table>
+      </div>
+
+      <!-- §8 个股历史冻结预测复盘（严格只读，绝不事后重算） -->
+      <div id="historicalForecastReviewCard" style="border:1px solid #cbd5e1;border-radius:10px;padding:12px;background:#ffffff;margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+          <div>
+            <b>历史冻结预测复盘（严格只读 · 绝不事后重算）</b>
+            <span class="muted" style="font-size:11.5px;margin-left:6px">支持按日期 / 个股 / 模型查看 V0~V2、1~60分滚动及 T+1~T+3 四模型原始冻结记录</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-sm" onclick="trajectoryView.loadHistoryReview()">↻ 只读刷新</button>
+            <button type="button" class="btn btn-sm" onclick="trajectoryView.exportHistoryReview('md')">导出脱敏 Markdown</button>
+            <button type="button" class="btn btn-sm" onclick="trajectoryView.exportHistoryReview('csv')">导出脱敏 CSV</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;font-size:12px">
+          <label>股票
+            <select id="histReviewStock" onchange="trajectoryView.setHistoryFilter('code', this.value)">
+              <option value="" ${!_histFilterCode ? "selected" : ""}>全部有记录股票</option>
+              ${Array.from(new Set([_code, ...hStocks].filter(Boolean))).map((c) => `<option value="${esc(c)}" ${c === _histFilterCode ? "selected" : ""}>${esc(c)}</option>`).join("")}
+            </select>
+          </label>
+          <label>日期
+            <select id="histReviewDate" onchange="trajectoryView.setHistoryFilter('date', this.value)">
+              <option value="" ${!_histFilterDate ? "selected" : ""}>全部日期</option>
+              ${hDates.map((d) => `<option value="${esc(d)}" ${d === _histFilterDate ? "selected" : ""}>${esc(d)}</option>`).join("")}
+            </select>
+          </label>
+          <label>模型
+            <select id="histReviewModel" onchange="trajectoryView.setHistoryFilter('model', this.value)">
+              <option value="" ${!_histFilterModel ? "selected" : ""}>全部模型</option>
+              <option value="naive_persistence" ${_histFilterModel === "naive_persistence" ? "selected" : ""}>日线 · Naive Persistence</option>
+              <option value="ridge" ${_histFilterModel === "ridge" ? "selected" : ""}>日线 · Ridge</option>
+              <option value="gbr_l1" ${_histFilterModel === "gbr_l1" ? "selected" : ""}>日线 · GBR L1</option>
+              <option value="lightgbm_l1" ${_histFilterModel === "lightgbm_l1" ? "selected" : ""}>日线 · LightGBM L1</option>
+              <option value="ewma_log_return" ${_histFilterModel === "ewma_log_return" ? "selected" : ""}>分钟 · 现价基准＋EWMA</option>
+              <option value="momentum_reversion" ${_histFilterModel === "momentum_reversion" ? "selected" : ""}>分钟 · 动量与均值回归</option>
+              <option value="kalman_local_trend" ${_histFilterModel === "kalman_local_trend" ? "selected" : ""}>分钟 · 卡尔曼局部趋势</option>
+              <option value="V0" ${_histFilterModel === "V0" ? "selected" : ""}>盘前推演 V0</option>
+              <option value="V1" ${_histFilterModel === "V1" ? "selected" : ""}>竞价推演 V1</option>
+              <option value="V2" ${_histFilterModel === "V2" ? "selected" : ""}>午盘推演 V2</option>
+            </select>
+          </label>
+          <span class="muted">共匹配：日线四模型 <b>${hDaily.length}</b> 条 · 分钟滚动 <b>${hRoll.length}</b> 条 · V0~V2 <b>${hTraj.length}</b> 条</span>
+        </div>
+
+        <details open style="margin-bottom:8px">
+          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">① 未来 T+1开 / T+1收 / T+2收 / T+3收 四模型历史冻结与核验（${hDaily.length} 条）</summary>
+          <div class="table-wrap" style="margin-top:6px">
+            <table>
+              <thead><tr><th>股票</th><th>信号日</th><th>目标</th><th>模型</th><th>原预测(80%区间)</th><th>实际价</th><th>绝对/相对误差</th><th>区间命中</th><th>截止/冻结/核验时间</th><th>资格与状态</th></tr></thead>
+              <tbody>${histDailyRows || '<tr><td colspan="10" class="muted">当前筛选下无已冻结日线四模型记录（缺失记录如实显示缺失，绝不事后补算）</td></tr>'}</tbody>
+            </table>
+          </div>
+        </details>
+
+        <details style="margin-bottom:8px">
+          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">② 盘中 1/3/5/15/30/60 分钟历史冻结记录（${hRoll.length} 条）</summary>
+          <div class="table-wrap" style="margin-top:6px">
+            <table>
+              <thead><tr><th>股票</th><th>日期</th><th>周期·模型</th><th>截止→目标</th><th>原预测(参考带)</th><th>实际价</th><th>绝对/相对误差</th><th>资格与状态</th></tr></thead>
+              <tbody>${histRollRows || '<tr><td colspan="8" class="muted">当前筛选下无已冻结分钟滚动记录</td></tr>'}</tbody>
+            </table>
+          </div>
+        </details>
+
+        <details>
+          <summary style="cursor:pointer;font-weight:600;font-size:12.5px">③ 盘前 V0 / 竞价 V1 / 午盘 V2 历史冻结记录（${hTraj.length} 条）</summary>
+          <div class="table-wrap" style="margin-top:6px">
+            <table>
+              <thead><tr><th>股票</th><th>日期</th><th>版本</th><th>预计收盘(区间)</th><th>实际收盘</th><th>绝对/相对误差</th><th>截止/冻结时间</th><th>资格与状态</th></tr></thead>
+              <tbody>${histTrajRows || '<tr><td colspan="8" class="muted">当前筛选下无 V0/V1/V2 历史冻结记录</td></tr>'}</tbody>
+            </table>
+          </div>
+        </details>
       </div>
 
       <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:14px;margin-bottom:14px">
@@ -363,7 +556,7 @@ const trajectoryView = (() => {
           </div>
         </div>
         <div>
-          <div style="font-weight:700;font-size:13px;margin-bottom:6px">今日 1/3/5/15/30 分钟滚动核验明细（最新20条）</div>
+          <div style="font-weight:700;font-size:13px;margin-bottom:6px">今日 1/3/5/15/30/60 分钟滚动核验明细（最新20条）</div>
           <div class="table-wrap">
             <table>
               <thead><tr><th>周期</th><th>发出→目标</th><th>预测(区间)</th><th>实际价</th><th>误差</th><th>状态</th><th>障碍触及</th></tr></thead>
@@ -376,7 +569,7 @@ const trajectoryView = (() => {
       <div style="padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12px;margin-bottom:12px">
         <b>分钟数据库覆盖与采集队列</b>：全库已归档 ${ma.symbols ?? ma.stocks ?? 0} 股 / ${ma.trading_days ?? ma.trade_days ?? 0} 交易日 / ${ma.complete_bars || 0} 根完整 1m K线；
         当前股应采集窗口 <b>${esc(mdc.expected_window || "--")}</b> 完整率 <b>${mdc.expected_window_completeness_pct != null ? mdc.expected_window_completeness_pct + "%" : "未开始"}</b>（${mdc.expected_complete_bars ?? "--"}/${mdc.expected_bars ?? "--"} 根；全天常规 ${mdc.regular_complete_bars ?? "--"}/240 根，${mdc.full_day_completeness_pct ?? 0}%；额外时点 ${mdc.extra_complete_bars ?? 0} 根；未来排除 ${mdc.future_bars_excluded || 0} 根）。
-        ${qst.status_note ? `<br>采集队列：${esc(qst.status_note)}` : (qst.capacity ? `<br>采集队列：活跃 ${qst.active_count ?? (qst.active || []).length}/${qst.capacity} 只，排队 ${qst.queued_count ?? (qst.queued || []).length} 只` : "")}
+        ${qst.status_note ? `<br>采集队列：${esc(qst.status_note)}` : (qst.capacity ? `<br>采集队列：活跃 ${qst.active_count ?? (qst.active_codes || []).length}/${qst.capacity} 只，排队 ${qst.queued_count ?? (qst.queued_codes || []).length} 只` : "")}
         ${mdc.missing_reason ? `<br>说明：${esc(mdc.missing_reason)}` : ""}
       </div>
 
@@ -414,11 +607,12 @@ const trajectoryView = (() => {
 
     const horizonTabs = [
       ["day", "全天走势"],
+      ["1", "1分(实验)"],
+      ["3", "3分(实验)"],
       ["5", "5分(滚动)"],
       ["15", "15分(滚动)"],
       ["30", "30分(滚动)"],
-      ["1", "1分(实验)"],
-      ["3", "3分(实验)"],
+      ["60", "60分(滚动)"],
     ]
       .map(
         ([h, lbl]) =>
@@ -428,22 +622,29 @@ const trajectoryView = (() => {
 
     const dis = _busy ? "disabled" : "";
     const fsRunning = !!featureStats(_data.feature_store || {}).running;
-    const advancedOpen=el("trajectoryAdvanced")?.open || false;
+    const advancedOpen = el("trajectoryAdvanced")?.open || false;
     const actions = `
-      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px">
         ${verTabs}
         <span style="color:#cbd5e1">|</span>
         ${horizonTabs}
-        <label>分钟模型 <select id="rollingModelSelect" onchange="trajectoryView.selectRollingModel(this.value)">
+        <label title="此下拉框仅切换上方曲线与卡片显示的分钟模型视图，不是启用开关；三个分钟模型后台始终并行计算">查看分钟模型 <select id="rollingModelSelect" onchange="trajectoryView.selectRollingModel(this.value)">
           ${Object.entries(rollingLabels).map(([id, label]) => `<option value="${id}" ${id === _rollingModel ? "selected" : ""}>${esc(label)}</option>`).join("")}
         </select></label>
         <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;margin-left:4px;cursor:pointer">
           <input type="checkbox" ${_showCompareAll ? "checked" : ""} onchange="trajectoryView.toggleCompareAll(this.checked)" />
           <span>叠加对比 V0/V1/V2</span>
         </label>
-        <button class="btn btn-sm btn-primary" ${dis} onclick="trajectoryView.runRolling()">更新滚动预测</button>
+        <button class="btn btn-sm" ${dis} onclick="trajectoryView.refreshRollingReadonly()" title="仅读取已保存结果，不写入数据库">仅查看结果（只读刷新）</button>
+        <button class="btn btn-sm btn-primary" ${dis} onclick="trajectoryView.runRolling()" title="主动拉取已完成1m K线并生成/核验 1/3/5/15/30/60 分钟三模型预测">手动生成/核验（1~60分）</button>
       </div>
-      <details id="trajectoryAdvanced" ${advancedOpen?"open":""} style="margin-bottom:8px"><summary>模型管理与手动补算</summary>
+      <div class="muted" style="font-size:11.5px;margin-bottom:8px">
+        💡 分钟模型下拉菜单<b>仅用于切换当前查看的模型视图，并非启用开关</b>（三模型在盘中自动并行生成）：
+        <b>现价基准＋EWMA</b>（${esc(rollingDescs.ewma_log_return)}）｜
+        <b>动量与均值回归</b>（${esc(rollingDescs.momentum_reversion)}）｜
+        <b>卡尔曼局部趋势</b>（${esc(rollingDescs.kalman_local_trend)}）
+      </div>
+      <details id="trajectoryAdvanced" ${advancedOpen ? "open" : ""} style="margin-bottom:8px"><summary>模型管理与手动补算</summary>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
           <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V0',false)">生成 V0 盘前</button>
           <button class="btn btn-sm" ${dis} onclick="trajectoryView.generate('V1',false)">生成 V1 竞价</button>
@@ -465,15 +666,15 @@ const trajectoryView = (() => {
       noticeHtml = `<div style="margin-bottom:8px;padding:7px 10px;border-radius:7px;font-size:12px;${nStyle}">${esc(_notice)}</div>`;
     }
 
-    const dev = _activeHorizon==="day" ? (_data.deviation_by_version?.[_activeVer] || _data.deviation || {}) : {};
+    const dev = _activeHorizon === "day" ? (_data.deviation_by_version?.[_activeVer] || _data.deviation || {}) : {};
     const devCls = dev.severity === "high" ? "high" : dev.deviated ? "warn" : "";
     const devHtml = dev.summary
       ? `<div class="deviation-banner ${devCls}"><b>客观偏差分析</b>：${esc(dev.summary)}</div>`
       : "";
 
-    // Rolling horizon cards (1/3/5/15/30m)
+    // Rolling horizon cards (all 6 horizons: 1/3/5/15/30/60m!)
     const latestRoll = _data.rolling?.latest_by_family?.[_rollingModel] || {};
-    const rollCards = [5, 15, 30, 1, 3]
+    const rollCards = [1, 3, 5, 15, 30, 60]
       .map((h) => {
         const r = latestRoll[h] || latestRoll[String(h)];
         const isExp = h <= 3;
@@ -481,7 +682,7 @@ const trajectoryView = (() => {
         if (!r) {
           return `<div class="rolling-card ${actCls}" style="cursor:pointer" onclick="trajectoryView.selectHorizon('${h}')">
             <div><b>未来 ${h} 分钟</b> <span class="badge ${isExp ? "badge-yellow" : "badge-blue"}">${isExp ? "实验" : "滚动"}</span></div>
-            <div class="muted" style="margin-top:4px">${_data.market_session?.is_open===false?"非交易时段 · 今日无此周期预测记录":"等待真实已完成分钟数据"}</div>
+            <div class="muted" style="margin-top:4px">${_data.market_session?.is_open === false ? "休市时段 · 今日无此周期预测记录" : "等待真实已完成 1m 分钟数据"}</div>
           </div>`;
         }
         const pct = r.ref_price > 0 ? (((r.pred_price - r.ref_price) / r.ref_price) * 100).toFixed(2) : "0.00";
@@ -489,10 +690,56 @@ const trajectoryView = (() => {
           <div><b>未来 ${h} 分钟</b> <span class="badge ${isExp ? "badge-yellow" : "badge-blue"}">${isExp ? "实验研究" : "盘中滚动"}</span></div>
           <div class="num" style="margin-top:2px">中位 <b>${Number(r.pred_price).toFixed(2)}</b> (${pct}%)</div>
           <div class="num muted">未校准参考带 ${Number(r.pred_low).toFixed(2)} ~ ${Number(r.pred_high).toFixed(2)}</div>
-          <div class="muted" style="font-size:11px">${r.run_mode==="research"?"历史研究补算 · ":""}截止 ${esc(r.data_cutoff_time)} → 目标 ${esc(r.target_time)} · ${r.status==="verified"?"已核验":r.is_cross_session?"跨休市不混评":_data.market_session?.is_open===false?"休市 · 历史记录":"待核验"}</div>
+          <div class="muted" style="font-size:11px">${r.run_mode === "research" ? "历史研究补算 · " : ""}截止 ${esc(r.data_cutoff_time)} → 目标 ${esc(r.target_time)} · ${r.status === "verified" ? "已核验" : r.is_cross_session ? "跨休市不混评" : _data.market_session?.is_open === false ? "休市 · 历史记录" : "待核验"}</div>
         </div>`;
       })
       .join("");
+
+    // Strict same-cutoff 3-model comparison table across 1/3/5/15/30/60m (§6.5)
+    const scc = _data.rolling?.same_cutoff_comparison || {};
+    const cmpRows = [1, 3, 5, 15, 30, 60].map((h) => {
+      const slot = scc[String(h)] || {};
+      const mMap = slot.models || {};
+      const cell = (fam) => {
+        const it = mMap[fam];
+        if (!it || !it.available) return `<td class="muted">同截止暂无</td>`;
+        const pct = it.ref_price > 0 ? (((it.pred_price - it.ref_price) / it.ref_price) * 100).toFixed(2) : "0.00";
+        return `<td class="num"><b>${Number(it.pred_price).toFixed(2)}</b> (${pct}%)<div class="muted" style="font-size:10.5px">未校准 ${Number(it.pred_low).toFixed(2)}~${Number(it.pred_high).toFixed(2)}${it.actual_price != null ? ` · 实${Number(it.actual_price).toFixed(2)}` : ""}</div></td>`;
+      };
+      return `<tr>
+        <td><b>${h}分钟</b></td>
+        <td class="num">${slot.data_cutoff_time ? `${esc(slot.data_cutoff_time)} → ${esc(slot.target_time)}` : '<span class="muted">--</span>'}</td>
+        ${cell("ewma_log_return")}
+        ${cell("momentum_reversion")}
+        ${cell("kalman_local_trend")}
+      </tr>`;
+    }).join("");
+
+    const sameCutoffHtml = `
+      <div id="rolling3ModelCompareBox" style="margin-top:10px;border:1px solid #e2e8f0;border-radius:8px;padding:10px;background:#ffffff">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:6px">
+          <b style="font-size:12.5px">三分钟模型同一截止时刻对照表（1/3/5/15/30/60 分钟）</b>
+          <span class="badge badge-gray">严格对齐相同(股票, 截止时间, 目标时刻) · 绝不将不同时点混比</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>周期</th>
+                <th>同一截止 → 目标</th>
+                <th>现价基准＋EWMA</th>
+                <th>动量与均值回归</th>
+                <th>卡尔曼局部趋势</th>
+              </tr>
+            </thead>
+            <tbody>${cmpRows}</tbody>
+          </table>
+        </div>
+        <div class="muted" style="font-size:11px;margin-top:5px">
+          ⚠️ ${esc(_data.rolling?.band_notice || "现有分钟预测区间尚未完成实盘校准，仅作未校准参考带，绝不冒充真实 80% 或 90% 覆盖概率；跨午休、跨收盘、过期及演示数据已严格排除正式评分。")}
+        </div>
+      </div>
+    `;
 
     const fs = featureStats(_data.feature_store || {});
     const fsProgress = fs.running
@@ -506,7 +753,7 @@ const trajectoryView = (() => {
       const credMap = { high: "高可信", medium: "中可信", low: "低可信", insufficient: "样本不足" };
       const credLabel =
         typeof sim.credibility === "string"
-          ? credMap[sim.credibility] || (sim.credibility==="research_ok"?"研究参考（非交易概率）":"可信度待核")
+          ? credMap[sim.credibility] || (sim.credibility === "research_ok" ? "研究参考（非交易概率）" : "可信度待核")
           : (sim.credibility && sim.credibility.label) || "研究参考";
       const scObj = v.scenarios || {};
       const branchesList = Array.isArray(scObj)
@@ -554,9 +801,10 @@ const trajectoryView = (() => {
         <canvas id="forecastCanvas" style="display:block;width:100%;height:290px"></canvas>
       </div>
       <div class="rolling-cards-grid">${rollCards}</div>
+      ${sameCutoffHtml}
       ${dailyDetailHtml}
       <div class="muted" style="font-size:11.5px;margin-top:8px">
-        ⚠️ 声明：实线为真实行情，虚线为历史相似统计或 EWMA 波动研究参考路径，并非保证走势或交易指令；新仓 T+1 锁定，硬止损绝不因模型预测反弹而放宽。
+        ⚠️ 声明：实线为真实行情，虚线为历史相似统计或本地三模型波动研究参考路径，休市时段不会生成新的盘中实时预测；免费分钟采集存在队列容量上限，不消耗 AI API Token；新仓 T+1 锁定，硬止损绝不因模型预测反弹而放宽。
       </div>
     `;
 
@@ -568,6 +816,7 @@ const trajectoryView = (() => {
     load,
     generate,
     runRolling,
+    refreshRollingReadonly,
     buildFeatureStore,
     exportMd,
     selectVer,
@@ -575,6 +824,10 @@ const trajectoryView = (() => {
     selectRollingModel,
     toggleCompareAll,
     setLeaderboardWindow,
+    setLeaderboardScope,
+    loadHistoryReview,
+    setHistoryFilter,
+    exportHistoryReview,
     redraw: _drawForecastCanvas,
   };
 })();

@@ -622,23 +622,145 @@ def get_stock_rolling_summary(code: str, trade_date: str) -> dict:
                 (code, trade_date),
             ).fetchall()
         ]
+    return _build_stock_rolling_summary(code, trade_date, rows)
+
+
+def _build_stock_rolling_summary(code: str, trade_date: str, rows: list[dict]) -> dict:
     latest_by_h: dict[int, dict] = {}
-    latest_by_family = {}
-    for r in sorted(rows, key=lambda x: x["run_mode"] != "live"):
+    latest_by_family: dict[str, dict[int, dict]] = {}
+    # Group rows by (horizon_min, data_cutoff_time, target_time) for strict same-cutoff 3-model comparison!
+    by_h_cutoff: dict[int, dict[tuple[str, str], dict[str, dict]]] = {}
+    for r in sorted(rows, key=lambda x: (x.get("run_mode") != "live", str(x.get("data_cutoff_time") or "")), reverse=False):
         h = int(r["horizon_min"])
-        by_horizon = latest_by_family.setdefault(r["model_family"], {})
-        by_horizon.setdefault(h, r)
-        if r["model_family"] == "ewma_log_return":
-            latest_by_h.setdefault(h, r)
+        fam = str(r.get("model_family") or r.get("model_name") or "ewma_log_return")
+        by_horizon = latest_by_family.setdefault(fam, {})
+        if h not in by_horizon or str(r.get("data_cutoff_time") or "") > str(by_horizon[h].get("data_cutoff_time") or ""):
+            by_horizon[h] = r
+        if fam == "ewma_log_return":
+            if h not in latest_by_h or str(r.get("data_cutoff_time") or "") > str(latest_by_h[h].get("data_cutoff_time") or ""):
+                latest_by_h[h] = r
+        ckey = (str(r.get("data_cutoff_time") or ""), str(r.get("target_time") or ""))
+        bucket = by_h_cutoff.setdefault(h, {}).setdefault(ckey, {})
+        if fam not in bucket or (bucket[fam].get("run_mode") != "live" and r.get("run_mode") == "live"):
+            bucket[fam] = r
+
+    # Build strict same-cutoff comparison per horizon (1/3/5/15/30/60m)
+    same_cutoff_comparison: dict[str, dict] = {}
+    for h in HORIZONS_EXTENDED:
+        cand_map = by_h_cutoff.get(h) or {}
+        if not cand_map:
+            same_cutoff_comparison[str(h)] = {
+                "horizon_min": h,
+                "data_cutoff_time": "",
+                "target_time": "",
+                "aligned_models_count": 0,
+                "models": {
+                    fam: {
+                        "model_family": fam,
+                        "label": rolling_models.LABELS.get(fam, fam),
+                        "description": rolling_models.DESCRIPTIONS.get(fam, ""),
+                        "available": False,
+                    }
+                    for fam in rolling_models.MODEL_ORDER
+                },
+            }
+            continue
+        # Pick the latest cutoff that has live predictions (preferring latest cutoff time, then most models aligned)
+        best_ckey = max(
+            cand_map.keys(),
+            key=lambda ck: (
+                any(m.get("run_mode") == "live" for m in cand_map[ck].values()),
+                ck[0],
+                len(cand_map[ck]),
+            ),
+        )
+        m_bucket = cand_map[best_ckey]
+        m_out = {}
+        for fam in rolling_models.MODEL_ORDER:
+            rec = m_bucket.get(fam)
+            if rec:
+                m_out[fam] = {
+                    "model_family": fam,
+                    "label": rolling_models.LABELS.get(fam, fam),
+                    "description": rolling_models.DESCRIPTIONS.get(fam, ""),
+                    "available": True,
+                    "pred_id": rec.get("pred_id"),
+                    "issued_at": rec.get("issued_at"),
+                    "data_cutoff_time": rec.get("data_cutoff_time"),
+                    "target_time": rec.get("target_time"),
+                    "ref_price": rec.get("ref_price"),
+                    "pred_price": rec.get("pred_price"),
+                    "pred_low": rec.get("pred_low"),
+                    "pred_high": rec.get("pred_high"),
+                    "pred_return": rec.get("pred_return"),
+                    "direction": rec.get("direction"),
+                    "status": rec.get("status"),
+                    "actual_price": rec.get("actual_price"),
+                    "abs_error": rec.get("abs_error"),
+                    "in_band": rec.get("in_band"),
+                    "run_mode": rec.get("run_mode"),
+                }
+            else:
+                m_out[fam] = {
+                    "model_family": fam,
+                    "label": rolling_models.LABELS.get(fam, fam),
+                    "description": rolling_models.DESCRIPTIONS.get(fam, ""),
+                    "available": False,
+                }
+        same_cutoff_comparison[str(h)] = {
+            "horizon_min": h,
+            "data_cutoff_time": best_ckey[0],
+            "target_time": best_ckey[1],
+            "aligned_models_count": sum(1 for v in m_out.values() if v.get("available")),
+            "models": m_out,
+        }
+
     return {
         "code": code,
         "trade_date": trade_date,
+        "horizons": list(HORIZONS_EXTENDED),
+        "model_meta": [
+            {
+                "family": fam,
+                "label": rolling_models.LABELS.get(fam, fam),
+                "description": rolling_models.DESCRIPTIONS.get(fam, ""),
+            }
+            for fam in rolling_models.MODEL_ORDER
+        ],
+        "band_notice": "分钟预测参考带尚未完成实盘校准，仅作未校准研究波动参考，不代表真实 80%/90% 覆盖概率。",
         "latest_by_horizon": latest_by_h,
         "latest_by_family": latest_by_family,
-        "history": rows[:120],
+        "same_cutoff_comparison": same_cutoff_comparison,
+        "history": rows[:150],
         "verified_count": sum(1 for r in rows if r["status"] == "verified"),
         "pending_count": sum(1 for r in rows if r["status"] == "pending"),
     }
+
+
+def get_stock_rolling_summary_readonly(code: str, trade_date: str) -> dict:
+    """v1.10.4.6: Strictly read-only (?mode=ro) version of get_stock_rolling_summary (ZERO SQLite writes)."""
+    import sqlite3
+    from pathlib import Path
+    code = db.valid_code(code)
+    p = Path(str(db.DB_PATH))
+    if not p.is_file():
+        return _build_stock_rolling_summary(code, trade_date, [])
+    conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+    conn.row_factory = sqlite3.Row
+    try:
+        has_rp = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rolling_predictions'").fetchone())
+        if not has_rp:
+            return _build_stock_rolling_summary(code, trade_date, [])
+        has_ra = bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rolling_prediction_audit'").fetchone())
+        sql = (
+            "SELECT * FROM rolling_predictions WHERE code=? AND trade_date=? "
+            + ("AND NOT EXISTS (SELECT 1 FROM rolling_prediction_audit a WHERE a.pred_id=rolling_predictions.pred_id) " if has_ra else "")
+            + "ORDER BY data_cutoff_time DESC, horizon_min ASC, (model_family != 'ewma_log_return'), (run_mode != 'live')"
+        )
+        rows = [dict(r) for r in conn.execute(sql, (code, trade_date)).fetchall()]
+    finally:
+        conn.close()
+    return _build_stock_rolling_summary(code, trade_date, rows)
 
 
 _BOARD_LOCK = threading.Lock()
@@ -727,12 +849,12 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
         groups.setdefault(key, []).append(record)
     entries = []
     keys = sorted(groups, key=lambda x: (x[1] != "ewma_log_return", x))
-    present_h = {k[0] for k in groups}
-    iter_horizons = HORIZONS_EXTENDED if (60 in present_h) else HORIZONS_ALL
+    iter_horizons = HORIZONS_EXTENDED
     for h in iter_horizons:
-        if not any(item[0] == h and item[1] == "ewma_log_return" for item in keys):
-            keys.append((h, "ewma_log_return", ROLLING_MODEL_VERSION, ""))
-    keys.sort(key=lambda x: (x[1] != "ewma_log_return", x))
+        for fam in rolling_models.MODEL_ORDER:
+            if not any(item[0] == h and item[1] == fam for item in keys):
+                keys.append((h, fam, ROLLING_MODEL_VERSION, ""))
+    keys.sort(key=lambda x: (x[0], rolling_models.MODEL_ORDER.index(x[1]) if x[1] in rolling_models.MODEL_ORDER else 99, x[2], x[3]))
     for h, family, version, fingerprint in keys:
         tier = "experimental_micro" if h in HORIZONS_EXPERIMENTAL else "intraday_rolling"
         mname = f"{family}_{h}m"

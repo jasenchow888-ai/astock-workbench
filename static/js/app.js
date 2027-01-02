@@ -1205,19 +1205,21 @@ async function switchChartPeriod(period) {
 }
 
 window.switchChartBottomTab = function (tab) {
-  const valid = ["forecast", "coach", "verify"].includes(tab) ? tab : "forecast";
+  const valid = ["forecast", "daily4", "coach", "verify"].includes(tab) ? tab : "forecast";
   window._chartBottomTab = valid;
   try { localStorage.setItem("chartBottomTab", valid); } catch (_) {}
   document.querySelectorAll("#chartBottomDock .dock-tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.dockTab === valid);
   });
-  const map = { forecast: "dockPaneForecast", coach: "dockPaneCoach", verify: "dockPaneVerify" };
+  const map = { forecast: "dockPaneForecast", daily4: "dockPaneDaily4", coach: "dockPaneCoach", verify: "dockPaneVerify" };
   Object.entries(map).forEach(([k, id]) => {
     const p = $(id);
     if (p) p.classList.toggle("active", k === valid);
   });
   if (valid === "forecast" && window.trajectoryView && typeof trajectoryView.redraw === "function") {
     setTimeout(() => trajectoryView.redraw(), 30);
+  } else if (valid === "daily4" && window.dailyForecastView && typeof dailyForecastView.drawChart === "function") {
+    setTimeout(() => dailyForecastView.drawChart(), 30);
   }
 };
 
@@ -1246,6 +1248,7 @@ window.openStockChart = async function (code, forceResetPlan = false, tradeId = 
     state.currentDetail = detail;
     chartCoach.refresh(detail.code,chartGeneration);
     if (window.trajectoryView) trajectoryView.load(detail.code);
+    if (window.dailyForecastView) dailyForecastView.load(detail.code);
 
     $("cStockName").textContent = detail.name;
     $("cStockCode").textContent = detail.code;
@@ -1545,12 +1548,50 @@ async function loadTradeReplay() {
   const request = ++replayRequest;
   const acct = state.journalAccountType || "real";
   const summary = $("tradeReplaySummary"), body = $("tradeReplayBody");
+  const kpiBox = $("tradeReplayKpis"), evBox = $("tradeReplayEvidenceBanner");
   summary.textContent = "正在读取当前账本及本地分钟归档…";
   body.replaceChildren();
+  if (kpiBox) { kpiBox.style.display = "none"; kpiBox.innerHTML = ""; }
+  if (evBox) { evBox.style.display = "none"; evBox.innerHTML = ""; }
   try {
     const data = await api("/api/portfolio/trade-replay?account_type=" + acct);
     if (request !== replayRequest || acct !== (state.journalAccountType || "real")) return;
     const ps = data.personal_summary || {};
+    const rows = Array.isArray(data.rows) ? data.rows : [];
+
+    // Compute exact realized KPIs from actual FIFO fills (gross, net, fee drag, win rate, realized R:R)
+    const realizedNets = rows.map((r) => Number(r.realized_net)).filter(Number.isFinite);
+    const grossSum = rows.reduce((acc, r) => acc + (Number.isFinite(Number(r.realized_gross)) ? Number(r.realized_gross) : (Number.isFinite(Number(r.realized_net)) ? Number(r.realized_net) + Number(r.total_fee || 0) : 0)), 0);
+    const netSum = realizedNets.reduce((a, b) => a + b, 0);
+    const feeSum = rows.reduce((acc, r) => acc + (Number.isFinite(Number(r.total_fee)) ? Number(r.total_fee) : 0), 0);
+    const wins = realizedNets.filter((x) => x > 0);
+    const losses = realizedNets.filter((x) => x < 0);
+    const winRate = realizedNets.length ? (wins.length / realizedNets.length) * 100 : null;
+    const avgWin = wins.length ? wins.reduce((a, b) => a + b, 0) / wins.length : null;
+    const avgLoss = losses.length ? Math.abs(losses.reduce((a, b) => a + b, 0) / losses.length) : null;
+    const realizedRR = (avgWin != null && avgLoss != null && avgLoss > 1e-6) ? (avgWin / avgLoss) : null;
+    const feeDragPct = ps.fee_to_gross_profit_pct != null ? `${ps.fee_to_gross_profit_pct}%` : (grossSum > 0 ? `${((feeSum / grossSum) * 100).toFixed(1)}%` : "—");
+
+    if (kpiBox) {
+      const kpiCard = (lbl, val, sub = "") => `<div style="border:1px solid #e2e8f0;border-radius:8px;padding:7px 9px;background:#ffffff"><div class="muted" style="font-size:11px">${lbl}</div><div class="num" style="font-size:14px;font-weight:700;margin-top:2px">${val}</div>${sub ? `<div class="muted" style="font-size:10.5px;margin-top:1px">${sub}</div>` : ""}</div>`;
+      kpiBox.innerHTML = [
+        kpiCard("已平仓 FIFO 分配", `${data.allocation_count} 笔`, `完整三日 ${data.complete_count} / 待核 ${data.incomplete_count}`),
+        kpiCard("真实胜率 / 盈亏比", `${winRate != null ? winRate.toFixed(1) + "%" : "—"} / ${realizedRR != null ? realizedRR.toFixed(2) : "—"}`, `盈 ${wins.length} 笔 / 亏 ${losses.length} 笔`),
+        kpiCard("毛盈利 / 净盈利", `${grossSum.toFixed(2)} / ${netSum.toFixed(2)} 元`, `手续费 ${feeSum.toFixed(2)} 元（占毛利 ${feeDragPct}）`),
+        kpiCard("早卖避跌 vs 卖出后反弹", `${ps.early_sell_avoided_drop_count ?? 0} 避跌 / ${ps.early_sell_missed_opportunity_count ?? 0} 错失`, `过早卖出 ${ps.premature_exit_count ?? 0} 笔`),
+        kpiCard("原冻结硬止损执行", `触发 ${ps.frozen_stop_triggered_count ?? 0} 笔`, ps.rule_comparison_net_sum?.stop_or_breakeven_limit_t3 != null ? `反事实规则 ${Number(ps.rule_comparison_net_sum.stop_or_breakeven_limit_t3).toFixed(2)} 元` : "需完整分钟数据"),
+      ].join("");
+      kpiBox.style.display = "grid";
+    }
+
+    if (evBox) {
+      const smallSampleWarn = (data.complete_count || 0) < 20
+        ? `<span style="color:#b45309;font-weight:600"> ⚠️ 小样本提示：当前完整可复盘样本仅 ${data.complete_count || 0} 笔（不足 20 笔），个人复盘仅作行为反思参考，不可当作已验证稳定策略优势。</span><br>`
+        : "";
+      evBox.innerHTML = `${smallSampleWarn}<b>四类证据严格分离</b>：① <b>真实成交结果</b>（毛/净盈亏、实际费用与已冻结硬止损）；② <b>反事实规则研究</b>（保本/止损、利润保护及补仓前后费用/亏损/尾部风险对照，含 T+1 与跌停限制）；③ <b>日线触价统计</b>（仅表示行情到价，不等于必然成交）；④ <b>真实分钟先触顺序</b>（缺少完整 1 分钟数据时如实标为缺失，绝不伪造买入日浮盈亏或先触顺序）。`;
+      evBox.style.display = "block";
+    }
+
     const feePctTxt = ps.fee_to_gross_profit_pct != null ? ` · 手续费/毛利 ${ps.fee_to_gross_profit_pct}%` : "";
     const earlyTxt = ps.status === "ok"
       ? ` · 早卖避跌 ${ps.early_sell_avoided_drop_count ?? 0} / 错失 ${ps.early_sell_missed_opportunity_count ?? 0} · 触发冻结止损 ${ps.frozen_stop_triggered_count ?? 0} 笔`
@@ -1559,38 +1600,43 @@ async function loadTradeReplay() {
       ? ` 【个人交易规律(自${ps.since_date || "2026-12-15"})】完整 ${ps.complete_allocations} 笔 · 实际净盈亏 ${Number(ps.actual_realized_net_sum).toFixed(2)} 元 · 胜率 ${(ps.actual_win_rate * 100).toFixed(1)}%${feePctTxt} · 过早卖出 ${ps.premature_exit_count} 笔${earlyTxt} · 因果保本/止损规则 ${Number(ps.rule_comparison_net_sum?.stop_or_breakeven_limit_t3 || 0).toFixed(2)} 元 · 建议：${(ps.improvement_directions || []).join(" ")}`
       : (ps.note ? ` 【个人复盘】${ps.note}` : "");
     summary.textContent = `FIFO 分配 ${data.allocation_count} 条，完整三日 ${data.complete_count} 条（${data.distinct_buys} 次买入 / ${data.independent_buy_dates} 个买入日），完整样本触价 ${data.touch_count} 条；待核 ${data.incomplete_count} 条。${diagTxt} ${data.note}`;
-    const px = v => Number.isFinite(v) ? v.toFixed(2) : "—";
-    const dayCell = d => {
-      if (d?.status !== "complete") return "数据待核";
+    const px = (v) => (Number.isFinite(v) ? v.toFixed(2) : "—");
+    const dayCell = (d) => {
+      if (d?.status !== "complete") return "分钟数据缺失（未伪造）";
       const gp = d.gap_vs_prev_close_pct != null ? `${d.gap_vs_prev_close_pct >= 0 ? "+" : ""}${d.gap_vs_prev_close_pct.toFixed(2)}%` : "未知";
       const gb = d.gap_vs_breakeven_pct != null ? `${d.gap_vs_breakeven_pct >= 0 ? "+" : ""}${d.gap_vs_breakeven_pct.toFixed(2)}%` : "未知";
       const ld = d.limit_down_locked_bars > 0 ? `<br><span style="color:#dc2626">跌停锁仓 ${d.limit_down_locked_bars}m</span>` : "";
       return esc(d.day) + `<br>开vs昨收 ${gp} / vs保本 ${gb}<br>高 ` + px(d.high) + " (" + esc(d.high_time) + ") / 低 " + px(d.low) + "<br>" +
         (d.touch ? "触价 " + esc(d.first_touch_time) : "未触及") + "<br>高点净益估算 " + px(d.high_net_estimate) + " / 低点 " + px(d.low_net_estimate) + ld;
     };
-    const bLbl = { hit_breakeven_first: "先触保本", hit_stop_first: "先触硬止损", both_same_bar_unknown: "同根未知", neither: "均未触及", data_insufficient: "待核" };
-    const simCell = r => {
+    const bLbl = { hit_breakeven_first: "先触保本", hit_stop_first: "先触硬止损", both_same_bar_unknown: "同根未知", neither: "均未触及", data_insufficient: "分钟缺失" };
+    const simCell = (r) => {
       const s = r.rule_simulations || {};
       const lines = [];
       const bd = r.buy_day_intraday || {};
       if (bd.status === "complete") {
         lines.push(`买入日浮盈 ${bd.max_float_gain_pct >= 0 ? "+" : ""}${Number(bd.max_float_gain_pct).toFixed(2)}% / 浮亏 ${Number(bd.max_float_loss_pct).toFixed(2)}%`);
       } else {
-        lines.push(`买入日分钟缺失（未伪造）`);
+        lines.push(`买入日分钟缺失（未伪造浮盈亏）`);
       }
-      if (r.hard_stop_assumed) lines.push(`<span style="color:#b45309">⚠ 原保护价缺失(按现行假设 ${px(r.hard_stop_ref)})</span>`);
-      else if (r.hard_stop_ref) lines.push(`冻结止损 ${px(r.hard_stop_ref)}${r.frozen_stop_triggered ? " [已触发]" : ""}`);
       if (r.mfe_pct != null && r.mae_pct != null) lines.push(`MFE ${r.mfe_pct >= 0 ? "+" : ""}${r.mfe_pct.toFixed(2)}% / MAE ${r.mae_pct.toFixed(2)}%`);
-      if (r.first_barrier_outcome && r.first_barrier_outcome !== "data_insufficient") lines.push(`先碰：${bLbl[r.first_barrier_outcome] || r.first_barrier_outcome}`);
-      if (s.hold_t1_close && s.hold_t1_close.net_pnl != null) lines.push(`T+1收：${px(s.hold_t1_close.net_pnl)}元${s.hold_t1_close.limit_down_blocked ? "(跌停未成)" : ""}`);
+      if (r.first_barrier_outcome && r.first_barrier_outcome !== "data_insufficient") lines.push(`分钟先碰：${bLbl[r.first_barrier_outcome] || r.first_barrier_outcome}`);
+      else lines.push(`分钟先碰：无完整分钟数据（未伪造）`);
+      if (s.hold_t1_close && s.hold_t1_close.net_pnl != null) lines.push(`[反事实]T+1收：${px(s.hold_t1_close.net_pnl)}元${s.hold_t1_close.limit_down_blocked ? "(跌停未成)" : ""}`);
       if (s.stop_or_breakeven_limit_t3 && s.stop_or_breakeven_limit_t3.net_pnl != null) {
         const stTag = s.stop_or_breakeven_limit_t3.exit_status === "unfillable_limit_down" ? " [跌停未成]" : (s.stop_or_breakeven_limit_t3.gap_through_stop ? " [跳空破止损]" : "");
-        lines.push(`保本/止损：${px(s.stop_or_breakeven_limit_t3.net_pnl)}元${stTag}`);
+        lines.push(`[反事实]保本/止损：${px(s.stop_or_breakeven_limit_t3.net_pnl)}元${stTag}`);
       }
-      if (s.causal_profit_protection_t3 && s.causal_profit_protection_t3.net_pnl != null) lines.push(`利润保护：${px(s.causal_profit_protection_t3.net_pnl)}元`);
+      if (s.causal_profit_protection_t3 && s.causal_profit_protection_t3.net_pnl != null) lines.push(`[反事实]利润保护：${px(s.causal_profit_protection_t3.net_pnl)}元`);
       return lines.join("<br>");
     };
-    body.innerHTML = data.rows.map(r => `<tr><td>${esc(r.code)}<br>${r.shares} 股</td><td>${esc(r.buy_date)} @ ${px(r.buy_price)}<br>${esc(r.sell_date)} @ ${px(r.sell_price)}</td><td>${px(r.realized_net)} 元</td><td>${px(r.breakeven_estimate)}</td>${r.status === "ledger_review_required" ? '<td colspan="3">成交或公司行动待核</td>' : [0,1,2].map(i => "<td>" + dayCell(r.days[i]) + "</td>").join("")}<td>当日：${esc(r.same_day_after_sell_status === "verified" ? (r.same_day_after_sell_touch || "未观察到") : "待核")}<br>后续：${esc(r.after_sell_touch || (r.status === "complete" ? "未观察到" : "待核"))}${simCell(r) ? "<br><span class='muted' style='font-size:11px'>" + simCell(r) + "</span>" : ""}</td></tr>`).join("");
+    body.innerHTML = rows.map((r) => {
+      const feeStr = Number.isFinite(Number(r.total_fee)) ? `费 ${px(Number(r.total_fee))}` : "";
+      const stopTxt = r.hard_stop_assumed
+        ? `<br><span style="color:#b45309;font-size:11px">⚠ 原保护缺失(假设 ${px(r.hard_stop_ref)})</span>`
+        : (r.hard_stop_ref ? `<br><span class="muted" style="font-size:11px">冻结硬止损 ${px(r.hard_stop_ref)}${r.frozen_stop_triggered ? " [已触发]" : ""}</span>` : "");
+      return `<tr><td>${esc(r.code)}<br>${r.shares} 股</td><td>${esc(r.buy_date)} @ ${px(r.buy_price)}<br>${esc(r.sell_date)} @ ${px(r.sell_price)}</td><td class="num">净 ${px(r.realized_net)} 元${feeStr ? `<br><span class="muted" style="font-size:11px">${feeStr}</span>` : ""}</td><td class="num">${px(r.breakeven_estimate)}${stopTxt}</td>${r.status === "ledger_review_required" ? '<td colspan="3">成交或公司行动待核</td>' : [0, 1, 2].map((i) => "<td>" + dayCell(r.days[i]) + "</td>").join("")}<td>当日：${esc(r.same_day_after_sell_status === "verified" ? (r.same_day_after_sell_touch || "未观察到") : "待核")}<br>后续：${esc(r.after_sell_touch || (r.status === "complete" ? "未观察到" : "待核"))}${simCell(r) ? "<br><span class='muted' style='font-size:11px'>" + simCell(r) + "</span>" : ""}</td></tr>`;
+    }).join("");
   } catch (error) {
     if (request === replayRequest) summary.textContent = "读取失败：" + (error.message || "请核对本地数据");
   }
@@ -1599,6 +1645,8 @@ async function loadTradeReplay() {
 function switchJournalLedger(acctType) {
   ++replayRequest;
   $("tradeReplayBody").replaceChildren();
+  if ($("tradeReplayKpis")) $("tradeReplayKpis").style.display = "none";
+  if ($("tradeReplayEvidenceBanner")) $("tradeReplayEvidenceBanner").style.display = "none";
   $("tradeReplaySummary").textContent = "已切换账本，点击计算本地复盘。";
   state.journalAccountType = acctType === "paper" ? "paper" : "real";
   const isPaper = state.journalAccountType === "paper";
@@ -2801,18 +2849,9 @@ function bindEvents() {
           : `<span class="muted">未知（${esc(f3.reason || "样本不足")}）</span>`;
         const trs = d.today_remaining_session || {};
         const tmp = d.trained_model_parallel || {};
-        let mLines = "";
-        if (tmp.ok && tmp.horizons) {
-          const t3h = tmp.horizons["T+3_close"] || {};
-          const t3m = t3h.models || {};
-          const items = Object.values(t3m).map(m => `${esc(m.model_name)}: ${f(m.pred_price)}(${m.pred_chg_pct >= 0 ? "+" : ""}${m.pred_chg_pct}%, 80% ${f(m.low80)}~${f(m.high80)} · ${esc(m.band_method || "fixed")}${m.record_class && m.record_class !== "official_forward" ? "·" + esc(m.record_class) : ""}${m.frozen_from_db ? "·已冻结" : ""})`).join(" ｜ ");
-          const unavail = Object.entries(tmp.per_model_status || {}).filter(([, v]) => !v.active).map(([k, v]) => `${k}未激活(${v.reason})`).join("；");
-          const degNote = tmp.degradation_note ? `<br><span class="muted">特征降级说明：${esc(tmp.degradation_note)}</span>` : "";
-          const unavailNote = unavail ? `<br><span class="muted" style="color:#b45309">模型状态：${esc(unavail)}</span>` : "";
-          if (items) mLines = `<br><b>在线并行日线收盘模型（${esc(tmp.bundle_version || "v1.10.4.1")} · 信息截止 ${esc(tmp.info_cutoff || "--")} → T+3收盘 ${esc(t3h.target_date || "--")} · 口径 ${esc(tmp.feature_mode || "--")}）</b>：<br>${items}${degNote}${unavailNote}<br><span class="muted">${esc(tmp.intraday_model_scope_note || "")}</span>`;
-        } else if (tmp.reason) {
-          mLines = `<br><span class="muted" style="color:#b45309">在线并行日线模型未激活：${esc(tmp.reason)}</span>`;
-        }
+        const mLines = window.dailyForecastView
+          ? dailyForecastView.renderCompactHoldingGrid(tmp)
+          : (tmp.reason ? `<br><span class="muted" style="color:#b45309">在线并行日线模型未激活：${esc(tmp.reason)}</span>` : "");
         const staleWarn = d.quote && d.quote.fresh === false ? `<span style="color:#b91c1c;font-weight:600"> ⚠️ 实时报价已过期或非交易时段（${esc(d.quote.source_time || "未知")}）</span>` : "";
         const trendColor = st.trend_status === "improving" ? "#15803d" : (st.trend_status === "weakening" ? "#b91c1c" : "#475569");
         out.innerHTML = `<div style="border:1px solid var(--border);border-radius:8px;padding:8px;background:#fafcff;font-size:12px;line-height:1.5">

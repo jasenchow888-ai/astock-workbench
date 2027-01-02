@@ -176,7 +176,16 @@ def _on_startup():
     print("[启动进度] 2/3 数据库与账本已就绪，正在开放本地端口...", flush=True)
     threading.Thread(target=review.worker, daemon=True, name="daily-review").start()
     net.observe(lambda reason, group: operations.event(group, reason))
-    operations.event("app", "START")
+    net.observe_detail(lambda reason, group, detail=None: operations.event(group, reason, detail=detail))
+    try:
+        from backend import model_inference as _mi_boot
+        _rt = _mi_boot.get_runtime_environment_summary()
+        operations.event("app", "START", detail={
+            "category": "START",
+            "summary": f"Python {_rt['python_version']} | {_rt['quant_env_status']} | 激活模型 {_rt['models_active_count']}/{_rt['models_total_count']}",
+        })
+    except Exception:
+        operations.event("app", "START")
     threading.Thread(target=_publish_loop, daemon=True, name="status-publisher").start()
     try:
         record_lifecycle_event("startup", detail=f"AStockWorkbench v{app.version} started")
@@ -337,11 +346,101 @@ def api_forecast_status():
     }
 
 
+@app.get("/api/operations/forecast-dashboard")
+def api_operations_forecast_dashboard():
+    """v1.10.4.6 P1 (§7): Strictly read-only background forecast runtime dashboard & 2027 forward milestones."""
+    from backend import forecast_scheduler
+    return forecast_scheduler.get_forecast_dashboard()
+
+
 def _clean_code6(code: str) -> str:
     c6 = "".join(ch for ch in str(code or "") if ch.isdigit())[-6:]
     if len(c6) != 6:
         raise HTTPException(status_code=400, detail=f"无效股票代码: {code}")
     return c6
+
+
+@app.get("/api/models/daily-forecast/{code}")
+def api_models_daily_forecast_readonly(
+    code: str,
+    include_preview: bool = False,
+    signal_date: str = "",
+):
+    """v1.10.4.6 P0 (§2/§3): Strictly READ-ONLY 4-model × 4-target daily forecast query.
+
+    - ZERO SQLite writes (never creates tables, never runs verify_matured_predictions, never writes events or cache).
+    - Works for ANY stock (search/star/dynamic/holding) and offline when frozen rows exist.
+    - Never overwrites frozen predictions; optional include_preview=true runs non-persistent research preview only.
+    """
+    from backend import model_inference
+    c6 = _clean_code6(code)
+    return model_inference.query_daily_forecasts_readonly(
+        c6,
+        include_preview=bool(include_preview),
+        signal_date=signal_date.strip(),
+        now_bj=now_beijing(),
+    )
+
+
+@app.get("/api/stocks/{code}/rolling-forecast/readonly")
+def api_stock_rolling_readonly(code: str, trade_date: str = ""):
+    """v1.10.4.6 P1 (§6): Strictly read-only 1/3/5/15/30/60m rolling forecast & same-cutoff 3-model comparison."""
+    from backend import rolling_forecast
+    c6 = _clean_code6(code)
+    day = trade_date.strip() or now_beijing().date().isoformat()
+    return rolling_forecast.get_stock_rolling_summary_readonly(c6, day)
+
+
+@app.get("/api/stocks/{code}/forecast-history")
+def api_stock_forecast_history(code: str, trade_date: str = "", model_name: str = ""):
+    """v1.10.4.6 P1 (§8): Strictly read-only per-stock historical frozen forecast review (V0/V1/V2 + 1~60m + T+1..T+3)."""
+    from backend import model_inference
+    c6 = _clean_code6(code)
+    return model_inference.query_stock_forecast_history_readonly(
+        c6, trade_date=trade_date.strip(), model_name=model_name.strip()
+    )
+
+
+@app.get("/api/stocks/{code}/forecast-history/export")
+def api_stock_forecast_history_export(code: str, trade_date: str = "", model_name: str = "", fmt: str = "md"):
+    """v1.10.4.6 P1 (§8): Strictly sanitized CSV/Markdown export of a stock's historical frozen forecasts."""
+    from fastapi.responses import Response
+    from backend import model_inference
+    c6 = _clean_code6(code)
+    content, media_type, fname = model_inference.export_stock_forecast_history_readonly(
+        c6, trade_date=trade_date.strip(), model_name=model_name.strip(), fmt=fmt
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/forecast-history")
+def api_global_forecast_history(code: str = "", trade_date: str = "", model_name: str = ""):
+    """v1.10.4.6 P1 (§8): Strictly read-only historical frozen forecast review filterable by stock/date/model."""
+    from backend import model_inference
+    c6 = _clean_code6(code) if code.strip() else ""
+    return model_inference.query_stock_forecast_history_readonly(
+        c6, trade_date=trade_date.strip(), model_name=model_name.strip()
+    )
+
+
+@app.get("/api/forecast-history/export")
+def api_global_forecast_history_export(code: str = "", trade_date: str = "", model_name: str = "", fmt: str = "md"):
+    """v1.10.4.6 P1 (§8): Strictly sanitized CSV/Markdown export of historical frozen forecasts."""
+    from fastapi.responses import Response
+    from backend import model_inference
+    c6 = _clean_code6(code) if code.strip() else ""
+    content, media_type, fname = model_inference.export_stock_forecast_history_readonly(
+        c6, trade_date=trade_date.strip(), model_name=model_name.strip(), fmt=fmt
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 @app.get("/api/models/predict/{code}")
@@ -638,21 +737,40 @@ async def api_live_status():
         raise HTTPException(503,"状态缓存超时，后台进程可达")
     return dict(_status,status_age_sec=age)
 
+_RT_ENV_CACHE: tuple[float, dict] | None = None
+
+
+def _cached_runtime_env() -> dict:
+    global _RT_ENV_CACHE
+    now_m = time.monotonic()
+    if _RT_ENV_CACHE is not None and (now_m - _RT_ENV_CACHE[0]) < 60.0:
+        return dict(_RT_ENV_CACHE[1])
+    try:
+        from backend import model_inference as _mi_rt
+        info = _mi_rt.get_runtime_environment_summary()
+    except Exception:
+        info = {"python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}", "python_executable": sys.executable, "models_active_count": 0, "models_total_count": 4}
+    _RT_ENV_CACHE = (now_m, info)
+    return dict(info)
+
+
 def _read_status():
     """严格只读实时状态快照（零外网请求、绝不延长旧报价源时间戳寿命），供首屏立即加载与 15 秒轮询"""
-    from backend import forecast_scheduler
+    from backend import forecast_scheduler, market_data as _md_st
     now_bj = now_beijing()
     market = get_shared_market_state(max_age_sec=12.0, allow_live_fetch=False)
     return {
         "version": app.version,
-        "instance":_instance,
-        "report":dict(review.state),
+        "instance": _instance,
+        "report": dict(review.state),
         "scheduler": forecast_scheduler.get_scheduler_status(with_stats=False),
         "server_time": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
-        "market": market_display(market,now_bj),
+        "market": market_display(market, now_bj),
         "monitor_state": get_monitor_state(),
         "discovery": get_scanner_status(trade_date=now_bj.date().isoformat()),
         "unread_alerts": db.unread_count(),
+        "quote_diagnostics": _md_st.get_quote_diagnostics(),
+        "runtime_env": _cached_runtime_env(),
     }
 
 
@@ -932,6 +1050,7 @@ def api_run_rolling_forecast(code: str, payload: dict | None = Body(default=None
             raise HTTPException(400, "禁止使用未来时间补算")
     else:
         forecast_scheduler.register_active_view_code(code)
+    fetch_warning = ""
     if not research and day == str(now.date()) and (9, 31) <= (now.hour, now.minute) <= (15, 30):
         try:
             raw = md_mod.fetch_intraday_m1_ohlc(code, count=260, target_date=day, route_group="domestic", cache_ttl=15.0)
@@ -939,22 +1058,39 @@ def api_run_rolling_forecast(code: str, payload: dict | None = Body(default=None
             comp_bars = rolling_forecast.completed_minute_bars(m1_list, day, now_beijing())
             if comp_bars:
                 minute_archive.archive_bars(code, day, comp_bars, source="tencent_m1", bar_kind="minute_ohlc")
-        except Exception:
-            pass
+                md_mod._record_quote_diag("m1", ok=True, source="腾讯分钟线(ifzq.gtimg.cn)", summary=f"{code} 已归档 {len(comp_bars)} 根完成分钟K")
+            else:
+                fetch_warning = "上游未返回当日已完成 1 分钟 K 线（可能休市、停牌或数据暂缺）"
+                md_mod._record_quote_diag("m1", ok=False, source="腾讯分钟线(ifzq.gtimg.cn)", category="M1_MISSING", summary=f"{code} 未获取到当日完成分钟K")
+                operations.event("forecast", "M1_MISSING", code, manual=True, detail={"source": "腾讯分钟线(ifzq.gtimg.cn)", "category": "M1_MISSING", "summary": fetch_warning})
+        except Exception as exc:
+            cat = md_mod._classify_quote_exception(exc)
+            fetch_warning = f"1分钟行情拉取失败（{operations.LABELS.get(cat, cat)}）"
+            md_mod._record_quote_diag("m1", ok=False, source="腾讯分钟线(ifzq.gtimg.cn)", category=cat, summary=f"{code} {fetch_warning}")
+            operations.event("forecast", cat, code, manual=True, detail={"source": "腾讯分钟线(ifzq.gtimg.cn)", "category": cat, "summary": fetch_warning, "retry_status": "手动触发失败，已回退检查本地已归档分钟"})
     m1_bars = [b for b in minute_archive.get_bars(code, day, "minute_ohlc") if b["complete"]]
     if not m1_bars:
-        return {"ok": False, "reason": "当日暂无真实已完成 1 分钟行情，暂无法生成盘中滚动预测", "summary": rolling_forecast.get_stock_rolling_summary(code, day)}
+        return {
+            "ok": False,
+            "reason": fetch_warning or "当日暂无真实已完成 1 分钟行情，暂无法生成盘中滚动预测",
+            "fetch_warning": fetch_warning,
+            "horizons": list(rolling_forecast.HORIZONS_EXTENDED),
+            "summary": rolling_forecast.get_stock_rolling_summary(code, day),
+        }
     ver_res = {"verified": 0} if research else rolling_forecast.verify_pending_predictions(code, day, m1_bars, now_bj=now)
     gen_res = rolling_forecast.generate_rolling_forecasts(
         code, day, m1_bars, now_bj=now if research else now_beijing(), run_mode="research" if research else "live",
+        horizons=rolling_forecast.HORIZONS_EXTENDED,
         families=tuple(rolling_forecast.rolling_models.MODELS), clock_fn=now_beijing,
     )
     return {
         "ok": True,
         "verified": ver_res["verified"],
         "generated": len(gen_res),
+        "horizons": list(rolling_forecast.HORIZONS_EXTENDED),
         "run_mode": "research" if research else "live",
-        "reason": "" if gen_res else "无新增：已生成、数据过期或目标时间已到",
+        "fetch_warning": fetch_warning,
+        "reason": "" if gen_res else (fetch_warning or "无新增：已生成、数据过期或目标时间已到"),
         "summary": rolling_forecast.get_stock_rolling_summary(code, day),
     }
 
@@ -1775,10 +1911,19 @@ def api_telemetry_daily(trade_date: str | None = Query(default=None)):
 
 @app.get("/api/operations")
 def operation_log(day:str="",source:str="",symbol:str="",severity:str="",reason:str="",page:int=0):
+    from backend import forecast_scheduler, market_data as _md_ops
     day=day or now_beijing().date().isoformat()
     summary=api_telemetry_daily(day)
-    return dict(day=day,events=operations.records(day,source,symbol,severity,reason,page),
-                labels=operations.LABELS,summary=summary,lost=operations.lost)
+    return dict(
+        day=day,
+        events=operations.records(day,source,symbol,severity,reason,page),
+        labels=operations.LABELS,
+        taxonomy=[{"code": c, "label": l, "desc": d} for c, l, d in operations.DIAGNOSTIC_TAXONOMY],
+        quote_diagnostics=_md_ops.get_quote_diagnostics(),
+        forecast_dashboard=forecast_scheduler.get_forecast_dashboard(),
+        summary=summary,
+        lost=operations.lost,
+    )
 
 @app.get("/api/diagnostics")
 def export_diagnostics(day:str=""):
@@ -2153,9 +2298,16 @@ def main():
         return
 
     print("========================================", flush=True)
-    print("  A股一体化选股与盯盘工作台 v1.9.0", flush=True)
+    print(f"  A股一体化选股与盯盘工作台 v{app.version}", flush=True)
     print(f"  访问地址: {url}", flush=True)
     print(f"  备用地址: http://localhost:{args.port}", flush=True)
+    try:
+        from backend import model_inference as _mi_main
+        _rt = _mi_main.get_runtime_environment_summary()
+        print(f"  运行 Python: {_rt['python_version']} ({_rt['python_executable']})", flush=True)
+        print(f"  量化环境状态: {_rt['quant_env_status']} | 四模型激活: {_rt['models_active_count']}/{_rt['models_total_count']}", flush=True)
+    except Exception:
+        print(f"  运行 Python: {sys.version.split()[0]} ({sys.executable})", flush=True)
     print("  提示: 保持此窗口运行，关闭即停止软件", flush=True)
     print("========================================", flush=True)
 

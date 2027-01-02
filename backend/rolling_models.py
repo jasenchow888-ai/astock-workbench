@@ -62,7 +62,13 @@ MODELS = {
     "kalman_local_trend": local_trend,
 }
 LABELS = {
-    "ewma_log_return": "现价基准 + EWMA",
+    "ewma_log_return": "现价基准＋EWMA",
     "momentum_reversion": "动量与均值回归",
     "kalman_local_trend": "卡尔曼局部趋势",
 }
+DESCRIPTIONS = {
+    "ewma_log_return": "价格中心保持基准，估算近期波动。",
+    "momentum_reversion": "研究动量及回归近期均值。",
+    "kalman_local_trend": "研究过滤噪声后的局部趋势。",
+}
+MODEL_ORDER = ("ewma_log_return", "momentum_reversion", "kalman_local_trend")

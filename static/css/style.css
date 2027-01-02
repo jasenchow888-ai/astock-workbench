@@ -1485,5 +1485,9 @@ tbody tr:hover {
   .topbar,.topbar-left,.topbar-right,.search-box{flex-wrap:wrap;max-width:100%;min-width:0}
   .search-box input{width:100%;min-width:0}
   .health-strip{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
-  #addPreviewResult .table-wrap{max-width:100%;overflow-x:auto}
+  #addPreviewResult .table-wrap,.table-wrap{max-width:100%;overflow-x:auto}
+  .card,.card-head,.card-title,.ops-filters,.page-view{min-width:0;max-width:100%}
+  .card-head,.card-title,.ops-filters{flex-wrap:wrap}
+  .badge{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+  select,input{max-width:100%}
 }

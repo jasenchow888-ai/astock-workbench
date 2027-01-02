@@ -318,27 +318,236 @@ const quantResearch = (() => {
       if(rows.length) table("minuteStudyTable",["周期 / 模型","校准目标","样本","交易日","MAE 元","RMSE 元","Skill","≤0.01元","≤0.03元","方向","区间覆盖","均宽 元","区间评分"],rows);
     } catch(e) { if(run===minuteImportRequest)status.textContent="导入失败："+e.message; }
   });
-  async function loadV1104Extended() {
-    const box = byId("v1104ResearchCard");
+  let _lbCohort = "forward_2027";
+  let _lbFeatureMode = "";
+  let _lbHorizon = "";
+  let _lbWindowDays = "";
+
+  function _fmtSignedPct(val) {
+    if (!Number.isFinite(val)) return "—";
+    const pct = val * 100;
+    return `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
+  }
+
+  function _fmtSignedPts(val) {
+    if (!Number.isFinite(val)) return "—";
+    const pts = val * 100;
+    return `${pts >= 0 ? "+" : ""}${pts.toFixed(2)} 个百分点`;
+  }
+
+  function _fmtPermP(p) {
+    if (!Number.isFinite(p)) return "—";
+    if (p <= 0 || p < 0.001) return "p < 0.001（有限次置换检验四舍五入，非数学绝对为 0）";
+    return `p = ${p.toFixed(4)}`;
+  }
+
+  function _renderMilestoneMini(ms) {
+    const pct = Math.max(0, Math.min(100, Number(ms.pct || 0)));
+    return `<div style="margin-bottom:5px">
+      <div style="display:flex;justify-content:space-between;font-size:11.5px;gap:6px">
+        <span><b>${ms.title}</b></span>
+        <span class="num"><b>${ms.current}/${ms.target}</b> ${ms.unit} (${pct.toFixed(1)}%) ${ms.reached ? "✅" : ""}</span>
+      </div>
+      <div style="height:5px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:2px">
+        <div style="width:${pct}%;height:100%;background:${ms.reached ? "#16a34a" : "#2563eb"}"></div>
+      </div>
+    </div>`;
+  }
+
+  const _mkTbl = (head, rows) => {
+    const ths = head.map((h) => `<th>${h}</th>`).join("");
+    const trs = rows.map((r) => `<tr>${r.map((v, i) => (i === 0 ? `<th>${v}</th>` : `<td>${v}</td>`)).join("")}</tr>`).join("");
+    return `<div class="table-wrap"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+  };
+
+  async function loadForward2027Section() {
+    const box = byId("quantForward2027Card");
     if (!box) return;
     try {
-      const [sumRes, lbRes, mpRes] = await Promise.all([
-        fetch("/api/quant-research/v1104-summary").then(r => r.ok ? r.json() : null),
-        fetch("/api/models/leaderboard").then(r => r.ok ? r.json() : null),
-        fetch("/api/quant-research/minute-protocol").then(r => r.ok ? r.json() : null),
+      const qs = new URLSearchParams({ cohort: _lbCohort });
+      if (_lbFeatureMode) qs.set("feature_mode", _lbFeatureMode);
+      if (_lbHorizon) qs.set("horizon", _lbHorizon);
+      if (_lbWindowDays) qs.set("window_days", _lbWindowDays);
+      const [lbRes, fdRes] = await Promise.all([
+        fetch("/api/models/leaderboard?" + qs.toString()).then((r) => (r.ok ? r.json() : null)),
+        fetch("/api/operations/forecast-dashboard").then((r) => (r.ok ? r.json() : null)),
       ]);
+      if (!lbRes) {
+        box.innerHTML = "<p class='muted'>无法读取 2027 前向模型排行榜。</p>";
+        return;
+      }
+
+      const bundle = lbRes.bundle || {};
+      const dep = lbRes.dependency_check || {};
+      const excl = lbRes.excluded_counts || {};
+      const cov = lbRes.coverage_summary || {};
+      const coh = lbRes.cohorts_summary || {};
+      const c27 = coh.forward_2027 || {};
+      const c26 = coh.historical_2026 || {};
+      const fw = fdRes?.forward_2027 || {};
+      const mp = fdRes?.minute_archive_progress || {};
+      const rt = fdRes?.runtime_env || {};
+
+      const exclItems = Object.entries(excl).filter(([, v]) => Number(v) > 0);
+      const exclTxt = exclItems.length
+        ? exclItems.map(([k, v]) => `${k}=${v}`).join(" / ")
+        : "0（无排除异常）";
+
+      const lcMap = {
+        baseline: "永久基准",
+        insufficient_days: "数据不足(<20日)",
+        preliminary_watch: "初步观察(20~29日)",
+        candidate_watch: "候选观察(≥30日)",
+        candidate_verified: "候选达标(仅研究)",
+        demoted: "表现退化/降级",
+      };
+
+      const liveRows = (lbRes.rows || []).map((r) => {
+        const ci = Array.isArray(r.skill_95ci_day_block) && r.skill_95ci_day_block.length === 2
+          ? `[${_fmtSignedPct(r.skill_95ci_day_block[0])}, ${_fmtSignedPct(r.skill_95ci_day_block[1])}]`
+          : "样本日不足";
+        const hitsAbs = r.hit_1c != null
+          ? `${percent(r.hit_1c)} / ${percent(r.hit_3c)} / ${percent(r.hit_5c)} / ${percent(r.hit_10c)}`
+          : "—";
+        const hitsRel = r.rel_hit_050 != null
+          ? `≤0.5% ${percent(r.rel_hit_050)} · ≤1% ${percent(r.rel_hit_100)}`
+          : "—";
+        const bandTxt = r.cov80 != null
+          ? `80%: ${percent(r.cov80)} (宽${decimal(r.mean_width80, 2)} · 固${r.fixed_cov80 != null ? percent(r.fixed_cov80) : "—"})<br>90%: ${percent(r.cov90)}`
+          : "—";
+        return [
+          `<b>${r.horizon} · ${r.model_name}</b><div class="muted" style="font-size:11px">${r.feature_mode || "--"} · ${r.bundle_version || ""}</div>`,
+          `${r.prediction_coverage_pct != null ? decimal(r.prediction_coverage_pct, 1) + "%" : "—"}<div class="muted" style="font-size:11px">冻${count(r.total_frozen)} / 待核${count(r.missing_retry_n)}</div>`,
+          `${count(r.paired_days)} 天<div class="muted" style="font-size:11px">核验 ${count(r.verified_n)} 条</div>`,
+          r.mae != null ? `${decimal(r.mae, 4)}<div class="muted" style="font-size:11px">RMSE ${decimal(r.rmse, 4)}</div>` : "待到期",
+          r.skill != null ? `<b>${_fmtSignedPct(r.skill)}</b><div class="muted" style="font-size:11px">95% CI ${ci}</div>` : "待核",
+          `<div style="font-size:11px">${hitsAbs}</div><div class="muted" style="font-size:10.5px">${hitsRel}</div>`,
+          `<div style="font-size:11px">${bandTxt}</div>`,
+          r.interval_score_80 != null ? decimal(r.interval_score_80, 4) : "—",
+          `<span class="badge ${r.lifecycle === "candidate_verified" ? "badge-green" : r.lifecycle === "demoted" ? "badge-red" : "badge-gray"}">${lcMap[r.lifecycle] || r.lifecycle || "观察中"}</span>`,
+        ];
+      });
+
+      const modelChips = Object.values(rt.models || {}).map((m) =>
+        `<span class="badge ${m.active ? "badge-green" : "badge-red"}">${m.short_name || m.model_name}: ${m.active ? "已激活" : "未激活"}</span>`
+      ).join(" ");
+
+      box.innerHTML = `
+        <div class="card-head research-toolbar" style="margin-bottom:8px">
+          <div>
+            <h2 class="card-title">A. 2027 真实前向模型成绩（正式前向协议：${lbRes.protocol_version || "2027-forward-protocol-v1"}）</h2>
+            <p class="muted" style="font-size:12px">默认优先展示 2027 正式前向队列（与 2026 历史复核严格隔离）；不同周期、17f/18f 特征模式与模型版本分列评分，绝不混评。</p>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="badge ${rt.all_4_models_active ? "badge-green" : "badge-yellow"}">Py ${rt.python_version || "--"} · ${rt.quant_env_status || "待检"}</span>
+            ${modelChips}
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:10px;margin-bottom:10px">
+          <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;background:#fafcff">
+            <div style="font-weight:700;font-size:12.5px;margin-bottom:5px">2027 前向交易日积累进度（绝不以条数冒充天数）</div>
+            ${(fw.milestones || []).map(_renderMilestoneMini).join("")}
+          </div>
+          <div style="border:1px solid #e2e8f0;border-radius:8px;padding:9px 10px;background:#fafcff">
+            <div style="font-weight:700;font-size:12.5px;margin-bottom:5px">真实分钟库积累进度 &amp; 分组概览</div>
+            ${(mp.milestones || []).map(_renderMilestoneMini).join("")}
+            <div class="muted" style="font-size:11px;margin-top:4px">
+              2027前向：冻 ${count(c27.frozen_n)} / 核 ${count(c27.verified_n)}（${count(c27.distinct_days)}交易日）｜
+              2026复核：冻 ${count(c26.frozen_n)} / 核 ${count(c26.verified_n)}（${count(c26.distinct_days)}交易日）
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px;padding:8px 10px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12px">
+          <label>队列
+            <select id="qrCohortSel" onchange="quantResearch.setLeaderboardFilter('cohort', this.value)">
+              <option value="forward_2027" ${_lbCohort === "forward_2027" ? "selected" : ""}>2027 正式前向 (forward_2027)</option>
+              <option value="historical_2026" ${_lbCohort === "historical_2026" ? "selected" : ""}>2026 历史复核 (historical_2026)</option>
+              <option value="all" ${_lbCohort === "all" ? "selected" : ""}>全部合并对照 (all)</option>
+            </select>
+          </label>
+          <label>特征模式
+            <select id="qrFeatureSel" onchange="quantResearch.setLeaderboardFilter('feature_mode', this.value)">
+              <option value="" ${!_lbFeatureMode ? "selected" : ""}>全部特征模式</option>
+              <option value="full_18f" ${_lbFeatureMode === "full_18f" ? "selected" : ""}>完整 18 特征 (full_18f)</option>
+              <option value="degraded_17f_nobreadth" ${_lbFeatureMode === "degraded_17f_nobreadth" ? "selected" : ""}>降级 17 特征 (degraded_17f_nobreadth)</option>
+            </select>
+          </label>
+          <label>预测目标
+            <select id="qrHorizonSel" onchange="quantResearch.setLeaderboardFilter('horizon', this.value)">
+              <option value="" ${!_lbHorizon ? "selected" : ""}>全部 4 目标</option>
+              <option value="T+1_open" ${_lbHorizon === "T+1_open" ? "selected" : ""}>T+1 开盘价</option>
+              <option value="T+1_close" ${_lbHorizon === "T+1_close" ? "selected" : ""}>T+1 收盘价</option>
+              <option value="T+2_close" ${_lbHorizon === "T+2_close" ? "selected" : ""}>T+2 收盘价</option>
+              <option value="T+3_close" ${_lbHorizon === "T+3_close" ? "selected" : ""}>T+3 收盘价</option>
+            </select>
+          </label>
+          <label>时间窗口
+            <select id="qrWindowSel" onchange="quantResearch.setLeaderboardFilter('window_days', this.value)">
+              <option value="" ${!_lbWindowDays ? "selected" : ""}>全部历史</option>
+              <option value="5" ${_lbWindowDays === "5" ? "selected" : ""}>近 5 个交易日</option>
+              <option value="10" ${_lbWindowDays === "10" ? "selected" : ""}>近 10 个交易日</option>
+              <option value="20" ${_lbWindowDays === "20" ? "selected" : ""}>近 20 个交易日</option>
+              <option value="30" ${_lbWindowDays === "30" ? "selected" : ""}>近 30 个交易日</option>
+              <option value="60" ${_lbWindowDays === "60" ? "selected" : ""}>近 60 个交易日</option>
+            </select>
+          </label>
+          <button type="button" class="btn btn-sm" onclick="quantResearch.reloadForward()">↻ 刷新前向成绩</button>
+        </div>
+
+        <div class="muted" style="font-size:12px;margin-bottom:8px">
+          <b>同窗覆盖明细（分子分母严格同窗口）</b>：应生成事件 <b>${count(cov.expected_events)}</b> · 成功冻结 <b>${count(cov.frozen_events)}</b>（实际覆盖 ${cov.actual_forecast_coverage_pct != null ? decimal(cov.actual_forecast_coverage_pct, 1) + "%" : "—"}）·
+          已到期可核验 <b>${count(cov.matured_verifiable)}</b> · 成功核验 <b>${count(cov.verified_success)}</b> · 停牌/除权/暂缺 ${count(cov.suspended_count)}/${count(cov.corporate_action_count)}/${count(cov.missing_data_retry_count)} · 排除原因：${exclTxt}
+        </div>
+        ${(dep.warnings || []).length ? `<p style="font-size:12px;color:#b45309">环境自检提示：${dep.warnings.join("；")}</p>` : ""}
+
+        ${liveRows.length
+          ? _mkTbl(["周期 / 模型 / 特征", "预测覆盖率", "配对交易日 / 核验数", "MAE / RMSE", "较基准 Skill (95% CI)", "≤0.01/0.03/0.05/0.10元 & 相对误差", "80%/90% 区间覆盖与均宽", "IS80", "生命周期状态"], liveRows)
+          : `<div style="padding:12px;border:1px dashed #cbd5e1;border-radius:8px;background:#fafcff;font-size:12.5px;color:#475569">当前筛选队列（<b>${_lbCohort}</b>）尚无已冻结正式前向日线预测记录。2027 真实交易日开启后，后台调度器会在 15:05～次日09:25 冻结窗口内自动冻结并到期核验（迟到、未确认收盘及补算已自动排除）。</div>`
+        }
+
+        <div style="margin-top:10px;padding:9px 11px;border-radius:8px;background:#eff6ff;border:1px solid #bfdbfe;font-size:12px;color:#1e3a8a;line-height:1.6">
+          <b>大白话解读（请务必记住）</b>：<br>
+          1. <b>预测精度改善 ≠ 交易收益改善</b>：即便某模型比“沿用收盘价”误差略小，扣掉佣金、印花税、滑点和 T+1 限制后，也未必能转化为正收益。<br>
+          2. <b>统计显著 ≠ 经济意义显著</b>：大样本下很微小的误差改进（例如几厘钱）可能统计显著，但实盘交易中完全覆盖不了交易摩擦成本。<br>
+          3. <b>本地运行不消耗 AI Token</b>：这 4 个日线模型与 3 个分钟模型均在本地离线运算，日常无需手动训练或导入；任何排行榜结果都<b>绝不会</b>自动修改正式策略或放宽持仓硬止损。
+        </div>
+      `;
+    } catch (e) {
+      box.innerHTML = `<p class="muted">加载 A. 2027 真实前向成绩失败：${e.message}</p>`;
+    }
+  }
+
+  async function loadV1104Extended() {
+    const box = byId("v1104ResearchCard");
+    const minBox = byId("quantMinuteProgressBox");
+    if (!box) return;
+    try {
+      const [sumRes, mpRes] = await Promise.all([
+        fetch("/api/quant-research/v1104-summary").then((r) => (r.ok ? r.json() : null)),
+        fetch("/api/quant-research/minute-protocol").then((r) => (r.ok ? r.json() : null)),
+      ]);
+      if (minBox && mpRes) {
+        minBox.innerHTML = `
+          <div style="padding:9px 11px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;font-size:12px;line-height:1.6">
+            <b>分钟级个人打法 8 项预注册检验协议（${mpRes.protocol_version || ""}）</b><br>
+            当前状态：<b>${mpRes.readiness_label || "--"}</b>（已归档完整分钟交易日 <b>${count(mpRes.observed_archive?.distinct_complete_trading_days)}</b> 天 · 完整股票日 <b>${count(mpRes.observed_archive?.complete_stock_days)}</b> 个）。${mpRes.note || ""}
+          </div>
+        `;
+      }
       if (!sumRes || (!sumRes.v11041 && !sumRes.v1104)) {
-        box.innerHTML = "<p class='muted'>尚未生成 v1.10.4.1 扩展无泄漏复核报告。</p>";
+        box.innerHTML = "<p class='muted'>尚未生成 251/471 股历史无泄漏扩展复核报告。</p>";
         return;
       }
       const d41 = sumRes.v11041;
       const d4 = sumRes.v1104;
       const pm = (d41 || d4).panel_meta || {};
-      const histRows = (sumRes.history_comparison || []).map(h => [
+      const histRows = (sumRes.history_comparison || []).map((h) => [
         h.version, h.label, count(h.symbols), count(h.rows), h.test_window, h.leak_free ? "是（Purge+Embargo）" : "历史旧口径（已归档）",
       ]);
 
-      const calRows = d41 ? ["T+1_open", "T+1_close", "T+2_close", "T+3_close"].map(h => {
+      const calRows = d41 ? ["T+1_open", "T+1_close", "T+2_close", "T+3_close"].map((h) => {
         const c = d41.models_and_calibration?.calibration_comparison_2026?.[h] || {};
         const g = c.global_split_conformal || {};
         const v = c.vol_normalized_conformal || {};
@@ -353,80 +562,60 @@ const quantResearch = (() => {
       }) : [];
 
       const ms = d41?.executable_v1_study?.matched_same_day_significance;
-      const execRows = (d41?.executable_v1_study?.exit_rules_by_sizing?.["100_shares"] || d4?.v1_5d_low_ablation_and_rebound?.executable_exit_rules_2026 || []).map(x => [
+      const execRows = (d41?.executable_v1_study?.exit_rules_by_sizing?.["100_shares"] || d4?.v1_5d_low_ablation_and_rebound?.executable_exit_rules_2026 || []).map((x) => [
         x.rule, count(x.filled_trades ?? x.trades), `${decimal(x.mean_net_pct, 2)}%`, percent(x.win_rate),
         decimal(x.payoff_ratio, 2), `${decimal(x.p10_net_pct, 2)}% ~ ${decimal(x.p90_net_pct, 2)}%`,
         x.same_bar_unknown != null ? `${count(x.same_bar_unknown)} / 锁仓${count(x.limit_down_carry_events)}` : "—",
       ]);
 
-      const bundle = lbRes?.bundle || {};
-      const dep = lbRes?.dependency_check || {};
-      const excl = lbRes?.excluded_counts || {};
-      const cov = lbRes?.coverage_summary || {};
-      const coh = lbRes?.cohorts_summary || {};
-      const c27 = coh.forward_2027 || {};
-      const c26 = coh.historical_2026 || {};
-      const cohortLine = `<p class="muted" style="font-size:12px"><b>分组隔离统计</b>：2027正式前向研究（冻结 ${count(c27.frozen_n)} · 已核验 ${count(c27.verified_n)} · ${count(c27.distinct_days)}交易日 · 待重试 ${count(c27.missing_retry_n)} · 排除 ${count(c27.excluded_n)}）｜ 2026历史复核（冻结 ${count(c26.frozen_n)} · 已核验 ${count(c26.verified_n)} · ${count(c26.distinct_days)}交易日 · 排除 ${count(c26.excluded_n)}）。</p>`;
-      const covLine = `<p class="muted" style="font-size:12px"><b>同窗覆盖明细</b>：应生成事件 ${count(cov.expected_events)} · 成功冻结 ${count(cov.frozen_events)} · 缺数据/缺模型/写库失败 ${count(cov.failed_missing_data)}/${count(cov.failed_missing_model)}/${count(cov.failed_write_error)} · 已到期可核验 ${count(cov.matured_verifiable)} · 成功核验 ${count(cov.verified_success)} · 停牌/暂缺失 ${count(cov.suspended_count)}/${count(cov.missing_data_retry_count)} · 迟到及补算排除 ${count(cov.excluded_late_or_backfill)}。</p>`;
-      const exclTxt = Object.keys(excl).length
-        ? ` · 已排除非正式前向记录：${Object.entries(excl).map(([k, v]) => `${k}=${v}`).join(" / ")}`
-        : "";
-      const modelStatusRows = Object.entries(bundle.per_model_status || {}).map(([k, v]) => [
-        k, v.active ? "已激活" : "未激活/降级", v.status || "--", v.reason || "--",
-      ]);
-      const liveRows = (lbRes?.rows || []).map(r => [
-        `${r.horizon} · ${r.model_name}`,
-        r.feature_mode || "--",
-        `${count(r.total_frozen)} (${r.prediction_coverage_pct != null ? decimal(r.prediction_coverage_pct, 1) + "%" : "—"})`,
-        `${count(r.verified_n)} (${count(r.paired_days)}交易日)`,
-        r.mae != null ? `${decimal(r.mae, 4)} / ${r.rmse != null ? decimal(r.rmse, 4) : "—"}` : "待到期",
-        r.skill != null ? percent(r.skill) : "待核",
-        r.cov80 != null ? `${percent(r.cov80)} (宽${decimal(r.mean_width80, 2)} · 固${r.fixed_cov80 != null ? percent(r.fixed_cov80) : "—"})` : "—",
-        r.lifecycle || "insufficient_days",
-      ]);
-      const mkTbl = (head, rows) => {
-        const ths = head.map(h => `<th>${h}</th>`).join("");
-        const trs = rows.map(r => `<tr>${r.map((v, i) => i === 0 ? `<th>${v}</th>` : `<td>${v}</td>`).join("")}</tr>`).join("");
-        return `<div class="table-wrap"><table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
-      };
-      const msBanner = ms ? `<p class="muted" style="font-size:12px"><b>同日配对显著性检验（T+1开盘买、100股精确费用）</b>：五日低点组合日均保本触及率 <b>${percent(ms.v1_day_mean_rate)}</b> vs 同日全市场 <b>${percent(ms.all_market_day_mean_rate)}</b>，配对差值 <b>${(ms.paired_day_diff * 100).toFixed(2)}%</b>（95% CI [${(ms.paired_day_diff_95ci[0] * 100).toFixed(2)}%, ${(ms.paired_day_diff_95ci[1] * 100).toFixed(2)}%]，p=${ms.two_sided_perm_p_value}）— <b>${ms.conclusion}</b>。</p>` : "";
-      const warnTxt = (dep.warnings || []).length ? `<p style="font-size:12px;color:#b45309">环境自检提示：${dep.warnings.join("；")}</p>` : "";
-      const mpBanner = mpRes
-        ? `<h4 style="margin:12px 0 6px;font-size:13px">5. 分钟级个人打法 8 项预注册检验协议（${mpRes.protocol_version || ""}）</h4>
-           <p class="muted" style="font-size:12px">当前状态：<b>${mpRes.readiness_label || "--"}</b>（已归档完整交易日 ${count(mpRes.observed_archive?.distinct_complete_trading_days)} · 完整股票日 ${count(mpRes.observed_archive?.complete_stock_days)}）。${mpRes.note || ""}</p>`
-        : "";
+      // §9 Honest statistical interpretation of negative significant diff and finite permutation p-value!
+      let msBanner = "";
+      if (ms) {
+        const diffVal = Number(ms.paired_day_diff);
+        const ciLo = Number(ms.paired_day_diff_95ci?.[0]);
+        const ciHi = Number(ms.paired_day_diff_95ci?.[1]);
+        let honestVerdict = ms.conclusion || "";
+        if (Number.isFinite(ciHi) && ciHi < 0) {
+          honestVerdict = "统计显著低于同日全市场对照（95% 置信区间整体位于 0 以下，属于显著负向差异，而非仅“未达显著优势”）";
+        } else if (Number.isFinite(ciLo) && ciLo > 0) {
+          honestVerdict = "统计显著高于同日全市场对照（仍须结合费后净收益与实盘滑点验证）";
+        }
+        msBanner = `<p style="font-size:12px;padding:7px 10px;border-radius:7px;background:#fef2f2;border:1px solid #fecaca;color:#7f1d1d">
+          <b>同日配对显著性检验（T+1开盘买、100股精确费用，历史存档原数）</b>：五日低点组合日均保本触及率 <b>${percent(ms.v1_day_mean_rate)}</b> vs 同日全市场 <b>${percent(ms.all_market_day_mean_rate)}</b>，
+          配对差值 <b>${_fmtSignedPts(diffVal)}</b>（95% CI [${_fmtSignedPts(ciLo)}, ${_fmtSignedPts(ciHi)}]，${_fmtPermP(Number(ms.two_sided_perm_p_value))}）— <b>${honestVerdict}</b>。
+        </p>`;
+      }
 
       box.innerHTML = `
-        <div class="card-head research-toolbar">
-          <div>
-            <h3 class="card-title">v1.10.4.3 前向数据完整性、共形校准与可执行回测复核（${count(pm.panel_symbols)} 只主板股 · ${count(pm.panel_rows ?? pm.panel_rows_with_features)} 条日线）</h3>
-            <p class="muted">严格 Purge+Embargo 隔离、上证交易日历对齐、原始未复权口径隔离、零未来涨跌幅过滤；2026 为历史复核，2027 锁定正式前向评价协议（${lbRes?.protocol_version || "2027-forward-protocol-v1"}）。完整保留历史 v1.10.0 / v1.10.3 / v1.10.4 / v1.10.4.1 / v1.10.4.2 存档。</p>
-          </div>
+        <div class="card" style="margin-bottom:10px">
+          <h3 class="card-title" style="margin-bottom:4px">251 / 471 股历史无泄漏扩展复核存档（${count(pm.panel_symbols)} 只主板股 · ${count(pm.panel_rows ?? pm.panel_rows_with_features)} 条日线）</h3>
+          <p class="muted" style="font-size:12px;margin-bottom:8px">严格 Purge+Embargo 隔离、上证交易日历对齐、原始未复权口径隔离；2026 为历史复核，完整保留原存档报告，未篡改旧成绩。</p>
+          <h4 style="margin:8px 0 6px;font-size:13px">1. 历史研究版本演进对照（59 / 251 / 471 股）</h4>
+          ${_mkTbl(["版本", "口径说明", "股票数", "样本行", "评估窗口", "无泄漏隔离"], histRows)}
+          ${calRows.length ? `<h4 style="margin:12px 0 6px;font-size:13px">2. 80% 预测区间校准对照（2026 历史复核 · 覆盖率 / Interval Score）</h4>${_mkTbl(["周期", "全局分裂共形 (覆盖/IS)", "波动率标准化共形 (覆盖/IS)", "因果滚动共形 (覆盖/IS)", "标准化80%均宽"], calRows)}` : ""}
+          <h4 style="margin:12px 0 6px;font-size:13px">3. 五日低点组合可执行退出规则（T+1开盘买、T+2~T+4合法卖、100股精确费用与跌停延续）</h4>
+          ${msBanner}
+          ${_mkTbl(["退出规则", "成交笔数", "费后均值", "胜率", "盈亏比", "P10 ~ P90", "同日未知/跌停顺延"], execRows)}
         </div>
-        <h4 style="margin:8px 0 6px;font-size:13px">1. 研究版本演进对照</h4>
-        ${mkTbl(["版本", "口径说明", "股票数", "样本行", "评估窗口", "无泄漏隔离"], histRows)}
-        ${calRows.length ? `<h4 style="margin:12px 0 6px;font-size:13px">2. 80% 预测区间校准对照（2026 复核测试 · 覆盖率 / Interval Score，在线满40独立交易日按单模型隔离启用因果滚动共形）</h4>${mkTbl(["周期", "全局分裂共形 (覆盖/IS)", "波动率标准化共形 (覆盖/IS)", "因果滚动共形 (覆盖/IS)", "标准化80%均宽"], calRows)}` : ""}
-        <h4 style="margin:12px 0 6px;font-size:13px">3. 五日低点组合可执行退出规则（T+1开盘买、T+2~T+4合法卖、100股精确费用与跌停延续）</h4>
-        ${msBanner}
-        ${mkTbl(["退出规则", "成交笔数", "费后均值", "胜率", "盈亏比", "P10 ~ P90", "同日未知/跌停顺延"], execRows)}
-        <h4 style="margin:12px 0 6px;font-size:13px">4. 在线模型真实激活状态与按特征模式隔离的前向排行榜（20日初观 / 30日候选门槛）</h4>
-        <p class="muted" style="font-size:12px">当前模型包：<b>${bundle.available ? (bundle.manifest?.model_bundle_version + " · JSON验签=" + (bundle.json_sha_ok ? "通过" : "失败") + " · 树模型验签=" + (bundle.pkl_sha_ok ? "通过" : "未通过")) : "未加载"}</b> · 特征版本 ${bundle.manifest?.feature_version || "--"}（降级 ${bundle.manifest?.feature_version_degraded || "--"}）${exclTxt} · 仅供研究对照，绝不自动放宽硬止损。</p>
-        ${cohortLine}
-        ${covLine}
-        ${warnTxt}
-        ${modelStatusRows.length ? mkTbl(["模型", "激活状态", "类别", "原因说明"], modelStatusRows) : ""}
-        ${liveRows.length ? `<div style="margin-top:8px">${mkTbl(["周期 / 模型", "特征模式", "已冻结(覆盖)", "已核验(配对日)", "MAE / RMSE", "配对Skill", "80%覆盖(均宽/固基线)", "生命周期"], liveRows)}</div>` : "<p class='muted' style='font-size:12px;margin-top:6px'>尚无已冻结正式前向日线预测记录（迟到、15:05前未确认与补算已强制排除）；后台调度器在冻结窗口内运行后将自动冻结并到期核验。</p>"}
-        ${mpBanner}
       `;
     } catch (e) {
-      box.innerHTML = `<p class="muted">加载 v1.10.4.3 扩展研究失败：${e.message}</p>`;
+      box.innerHTML = `<p class="muted">加载历史扩展复核报告失败：${e.message}</p>`;
     }
   }
 
   return {
     open: () => {
+      loadForward2027Section();
       if (!result && !loading) loadBuiltIn();
       loadV1104Extended();
+    },
+    reloadForward: () => loadForward2027Section(),
+    setLeaderboardFilter: (field, val) => {
+      if (field === "cohort") _lbCohort = val || "forward_2027";
+      if (field === "feature_mode") _lbFeatureMode = val || "";
+      if (field === "horizon") _lbHorizon = val || "";
+      if (field === "window_days") _lbWindowDays = val || "";
+      loadForward2027Section();
     },
   };
 })();

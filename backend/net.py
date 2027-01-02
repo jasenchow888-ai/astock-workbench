@@ -25,6 +25,9 @@ _signature = None
 _gate = threading.Lock()
 _capacity = {}
 _observer = None
+_observer_detail = None
+_NET_DIAG_LOCK = threading.Lock()
+_HOST_DIAG: dict[str, dict] = {}
 
 
 def observe(callback):
@@ -32,7 +35,77 @@ def observe(callback):
     _observer = callback
 
 
-def _event(reason, group):
+def observe_detail(callback):
+    global _observer_detail
+    _observer_detail = callback
+
+
+def _source_label_for_host(host: str) -> str:
+    h = str(host or "").lower()
+    if "gtimg.cn" in h:
+        return "腾讯行情(qt/ifzq.gtimg.cn)"
+    if "sina.com.cn" in h or "sinajs.cn" in h:
+        return "新浪行情(sina)"
+    if "eastmoney.com" in h:
+        return "东方财富"
+    if "cninfo.com.cn" in h:
+        return "巨潮资讯"
+    return h or "未知源"
+
+
+def _now_bj_str() -> str:
+    import datetime as _dt
+    return _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _record_host_diag(host: str, route: str, *, ok: bool, error_code: str = "", http_status: int | None = None, retry_status: str = "", summary: str = "") -> dict:
+    now_s = _now_bj_str()
+    src = _source_label_for_host(host)
+    with _NET_DIAG_LOCK:
+        st = _HOST_DIAG.setdefault(host or "unknown", {
+            "host": host or "unknown",
+            "source": src,
+            "last_route": route,
+            "last_request_time": now_s,
+            "last_success_time": "",
+            "last_error_time": "",
+            "last_error_code": "",
+            "http_status": None,
+            "consecutive_failures": 0,
+            "retry_status": "正常",
+            "summary": "",
+        })
+        st["last_route"] = route
+        st["last_request_time"] = now_s
+        if ok:
+            st["last_success_time"] = now_s
+            st["last_error_code"] = ""
+            st["http_status"] = http_status or 200
+            st["consecutive_failures"] = 0
+            st["retry_status"] = "正常"
+            st["summary"] = summary or "请求成功"
+        else:
+            st["last_error_time"] = now_s
+            st["last_error_code"] = error_code
+            st["http_status"] = http_status
+            st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
+            st["retry_status"] = retry_status or "等待重试"
+            st["summary"] = summary or error_code
+        return dict(st)
+
+
+def get_network_diagnostics() -> dict[str, dict]:
+    with _NET_DIAG_LOCK:
+        return {k: dict(v) for k, v in _HOST_DIAG.items()}
+
+
+def _event(reason, group, detail=None):
+    if _observer_detail:
+        try:
+            _observer_detail(reason, group, detail)
+            return
+        except Exception:
+            pass
     if _observer:
         try:
             _observer(reason, group)
@@ -363,33 +436,82 @@ def smart_get(
                         raw = b"".join(parts)
                 _remaining(deadline)
                 body = raw.decode(encoding, errors="replace").strip()
-                if (
-                    not body
-                    or body.startswith("<")
-                    or (validator and not validator(body))
-                ):
-                    raise ValueError("响应校验失败")
+                if not body or body.startswith("<"):
+                    raise ValueError("BAD_FORMAT")
+                if validator and not validator(body):
+                    raise ValueError("INVALID_RESPONSE")
                 if validator:
                     _remember_route(key, name)
+                _record_host_diag(host, name, ok=True, http_status=200)
                 return body
             except RateLimitError:
+                _record_host_diag(host, name, ok=False, error_code="RATE_LIMIT", http_status=429, retry_status="限流退避中", summary="上游返回429限流")
                 raise
             except urllib.error.HTTPError as e:
                 if e.code == 429:
+                    _record_host_diag(host, name, ok=False, error_code="RATE_LIMIT", http_status=429, retry_status="限流退避中", summary="上游返回429限流")
                     raise _limited(host, route_group, e.headers)
+                diag = _record_host_diag(
+                    host, name, ok=False, error_code="UPSTREAM_HTTP", http_status=int(e.code),
+                    retry_status="切换通路重试" if (i + 1 < len(routes) and e.code in (502, 503, 504)) else "终止重试",
+                    summary=f"HTTP {e.code} 响应异常",
+                )
                 if e.code not in (502, 503, 504):
+                    _event("UPSTREAM_HTTP", route_group, detail={
+                        "source": diag["source"], "route": name, "http_status": int(e.code),
+                        "request_time": diag["last_request_time"], "last_success_time": diag["last_success_time"],
+                        "retry_status": "非临时HTTP错误，已停止重试", "category": "UPSTREAM_HTTP",
+                        "summary": f"上游返回 HTTP {e.code}",
+                    })
                     raise RuntimeError(f"HTTP {e.code}") from None
                 error = "UPSTREAM_HTTP"
-            except ValueError:
-                error = "INVALID_RESPONSE"
-            except Exception as exc:
-                error = (
-                    "TIMEOUT"
-                    if "timeout" in type(exc).__name__.lower()
-                    else "NETWORK_ERROR"
+                err_detail = {
+                    "source": diag["source"], "route": name, "http_status": int(e.code),
+                    "request_time": diag["last_request_time"], "last_success_time": diag["last_success_time"],
+                    "retry_status": "切换通路重试" if i + 1 < len(routes) else "等待下轮重试",
+                    "category": "UPSTREAM_HTTP", "summary": f"上游返回临时错误 HTTP {e.code}",
+                }
+            except ValueError as ve:
+                is_bad_fmt = str(ve) == "BAD_FORMAT"
+                error = "BAD_FORMAT" if is_bad_fmt else "INVALID_RESPONSE"
+                diag = _record_host_diag(
+                    host, name, ok=False, error_code=error, http_status=200,
+                    retry_status="切换通路重试" if i + 1 < len(routes) else "等待下轮重试",
+                    summary="返回为空或HTML页" if is_bad_fmt else "行情字段结构或代码校验未通过",
                 )
+                err_detail = {
+                    "source": diag["source"], "route": name, "http_status": 200,
+                    "request_time": diag["last_request_time"], "last_success_time": diag["last_success_time"],
+                    "retry_status": diag["retry_status"], "category": error, "summary": diag["summary"],
+                }
+            except Exception as exc:
+                low_exc = f"{type(exc).__name__} {exc}".lower()
+                if name == "proxy" or any(tok in low_exc for tok in ("proxyerror", "cannot connect to proxy", "proxy")):
+                    error = "PROXY_ERROR"
+                    err_sum = "代理通路连接或转发异常"
+                elif "timeout" in low_exc or isinstance(exc, (TimeoutError, socket.timeout)):
+                    error = "TIMEOUT"
+                    err_sum = "上游请求超时"
+                elif isinstance(exc, (socket.gaierror, ConnectionRefusedError)) or any(
+                    tok in low_exc for tok in ("connection refused", "10061", "getaddrinfo", "name or service not known", "nodename", "unreachable")
+                ):
+                    error = "SOURCE_UNREACHABLE"
+                    err_sum = "行情源不可达或连接被拒"
+                else:
+                    error = "NETWORK_ERROR"
+                    err_sum = f"网络连接异常({type(exc).__name__})"
                 _expire_sessions()
-            _event(error, route_group)
+                diag = _record_host_diag(
+                    host, name, ok=False, error_code=error,
+                    retry_status="切换通路重试" if i + 1 < len(routes) else "等待下轮重试",
+                    summary=err_sum,
+                )
+                err_detail = {
+                    "source": diag["source"], "route": name,
+                    "request_time": diag["last_request_time"], "last_success_time": diag["last_success_time"],
+                    "retry_status": diag["retry_status"], "category": error, "summary": err_sum,
+                }
+            _event(error, route_group, detail=err_detail)
         raise RuntimeError(error)
     finally:
         slot.release()
