@@ -2406,10 +2406,124 @@ def api_list_alerts(after: int | None = None, history: bool = False):
                          "pending_confirmation" if outcome=="platform_accepted" else outcome)
                     for ch, outcome in a["delivery"].items()
                 }
+    try:
+        from backend import alert_policy as _ap
+        alerts = _ap.annotate_alerts(alerts)
+    except Exception:
+        pass
     return {
         "alerts": alerts, "unread": db.unread_count(),
         "ledger": store.data.get("id", "test"), "instance": store.data.get("revision", ""),
     }
+
+
+@app.post("/api/alerts/{alert_id}/mark")
+def api_mark_alert(alert_id: int, payload: dict):
+    from backend import alert_policy as _ap
+    try:
+        return _ap.mark_alert(alert_id, str(payload.get("mark") or ""), str(payload.get("note") or ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/monitor_templates")
+def api_v1105_get_monitor_templates():
+    from backend import monitor_templates as _mt
+    return {
+        "config": _mt.get_monitor_config(),
+        "templates": _mt.list_selectable_templates(),
+        "alert_modes": _mt.ALERT_MODES,
+        "match_modes": _mt.MATCH_MODES,
+    }
+
+
+@app.post("/api/v1105/monitor_templates")
+def api_v1105_save_monitor_templates(payload: dict):
+    from backend import monitor_templates as _mt
+    try:
+        cfg = _mt.save_monitor_config(payload or {})
+        invalidate_universe_cache()
+        return {"ok": True, "config": cfg}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/alert_policy")
+def api_v1105_get_alert_policy():
+    from backend import alert_policy as _ap
+    return {
+        "policy": _ap.get_policy(),
+        "catalog": _ap.catalog_payload(),
+        "today_stats": _ap.daily_stats(),
+    }
+
+
+@app.post("/api/v1105/alert_policy")
+def api_v1105_save_alert_policy(payload: dict):
+    from backend import alert_policy as _ap
+    try:
+        pol = _ap.save_policy(payload or {})
+        return {"ok": True, "policy": pol}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/alert_stats")
+def api_v1105_alert_stats(
+    day: str | None = None,
+    priority: str | None = None,
+    ab_type: str | None = None,
+    stage: str | None = None,
+    cycle_filter: str = "all",
+    limit: int = 200,
+):
+    from backend import v1105_workbench as _wb
+    return _wb.alert_review_stats(
+        day=day, priority=priority, ab_type=ab_type, stage=stage,
+        cycle_filter=cycle_filter, limit=max(1, min(1000, int(limit))),
+    )
+
+
+@app.post("/api/v1105/calc/plan")
+def api_v1105_calc_plan(payload: dict):
+    from backend import v1105_workbench as _wb
+    try:
+        return _wb.build_calculator_plan(payload or {})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/premarket/readiness")
+def api_v1105_premarket_readiness():
+    from backend import v1105_workbench as _wb
+    return _wb.premarket_readiness_check()
+
+
+@app.get("/api/v1105/premarket/funnel_report")
+def api_v1105_premarket_funnel(strategy_id: str | None = None):
+    from backend import v1105_workbench as _wb
+    return _wb.premarket_funnel_report(strategy_id=strategy_id)
+
+
+@app.get("/api/v1105/prep_schedule")
+def api_v1105_get_prep_schedule():
+    from backend import v1105_workbench as _wb
+    return _wb.get_prep_schedule()
+
+
+@app.post("/api/v1105/prep_schedule")
+def api_v1105_save_prep_schedule(payload: dict):
+    from backend import v1105_workbench as _wb
+    try:
+        return {"ok": True, "schedule": _wb.save_prep_schedule(payload or {})}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/v1105/health/why_no_alert")
+def api_v1105_why_no_alert():
+    from backend import v1105_workbench as _wb
+    return _wb.why_no_alert_diagnostics()
 
 
 @app.post("/api/alerts/{alert_id}/received")

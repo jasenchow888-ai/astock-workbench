@@ -2565,15 +2565,28 @@ function bindEvents() {
     if (!res.alerts.length) {
       body.innerHTML = `<div class="muted" style="text-align:center;padding:24px">暂无盘中预警记录。开启「盯盘」后，触发分时企稳或止损提醒会自动保存在这里方便复盘。</div>`;
     } else {
+      const pCls = (p) => p === "P0" ? "badge-red" : p === "P1" ? "badge-yellow" : p === "P2" ? "badge-blue" : "badge-gray";
+      const markLbl = { viewed: "已查看", ignore: "暂不关注", watch: "继续观察" };
       body.innerHTML = res.alerts
         .map(
           (a) => `
           <div style="padding:10px 12px;border:1px solid var(--border);border-radius:9px;margin-bottom:8px">
-            <div style="display:flex;justify-content:space-between;align-items:center">
-              <b>${esc(a.title)} · ${esc(a.name)}(${a.code})</b>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+              <div>
+                <span class="badge ${pCls(a.priority || "P2")}" style="margin-right:4px">${esc(a.priority || "P2")}</span>
+                <b>${esc(a.title)} · ${esc(a.name)}(${a.code})</b>
+                ${a.user_mark ? `<span class="badge badge-gray" style="margin-left:4px">${esc(markLbl[a.user_mark] || a.user_mark)}</span>` : ""}
+              </div>
               <span class="muted" style="font-size:11px">${a.created_at}</span>
             </div>
-            <div style="font-size:13px;color:var(--text-sub);margin-top:4px">${esc(a.message)}</div><small>本地已生成 · ${Object.entries(a.delivery || {}).map(([ch,status]) =>
+            <div style="font-size:13px;color:var(--text-sub);margin-top:4px">${esc(a.message)}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:6px">
+              <button class="btn btn-sm btn-primary" data-calc-code="${esc(a.code)}" data-calc-id="${Number(a.id)}" data-calc-at="${esc(a.created_at || "")}" data-calc-price="${Number(a.price || 0)}">一键填入计算器</button>
+              <button class="btn btn-sm" data-mark-id="${Number(a.id)}" data-mark="viewed">已查看</button>
+              <button class="btn btn-sm" data-mark-id="${Number(a.id)}" data-mark="watch">继续观察</button>
+              <button class="btn btn-sm" data-mark-id="${Number(a.id)}" data-mark="ignore">暂不关注</button>
+            </div>
+            <small style="display:block;margin-top:4px">本地已生成 · ${Object.entries(a.delivery || {}).map(([ch,status]) =>
               esc(ch)+" "+({platform_accepted:"平台已接受，手机待确认",unknown:"结果未知",failed:"失败"}[status] || "待核")).join(" / ")} · ${a.confirmed ? "用户确认收到 "+esc(a.confirmed) :
                 `<button class="btn btn-sm" data-receipt="${Number(a.id)}">我已在手机收到</button>`}</small>
           </div>`
@@ -2586,6 +2599,29 @@ function bindEvents() {
           await api("/api/alerts/"+button.dataset.receipt+"/received",{method:"POST"});
           button.replaceWith("用户确认收到");
         } catch(e) { toast(e.message); }
+      };
+    }
+    for (const btn of body.querySelectorAll("[data-mark-id]")) {
+      btn.onclick = async () => {
+        try {
+          await api("/api/alerts/"+btn.dataset.markId+"/mark",{method:"POST",body:{mark:btn.dataset.mark}});
+          toast("已标记：" + btn.textContent);
+        } catch(e) { toast(e.message); }
+      };
+    }
+    for (const btn of body.querySelectorAll("[data-calc-code]")) {
+      btn.onclick = async () => {
+        closeModal("alertsModalBackdrop");
+        if (window.v1105FillCalculator) {
+          await window.v1105FillCalculator(btn.dataset.calcCode, {
+            entry_source: "alert",
+            alert_id: Number(btn.dataset.calcId || 0),
+            expected_code: btn.dataset.calcCode,
+            alert_created_at: btn.dataset.calcAt || "",
+          });
+        } else {
+          await openStockChart(btn.dataset.calcCode);
+        }
       };
     }
     openModal("alertsModalBackdrop");

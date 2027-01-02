@@ -353,7 +353,7 @@ class V1104FullAuditTests(unittest.TestCase):
             # Perform real in-place upgrade
             up_res = upgrade_inplace.upgrade_inplace(repo_root, old_prog, check_port=False)
             self.assertTrue(up_res["ok"])
-            self.assertIn("1.10.4", (old_prog / "backend" / "version.py").read_text(encoding="utf-8"))
+            self.assertIn("1.10.", (old_prog / "backend" / "version.py").read_text(encoding="utf-8"))
 
             # Record a NEW live trade AFTER upgrade!
             try:

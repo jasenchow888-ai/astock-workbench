@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.10.4.9</title>
+  <title>A股一体化选股与盯盘工作台 v1.10.5</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.10.4.9" />
-  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.4.9" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.10.5" />
+  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.5" />
 </head>
 <body>
   <div class="app-shell">
@@ -17,7 +17,7 @@
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">v1.10.4.9 · A/B五日低点研究与预测精度闭环</div>
+        <div class="brand-sub">v1.10.5 · A/B五日低点研究与预测精度闭环</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -552,7 +552,7 @@
               <!-- 5 盏体检灯 -->
               <div id="healthLightsStrip" class="lights-strip"></div>
 
-              <!-- v1.10.4.9 P0-02/P0-03/P2-12: 前五日低点 L5 + A/B 研究分类 + 5态基本面 + 盘中真实企稳轨迹 -->
+              <!-- v1.10.5 P0-02/P0-03/P2-12: 前五日低点 L5 + A/B 研究分类 + 5态基本面 + 盘中真实企稳轨迹 -->
               <div id="chartAbResearchStrip" class="muted" style="font-size:12px;margin:0 0 8px;padding:7px 10px;border:1px solid var(--border,#e2e8f0);border-radius:8px;background:var(--card-subtle,#f8fafc);line-height:1.55">
                 五日低点 A/B 研究观察：选择股票后自动加载（只读展示，不替代官方 V1 正式风控）
               </div>
@@ -684,6 +684,10 @@
               <div id="calcActiveMonitorBar" style="margin:-2px 0 8px;padding:6px 9px;border-radius:8px;background:#f8fafc;border:1px solid var(--border);font-size:11.5px;line-height:1.45;color:var(--text-secondary)">
                 当前模式：<b>临时试算</b>（未保存前不会改写持仓或星标提醒价）
               </div>
+              <div style="display:flex;gap:6px;align-items:center;margin:0 0 8px">
+                <button id="btnV1105FillPlan" type="button" class="btn btn-primary btn-sm" style="flex:1">将当前交易方案一键填入科学计算器（后端重核·仅试算）</button>
+              </div>
+              <div id="v1105CalcPlanBox"></div>
               <div id="calcWarningsBox" style="display:none;margin:-2px 0 8px;padding:7px 9px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b;font-size:11.5px;line-height:1.5"></div>
 
               <!-- 反推达标埋伏买价（盈亏比不足或超预算时自动显示） -->
@@ -1023,6 +1027,18 @@
             </div>
             <div id="opsForecastDashboard" class="muted">正在加载后台预测运行状态、分钟队列、行情分类诊断与 2027 前向里程碑...</div>
           </div>
+          <div class="card" id="v1105HealthDiagCard">
+            <div class="card-head" style="flex-wrap:wrap;gap:8px">
+              <h2 class="card-title">v1.10.5 调度健康诊断、盘前自检与提醒复盘</h2>
+              <button type="button" class="btn btn-sm" id="btnRefreshV1105Health">↻ 刷新诊断与自检</button>
+            </div>
+            <h3 style="font-size:13.5px;margin:4px 0 6px">为何没有提醒（实时分因诊断）</h3>
+            <div id="v1105WhyNoAlertBox" class="muted">正在加载...</div>
+            <h3 style="font-size:13.5px;margin:12px 0 6px">盘前 8 项数据准备自检</h3>
+            <div id="v1105PremarketReadyBox" class="muted">正在加载...</div>
+            <h3 style="font-size:13.5px;margin:12px 0 6px">提醒与交易复盘闭环（独立研究口径，不改 2027 冻结协议）</h3>
+            <div id="v1105AlertReviewBox" class="muted">正在加载...</div>
+          </div>
           <div class="card">
             <div class="card-head"><h2 class="card-title">今日未提醒解释</h2><input type="date" id="logDate"></div>
             <div id="dailyExplanation" aria-live="polite"></div>
@@ -1308,6 +1324,18 @@
               </div>
             </div>
           </div>
+          <div class="card" style="margin-top:14px">
+            <div class="card-head"><h2 class="card-title">5. 全市场动态监控模板与提醒筛选模式 (v1.10.5)</h2></div>
+            <div id="v1105MonitorTemplatesBox" class="muted">正在加载监控模板...</div>
+          </div>
+          <div class="card" style="margin-top:14px">
+            <div class="card-head"><h2 class="card-title">6. P0–P4 智能提醒管理表（逐事件渠道、冷却与次数配置）</h2></div>
+            <div id="v1105AlertPolicyBox" class="muted">正在加载提醒管理表...</div>
+          </div>
+          <div class="card" style="margin-top:14px">
+            <div class="card-head"><h2 class="card-title">7. 每日自动准备与交易日历任务时间</h2></div>
+            <div id="v1105PrepScheduleBox" class="muted">正在加载每日准备时间...</div>
+          </div>
         </section>
       </main>
     </div>
@@ -1481,14 +1509,15 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.10.4.9"></script>
-  <script src="/static/js/forecast_chart.js?v=1.10.4.9"></script>
-  <script src="/static/js/operations.js?v=1.10.4.9"></script>
-  <script src="/static/js/coach.js?v=1.10.4.9"></script>
-  <script src="/static/js/daily_forecast.js?v=1.10.4.9"></script>
-  <script src="/static/js/trajectory.js?v=1.10.4.9"></script>
-  <script src="/static/js/ledger.js?v=1.10.4.9"></script>
-  <script src="/static/js/quant_research.js?v=1.10.4.9"></script>
-  <script src="/static/js/app.js?v=1.10.4.9"></script>
-  <script src="/static/js/storage.js?v=1.10.4.9"></script></body>
+  <script src="/static/js/chart.js?v=1.10.5"></script>
+  <script src="/static/js/forecast_chart.js?v=1.10.5"></script>
+  <script src="/static/js/operations.js?v=1.10.5"></script>
+  <script src="/static/js/coach.js?v=1.10.5"></script>
+  <script src="/static/js/daily_forecast.js?v=1.10.5"></script>
+  <script src="/static/js/trajectory.js?v=1.10.5"></script>
+  <script src="/static/js/ledger.js?v=1.10.5"></script>
+  <script src="/static/js/quant_research.js?v=1.10.5"></script>
+  <script src="/static/js/app.js?v=1.10.5"></script>
+  <script src="/static/js/storage.js?v=1.10.5"></script>
+  <script src="/static/js/v1105.js?v=1.10.5"></script></body>
 </html>

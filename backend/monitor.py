@@ -1086,7 +1086,12 @@ def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None
         event("holding","QUOTE_STALE" if holding_degraded else "PATROL",elapsed=MONITOR_STATE["holding_duration_ms"],at=now_dt,manual=force)
         if holding_jobs:
             _save_delivery_state(today_str)
-            jobs = [_enqueue(*job) for job in holding_jobs]
+            jobs = []
+            for job in holding_jobs:
+                try:
+                    jobs.append(_enqueue(*job))
+                except Exception as _exc:
+                    event("notification", "DELIVERY_FAILED", correlation=str(_exc)[:120])
             if force:
                 wait([f for f in jobs if f], timeout=0.10)
 
