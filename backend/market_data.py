@@ -473,15 +473,198 @@ DEMO_STOCKS = [
 _DEMO_MAP = {s["code"]: s for s in DEMO_STOCKS}
 
 
-def valid_snapshot(url,body):
-    requested=set(url.split("q=")[-1].split(","))
+_QUOTE_DIAG_LOCK = threading.Lock()
+_QUOTE_DIAG: dict[str, dict] = {
+    "index": {
+        "scope": "index",
+        "label": "上证指数行情",
+        "status": "uninitialized",
+        "category": "",
+        "source": "腾讯行情(qt.gtimg.cn)",
+        "request_time": "",
+        "last_success_time": "",
+        "last_error_time": "",
+        "last_error_code": "",
+        "retry_status": "待首次获取",
+        "summary": "尚未发起指数行情请求",
+        "consecutive_failures": 0,
+    },
+    "stock": {
+        "scope": "stock",
+        "label": "个股实时行情",
+        "status": "uninitialized",
+        "category": "",
+        "source": "腾讯行情(qt.gtimg.cn)",
+        "request_time": "",
+        "last_success_time": "",
+        "last_error_time": "",
+        "last_error_code": "",
+        "retry_status": "待首次获取",
+        "summary": "尚未发起个股行情请求",
+        "consecutive_failures": 0,
+        "live_count": 0,
+        "fallback_count": 0,
+        "demo_fallback_count": 0,
+    },
+    "m1": {
+        "scope": "m1",
+        "label": "分钟K线行情",
+        "status": "uninitialized",
+        "category": "",
+        "source": "腾讯分钟线(ifzq.gtimg.cn)",
+        "request_time": "",
+        "last_success_time": "",
+        "last_error_time": "",
+        "last_error_code": "",
+        "retry_status": "待首次获取",
+        "summary": "尚未发起分钟K线请求",
+        "consecutive_failures": 0,
+    },
+}
+
+
+def _classify_quote_exception(exc: Exception) -> str:
+    msg = f"{type(exc).__name__} {exc}".upper()
+    for code in (
+        "PROXY_ERROR",
+        "SOURCE_UNREACHABLE",
+        "TIMEOUT",
+        "UPSTREAM_HTTP",
+        "BAD_FORMAT",
+        "INVALID_RESPONSE",
+        "RATE_LIMIT",
+        "NETWORK_ERROR",
+    ):
+        if code in msg:
+            return code
+    if "HTTP " in msg:
+        return "UPSTREAM_HTTP"
+    return "NETWORK_ERROR"
+
+
+def _is_market_closed_now(now_bj: dt.datetime | None = None) -> bool:
+    from . import db as _db
+    now = now_bj or now_beijing()
+    if not _db.is_valid_cn_trading_date(now.date().isoformat()):
+        return True
+    hm = (now.hour, now.minute)
+    return not ((9, 15) <= hm <= (11, 30) or (13, 0) <= hm <= (15, 0))
+
+
+def _record_quote_diag(
+    scope: str,
+    *,
+    ok: bool,
+    source: str = "",
+    category: str = "",
+    summary: str = "",
+    retry_status: str = "",
+    live_count: int | None = None,
+    fallback_count: int | None = None,
+    demo_fallback_count: int | None = None,
+) -> dict:
+    now = now_beijing()
+    now_s = now.strftime("%Y-%m-%d %H:%M:%S")
+    closed = _is_market_closed_now(now)
+    with _QUOTE_DIAG_LOCK:
+        st = _QUOTE_DIAG.setdefault(scope, {
+            "scope": scope, "label": scope, "status": "uninitialized", "category": "",
+            "source": source or "腾讯行情", "request_time": "", "last_success_time": "",
+            "last_error_time": "", "last_error_code": "", "retry_status": "",
+            "summary": "", "consecutive_failures": 0,
+        })
+        st["request_time"] = now_s
+        if source:
+            st["source"] = source
+        if live_count is not None:
+            st["live_count"] = int(live_count)
+        if fallback_count is not None:
+            st["fallback_count"] = int(fallback_count)
+        if demo_fallback_count is not None:
+            st["demo_fallback_count"] = int(demo_fallback_count)
+        if ok:
+            st["last_success_time"] = now_s
+            st["consecutive_failures"] = 0
+            st["last_error_code"] = ""
+            if closed:
+                st["status"] = "market_closed"
+                st["category"] = category or "MARKET_CLOSED"
+                st["retry_status"] = "休市期间按最近收盘快照展示"
+                st["summary"] = summary or "正常休市：已获取最新真实收盘快照（不用于盘中实时信号）"
+            else:
+                st["status"] = "ok"
+                st["category"] = category or "OK"
+                st["retry_status"] = "正常"
+                st["summary"] = summary or "行情通道正常"
+        else:
+            st["last_error_time"] = now_s
+            st["consecutive_failures"] = int(st.get("consecutive_failures") or 0) + 1
+            st["last_error_code"] = category or "NETWORK_ERROR"
+            st["category"] = category or "NETWORK_ERROR"
+            st["status"] = "error" if st["consecutive_failures"] >= 2 else "degraded"
+            st["retry_status"] = retry_status or "等待下轮自动重试"
+            st["summary"] = summary or st["last_error_code"]
+        return dict(st)
+
+
+def get_quote_diagnostics() -> dict:
+    """Return separated index / stock / m1 quote health plus sanitized network host diagnostics."""
+    from . import net as _net
+    with _QUOTE_DIAG_LOCK:
+        idx = dict(_QUOTE_DIAG["index"])
+        stk = dict(_QUOTE_DIAG["stock"])
+        m1 = dict(_QUOTE_DIAG["m1"])
+    # Overall status MUST NOT report 'ok' when stock quotes are failing even if index succeeded!
+    states = [idx["status"], stk["status"]]
+    if "error" in states:
+        overall = "error"
+    elif "degraded" in states or m1["status"] in ("error", "degraded"):
+        overall = "degraded"
+    elif all(s == "uninitialized" for s in states):
+        overall = "uninitialized"
+    elif any(s == "market_closed" for s in states):
+        overall = "market_closed"
+    else:
+        overall = "ok"
+    return {
+        "overall_status": overall,
+        "market_closed_now": _is_market_closed_now(),
+        "index": idx,
+        "stock": stk,
+        "m1": m1,
+        "hosts": _net.get_network_diagnostics(),
+    }
+
+
+def valid_snapshot(url, body):
+    """Validate Tencent qt.gtimg.cn structural & field integrity ONLY.
+
+    NOTE (v1.10.4.6): Do NOT reject weekends, holidays, pre-market, lunch break (11:30 stamp),
+    or suspended stocks (>60s without ticks) as INVALID_RESPONSE! Doing so caused red false-positive
+    '响应校验失败' floods and forced stock views onto offline/demo fallback. Live trading freshness
+    is strictly enforced downstream by `is_quote_fresh_for_live()`.
+    """
+    requested = {s.strip() for s in url.split("q=")[-1].split(",") if s.strip()}
+    if not requested or not body:
+        return False
     for line in body.splitlines():
-        symbol,sep,raw=line.partition('="')
-        fields=raw.split("~")
-        if not sep or symbol[2:] not in requested or len(fields)<46 or fields[2]!=symbol[-6:]:
+        symbol, sep, raw = line.partition('="')
+        if not sep:
             continue
-        ts=parse_quote_timestamp_bj(fields[30])
-        if ts and ts.date()==now_beijing().date() and (now_beijing().hour>=15 or -15<=(now_beijing()-ts).total_seconds()<=60):
+        sym_clean = symbol.strip()
+        if sym_clean.startswith("v_"):
+            sym_clean = sym_clean[2:]
+        if sym_clean not in requested:
+            continue
+        fields = raw.rstrip('";\r\n ').split("~")
+        if len(fields) < 46 or fields[2] != sym_clean[-6:]:
+            continue
+        px = _parse_optional_float(fields[3])
+        prev_c = _parse_optional_float(fields[4])
+        if (px is None or px < 0) and (prev_c is None or prev_c <= 0):
+            continue
+        ts = parse_quote_timestamp_bj(fields[30])
+        if ts is not None:
             return True
     return False
 
@@ -496,7 +679,7 @@ def _http_get(
     return smart_get(
         url,
         headers={"Referer": referer},
-        validator=(lambda body:valid_snapshot(url,body)) if "qt.gtimg.cn/q=" in url else None,
+        validator=(lambda body: valid_snapshot(url, body)) if "qt.gtimg.cn/q=" in url else None,
         timeout=timeout,
         encoding=encoding,
         route_group=route_group,
@@ -901,6 +1084,12 @@ def fetch_tencent_index_quote() -> dict | None:
             vol_hand = _parse_optional_float(parts[6]) or 0.0
             amt_wan = _parse_optional_float(parts[37]) or 0.0
             if price > 500:
+                _record_quote_diag(
+                    "index",
+                    ok=True,
+                    source="腾讯行情(qt.gtimg.cn)",
+                    summary=f"上证指数 {price:.2f}（时间 {parts[30] if len(parts) > 30 else ''}）",
+                )
                 return {
                     "code": "000001",
                     "name": parts[1] or "上证指数",
@@ -915,8 +1104,21 @@ def fetch_tencent_index_quote() -> dict | None:
                     "is_demo": False,
                     "time": parts[30] if len(parts) > 30 else "",
                 }
-    except Exception:
-        pass
+        _record_quote_diag(
+            "index",
+            ok=False,
+            source="腾讯行情(qt.gtimg.cn)",
+            category="INVALID_RESPONSE",
+            summary="上证指数快照缺少有效价格字段",
+        )
+    except Exception as exc:
+        _record_quote_diag(
+            "index",
+            ok=False,
+            source="腾讯行情(qt.gtimg.cn)",
+            category=_classify_quote_exception(exc),
+            summary=f"上证指数获取失败({_classify_quote_exception(exc)})",
+        )
     return None
 
 
@@ -2148,12 +2350,14 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
     out = {} if getattr(_TLS,"holding",False) else shared.recent(clean_codes)
     clean_codes=[c for c in clean_codes if c not in out]
     float_updates: dict[str, float] = {}
+    live_fetched_n = 0
+    chunk_err_code = ""
     for i in range(0, len(clean_codes), 60):
         chunk = clean_codes[i : i + 60]
         syms = [f"{get_code_exchange(c)}{c}" for c in chunk]
         url = "https://qt.gtimg.cn/q=" + ",".join(syms)
         try:
-            txt = _http_get(url, timeout=4.5, encoding="gbk",route_group=route_group)
+            txt = _http_get(url, timeout=4.5, encoding="gbk", route_group=route_group)
             for line in txt.strip().splitlines():
                 if '="' not in line:
                     continue
@@ -2203,6 +2407,7 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
                     "is_live": True,
                     "time": parts[30] if len(parts) > 30 else "",
                 }
+                live_fetched_n += 1
                 _cache_set(
                     f"qt_turn_{code}",
                     {
@@ -2213,11 +2418,17 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
                         "chg_pct": round(chg_pct, 2),
                     },
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            chunk_err_code = _classify_quote_exception(exc)
 
     shared.publish(out)
-    if getattr(_TLS,"holding",False):return out
+    if getattr(_TLS, "holding", False):
+        if clean_codes:
+            if live_fetched_n > 0 and not chunk_err_code:
+                _record_quote_diag("stock", ok=True, source="腾讯行情(qt.gtimg.cn)", live_count=live_fetched_n, fallback_count=0, demo_fallback_count=0)
+            elif chunk_err_code:
+                _record_quote_diag("stock", ok=False, source="腾讯行情(qt.gtimg.cn)", category=chunk_err_code, summary=f"持仓行情批次拉取失败({chunk_err_code})", live_count=live_fetched_n)
+        return out
     if float_updates:
         try:
             _save_float_shares_updates(float_updates)
@@ -2225,9 +2436,14 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
             pass
     # Fallback for any missing code (offline or non-trading demo)
     u_map = load_universe_map()
+    fb_n = 0
+    demo_fb_n = 0
     for c in clean_codes:
         if c not in out:
+            fb_n += 1
             bars, is_demo = load_stock_bars(c, limit=5)
+            if is_demo:
+                demo_fb_n += 1
             last = bars[-1] if bars else {"close": 10.0, "open": 10.0, "high": 10.2, "low": 9.8, "volume": 100000, "amount": 1e6, "turnover": 0.0}
             prev = bars[-2] if len(bars) >= 2 else last
             chg = (last["close"] / prev["close"] - 1) * 100 if prev["close"] > 0 else 0
@@ -2251,8 +2467,31 @@ def fetch_realtime_quotes(codes: list[str], *,route_group="domestic") -> dict[st
                 "vwap": round((last["open"] + last["close"] + last["low"] + last["high"]) / 4.0, 2),
                 "is_live": False,
                 "is_demo": is_demo,
+                "fallback_reason": chunk_err_code or "DATA_TEMP_MISSING",
                 "time": last.get("date", ""),
             }
+    if clean_codes:
+        if chunk_err_code:
+            _record_quote_diag(
+                "stock",
+                ok=False,
+                source="腾讯行情(qt.gtimg.cn)",
+                category=chunk_err_code,
+                summary=f"个股实时行情拉取异常({chunk_err_code})，成功 {live_fetched_n} 只，回退 {fb_n} 只",
+                live_count=live_fetched_n,
+                fallback_count=fb_n,
+                demo_fallback_count=demo_fb_n,
+            )
+        elif live_fetched_n > 0:
+            _record_quote_diag(
+                "stock",
+                ok=True,
+                source="腾讯行情(qt.gtimg.cn)",
+                summary=f"个股实时行情正常（成功 {live_fetched_n} 只" + (f"，本地回退 {fb_n} 只" if fb_n else "") + "）",
+                live_count=live_fetched_n,
+                fallback_count=fb_n,
+                demo_fallback_count=demo_fb_n,
+            )
     return out
 
 

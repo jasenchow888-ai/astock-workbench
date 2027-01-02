@@ -264,7 +264,7 @@ class V194QuantSuiteTests(unittest.TestCase):
         st2, b2 = _asgi_request(main_app.app, "POST", "/api/stocks/600701/rolling-forecast/run", {"trade_date": day, "research": True, "as_of": "10:30:05"})
         self.assertEqual(st2, 200)
         self.assertTrue(b2["ok"])
-        self.assertEqual(b2["generated"], 15)
+        self.assertEqual(b2["generated"], 18)
         self.assertEqual(b2["run_mode"], "research")
 
         st3, b3 = _asgi_request(main_app.app, "GET", f"/api/stocks/600701/trajectory?trade_date={day}")
@@ -276,7 +276,7 @@ class V194QuantSuiteTests(unittest.TestCase):
 
         st4, b4 = _asgi_request(main_app.app, "GET", "/api/v19/leaderboard?window_days=20")
         self.assertEqual(st4, 200)
-        self.assertEqual(len(b4["horizons"]), 5)
+        self.assertEqual(len(b4["horizons"]), 18)
 
     def test_05_concurrent_db_writes_and_full_day_dynamic_observation_windows(self):
         """Chapter 2.4 & 17: 全天观察时段判断(含午休禁假行情) + 多线程 SQLite 并发写库无锁冲突。"""

@@ -558,7 +558,11 @@ def main():
     print(f"   账本唯一 ID：{res.get('ledger_id') or '未初始化'}")
     print(f"   自动备份位置（含日志与预测冻结快照）：{res['backup_dir']}")
     print(f"   账本与预测记录核对：{res['after']['counts']}")
-    print("请使用原快捷方式启动，打开左侧「量化研究中心」。")
+    qv = target / ".quant_venv"
+    if qv.is_dir():
+        ready_ok = (qv / ".quant_ready.json").is_file()
+        print(f"   独立量化环境：已完整保留 .quant_venv（就绪标记 {'存在' if ready_ok else '待验签'}），无需重装！")
+    print("请使用原快捷方式启动，打开「看图与盯盘 -> 未来1～3日预测」或「量化研究中心」。")
     return 0
 
 

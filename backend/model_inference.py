@@ -3103,3 +3103,1039 @@ def get_daily_model_leaderboard(
             "固定共形基线与在线滚动共形并列对比；迟到、15:05前未确认与历史回填自动排除；≥30独立配对交易日才允许候选评价。"
         ),
     }
+
+
+# =====================================================================
+# v1.10.4.6 Strictly Read-Only Forecast Query, History Review & Progress
+# =====================================================================
+
+DAILY_MODEL_META: dict[str, dict[str, str]] = {
+    "naive_persistence": {
+        "display_name": "Naive Persistence（沿用收盘价基准）",
+        "short_name": "沿用收盘价基准",
+        "desc": "以最近原始收盘价作为中心点基准，用于衡量其它模型是否真正降低误差。",
+        "color": "#64748b",
+    },
+    "ridge": {
+        "display_name": "Ridge（岭回归）",
+        "short_name": "岭回归",
+        "desc": "线性 L2 正则化多因子模型，侧重稳健线性关系与低方差。",
+        "color": "#2563eb",
+    },
+    "gbr_l1": {
+        "display_name": "GBR L1（梯度提升树）",
+        "short_name": "梯度提升树",
+        "desc": "基于绝对误差损失的非线性梯度提升回归树。",
+        "color": "#059669",
+    },
+    "lightgbm_l1": {
+        "display_name": "LightGBM L1（机器学习提升树）",
+        "short_name": "LightGBM",
+        "desc": "基于 L1 损失的直方图梯度提升树，处理非线性交互特征。",
+        "color": "#d97706",
+    },
+}
+
+DAILY_HORIZON_META: dict[str, dict[str, str]] = {
+    "T+1_open": {"label": "T+1 开盘价", "short": "T+1开", "order": "1"},
+    "T+1_close": {"label": "T+1 收盘价", "short": "T+1收", "order": "2"},
+    "T+2_close": {"label": "T+2 收盘价", "short": "T+2收", "order": "3"},
+    "T+3_close": {"label": "T+3 收盘价", "short": "T+3收", "order": "4"},
+}
+
+DAILY_MODEL_ORDER = ("naive_persistence", "ridge", "gbr_l1", "lightgbm_l1")
+DAILY_HORIZON_ORDER = ("T+1_open", "T+1_close", "T+2_close", "T+3_close")
+
+
+def _open_readonly_conn():
+    """Open SQLite strictly in read-only mode (?mode=ro) so read endpoints NEVER create tables or write disk."""
+    import sqlite3
+    p = Path(str(db.DB_PATH))
+    if not p.is_file():
+        return None
+    conn = sqlite3.connect(p.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _table_exists_ro(conn, table_name: str) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table_name,)).fetchone())
+
+
+def _band_method_label(method: str) -> str:
+    m = str(method or "").strip()
+    if m == "online_causal_rolling_conformal":
+        return "在线因果滚动共形校准"
+    if m == "volatility_normalized_conformal":
+        return "固定共形校准（波动率标准化）"
+    return m or "固定共形校准"
+
+
+def _verify_status_cn(verify_status: str, *, is_preview: bool = False, forward_eligible: bool = True, record_class: str = "official_forward") -> tuple[str, str]:
+    if is_preview:
+        return "research_preview", "研究预览（未冻结）"
+    vst = str(verify_status or "pending")
+    if vst == "verified":
+        if not forward_eligible or record_class != "official_forward":
+            return "verified_excluded", "已核验（非正式前向）"
+        return "verified", "已核验"
+    if vst == "unobservable_suspended":
+        return "suspended", "确认停牌（不可核验）"
+    if vst == "unobservable_corporate_action":
+        return "corporate_action", "除权除息（不可核验）"
+    if vst == "missing_data_retry":
+        return "missing_retry", "数据暂缺待重试"
+    if not forward_eligible or record_class in ("late_forecast", "research_backfill", "expired_target"):
+        return "expired_or_late", "已记录（迟到/非正式）"
+    return "frozen_pending", "已冻结 · 待核验"
+
+
+def get_runtime_environment_summary(model_dir: Path | None = None) -> dict[str, Any]:
+    """Return runtime Python version, executable path, .quant_venv readiness, and 4-model activation status."""
+    import sys
+    exe = sys.executable or ""
+    in_quant_venv = ".quant_venv" in exe.replace("\\", "/").lower()
+    repo_root = Path(__file__).resolve().parent.parent
+    ready_file = repo_root / ".quant_venv" / ".quant_ready.json"
+    ready_info: dict[str, Any] = {}
+    if ready_file.is_file():
+        try:
+            ready_info = json.loads(ready_file.read_text(encoding="utf-8"))
+        except Exception:
+            ready_info = {}
+    bstat = get_bundle_status(model_dir)
+    dep = dependency_self_check(model_dir, run_smoke_predict=False)
+    pms = bstat.get("per_model_status") or bstat.get("models") or {}
+    models_map: dict[str, dict[str, Any]] = {}
+    active_cnt = 0
+    for m in DAILY_MODEL_ORDER:
+        meta = DAILY_MODEL_META[m]
+        if m == "naive_persistence":
+            act = True
+            reason = "内置零依赖基准模型"
+        else:
+            st = pms.get(m) or {}
+            act = bool(st.get("active"))
+            reason = str(st.get("reason") or ("已验签激活" if act else "依赖或模型文件未就绪"))
+        if act:
+            active_cnt += 1
+        models_map[m] = {
+            "model_name": m,
+            "display_name": meta["display_name"],
+            "short_name": meta["short_name"],
+            "active": act,
+            "status_label": "已激活" if act else "未激活",
+            "reason": reason,
+        }
+    return {
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "python_executable": exe,
+        "in_quant_venv": in_quant_venv,
+        "quant_venv_exists": (repo_root / ".quant_venv").is_dir(),
+        "quant_ready_verified": bool(ready_info.get("verified") or ready_info.get("ready")),
+        "quant_ready_at": str(ready_info.get("verified_at") or ""),
+        "quant_ready_python": str(ready_info.get("python_version") or ""),
+        "quant_env_status": (
+            "独立量化环境已激活"
+            if (in_quant_venv and active_cnt == len(DAILY_MODEL_ORDER))
+            else ("运行于当前环境（4模型全激活）" if active_cnt == len(DAILY_MODEL_ORDER) else "降级运行（部分模型未激活）")
+        ),
+        "models_active_count": active_cnt,
+        "models_total_count": len(DAILY_MODEL_ORDER),
+        "all_4_models_active": active_cnt == len(DAILY_MODEL_ORDER),
+        "bundle_version": (bstat.get("manifest") or {}).get("model_bundle_version") or bstat.get("bundle_version") or "",
+        "manifest_verified": bool(dep.get("json_sha_ok")),
+        "models": models_map,
+    }
+
+
+def query_daily_forecasts_readonly(
+    code: str,
+    *,
+    include_preview: bool = False,
+    signal_date: str = "",
+    now_bj: dt.datetime | None = None,
+    model_dir: Path | None = None,
+) -> dict[str, Any]:
+    """v1.10.4.6 P0: Strictly READ-ONLY query for a stock's 4-model × 4-target daily forecast.
+
+    GUARANTEES:
+    - ZERO SQLite writes (uses ?mode=ro URI; never creates tables, never verifies/updates rows, never writes events).
+    - Works for ANY stock (searched/starred/dynamic/holding) and even offline when frozen rows exist.
+    - Never overwrites frozen predictions; optional `include_preview=True` runs non-persistent in-memory research preview only.
+    - Never averages models into a fake ensemble and never emits buy/sell commands.
+    """
+    from . import market_data as _md
+
+    c6 = "".join(ch for ch in str(code or "") if ch.isdigit())[-6:]
+    if len(c6) != 6:
+        return {"ok": False, "read_only": True, "code": str(code or ""), "reason": "无效股票代码"}
+
+    ref_now = now_bj or _md.now_beijing()
+    exp_date = expected_latest_completed_trading_day(ref_now)
+    bstat = get_bundle_status(model_dir)
+    umap = _md.load_universe_map() or {}
+    stock_name = str((umap.get(c6) or {}).get("name") or c6)
+
+    db_rows: list[dict[str, Any]] = []
+    available_dates: list[str] = []
+    audited_map: dict[str, tuple[str, str]] = {}
+
+    conn = _open_readonly_conn()
+    if conn is not None:
+        try:
+            if _table_exists_ro(conn, "daily_model_forecasts"):
+                available_dates = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT DISTINCT data_source_date FROM daily_model_forecasts WHERE code=? ORDER BY data_source_date DESC LIMIT 30",
+                        (c6,),
+                    ).fetchall()
+                    if r[0]
+                ]
+                chosen_sig = str(signal_date or "").strip()[:10]
+                if not chosen_sig and available_dates:
+                    # Prefer latest date with official_forward rows if present, otherwise latest available
+                    off_row = conn.execute(
+                        "SELECT MAX(data_source_date) FROM daily_model_forecasts WHERE code=? AND record_class='official_forward' AND forward_eligible=1",
+                        (c6,),
+                    ).fetchone()
+                    chosen_sig = str(off_row[0]) if (off_row and off_row[0]) else available_dates[0]
+                if chosen_sig:
+                    db_rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            """SELECT * FROM daily_model_forecasts
+                               WHERE code=? AND data_source_date=?
+                               ORDER BY (record_class != 'official_forward'), (forward_eligible != 1), frozen_at DESC, generated_at DESC""",
+                            (c6, chosen_sig),
+                        ).fetchall()
+                    ]
+            if _table_exists_ro(conn, "daily_forecast_audit") and db_rows:
+                pids = [str(r["prediction_id"]) for r in db_rows]
+                ph = ",".join("?" for _ in pids)
+                for ar in conn.execute(
+                    f"SELECT prediction_id, audit_status, reason FROM daily_forecast_audit WHERE prediction_id IN ({ph})",
+                    pids,
+                ).fetchall():
+                    audited_map[str(ar[0])] = (str(ar[1] or ""), str(ar[2] or ""))
+        finally:
+            conn.close()
+
+    # Build model × horizon grid from frozen rows
+    grid: dict[str, dict[str, dict[str, Any]]] = {m: {} for m in DAILY_MODEL_ORDER}
+    meta_anchor: dict[str, Any] = {}
+
+    for r in db_rows:
+        m = str(r.get("model_name") or "")
+        h = str(r.get("horizon") or "")
+        if m not in grid or h not in DAILY_HORIZON_META or h in grid[m]:
+            continue
+        pid = str(r.get("prediction_id") or "")
+        aud_st, aud_rsn = audited_map.get(pid, (str(r.get("audit_status") or "clean"), str(r.get("audit_reason") or "")))
+        rc = str(r.get("record_class") or "official_forward")
+        fe = bool(int(r.get("forward_eligible") or 0) == 1) and aud_st in ("", "clean")
+        ref_p = float(r.get("ref_price") or 0.0)
+        pred_p = float(r.get("pred_price") or 0.0)
+        chg_pct = round((pred_p / ref_p - 1.0) * 100.0, 3) if ref_p > 0 and pred_p > 0 else None
+        st_code, st_label = _verify_status_cn(str(r.get("verify_status") or "pending"), is_preview=False, forward_eligible=fe, record_class=rc)
+        entry = {
+            "prediction_id": pid,
+            "model_name": m,
+            "display_name": DAILY_MODEL_META[m]["display_name"],
+            "short_name": DAILY_MODEL_META[m]["short_name"],
+            "horizon": h,
+            "horizon_label": DAILY_HORIZON_META[h]["label"],
+            "target_date": str(r.get("target_date") or ""),
+            "target_time": str(r.get("target_time") or ("09:30" if h == "T+1_open" else "15:00")),
+            "anchor_price": round(ref_p, 4) if ref_p > 0 else None,
+            "pred_price": round(pred_p, 4) if pred_p > 0 else None,
+            "pred_chg_pct": chg_pct,
+            "pred_low80": round(float(r["pred_low80"]), 4) if r.get("pred_low80") is not None else None,
+            "pred_high80": round(float(r["pred_high80"]), 4) if r.get("pred_high80") is not None else None,
+            "pred_low90": round(float(r["pred_low90"]), 4) if r.get("pred_low90") is not None else None,
+            "pred_high90": round(float(r["pred_high90"]), 4) if r.get("pred_high90") is not None else None,
+            "model_version": str(r.get("model_version") or ""),
+            "feature_mode": str(r.get("feature_mode") or ""),
+            "info_cutoff": str(r.get("info_cutoff") or ""),
+            "generated_at": str(r.get("generated_at") or ""),
+            "frozen_at": str(r.get("frozen_at") or r.get("generated_at") or ""),
+            "price_basis": str(r.get("price_basis") or "unknown"),
+            "price_basis_source": str(r.get("price_basis_source") or ""),
+            "band_method": str(r.get("band_method") or "volatility_normalized_conformal"),
+            "band_method_label": _band_method_label(str(r.get("band_method") or "")),
+            "verify_status": str(r.get("verify_status") or "pending"),
+            "status_code": st_code,
+            "status_label": st_label,
+            "actual_price": round(float(r["actual_price"]), 4) if r.get("actual_price") is not None else None,
+            "abs_error": round(float(r["abs_error"]), 4) if r.get("abs_error") is not None else None,
+            "rel_error_pct": round(100.0 * float(r["abs_error"]) / float(r["actual_price"]), 3)
+            if (r.get("abs_error") is not None and r.get("actual_price") and float(r["actual_price"]) > 0)
+            else None,
+            "in_80": int(r["in_80"]) if r.get("in_80") is not None else None,
+            "in_90": int(r["in_90"]) if r.get("in_90") is not None else None,
+            "verified_at": str(r.get("verified_at") or ""),
+            "verify_note": str(r.get("verify_note") or ""),
+            "record_class": rc,
+            "forward_eligible": fe,
+            "audit_status": aud_st,
+            "audit_reason": aud_rsn,
+            "is_preview": False,
+            "frozen": True,
+        }
+        grid[m][h] = entry
+        if not meta_anchor:
+            meta_anchor = {
+                "signal_date": str(r.get("data_source_date") or ""),
+                "anchor_price": entry["anchor_price"],
+                "info_cutoff": entry["info_cutoff"],
+                "generated_at": entry["generated_at"],
+                "frozen_at": entry["frozen_at"],
+                "price_basis": entry["price_basis"],
+                "price_basis_source": entry["price_basis_source"],
+                "feature_mode": entry["feature_mode"],
+                "model_version": entry["model_version"],
+                "band_method": entry["band_method"],
+                "band_method_label": entry["band_method_label"],
+            }
+
+    frozen_available = any(bool(grid[m]) for m in DAILY_MODEL_ORDER)
+    preview_used = False
+    preview_reason = ""
+    local_freshness: dict[str, Any] = {}
+
+    if (not frozen_available) and include_preview:
+        # Strictly non-persistent research preview using LOCAL verified raw bars only (ZERO DB writes, ZERO remote refresh!)
+        fresh_res = _md.load_stock_bars_for_forecast(c6, now_bj=ref_now, allow_remote_refresh=False)
+        local_freshness = {
+            "fresh": bool(fresh_res.get("fresh")),
+            "status": str(fresh_res.get("status") or ""),
+            "source": str(fresh_res.get("source") or ""),
+            "price_basis": str(fresh_res.get("price_basis") or "unknown"),
+            "price_basis_source": str(fresh_res.get("price_basis_source") or ""),
+            "last_date": str(fresh_res.get("last_date") or ""),
+            "expected_date": str(fresh_res.get("expected_date") or exp_date),
+            "reason": str(fresh_res.get("reason") or ""),
+        }
+        if fresh_res.get("ok") and fresh_res.get("bars") and not fresh_res.get("is_demo"):
+            idx_b, idx_demo = _md.load_index_bars()
+            fmap = _md.load_fundamentals_map() or {}
+            sec = str((fmap.get(c6) or {}).get("sector") or (umap.get(c6) or {}).get("sector") or "")
+            pv = predict_parallel_t1_t3(
+                c6,
+                fresh_res["bars"],
+                index_bars=None if idx_demo else idx_b,
+                sector=sec,
+                stock_name=stock_name,
+                now_bj=ref_now,
+                clock_fn=lambda: ref_now,
+                persist_frozen=False,
+                run_mode="research_backfill",
+                price_basis=fresh_res.get("price_basis"),
+                price_basis_source=fresh_res.get("price_basis_source"),
+                price_basis_evidence=fresh_res.get("price_basis_evidence"),
+                model_dir=model_dir,
+            )
+            if pv.get("ok"):
+                preview_used = True
+                ref_p = float(pv.get("anchor_price") or pv.get("last_close") or 0.0)
+                meta_anchor = {
+                    "signal_date": str(pv.get("signal_date") or fresh_res.get("last_date") or ""),
+                    "anchor_price": round(ref_p, 4) if ref_p > 0 else None,
+                    "info_cutoff": str(pv.get("info_cutoff") or ""),
+                    "generated_at": str(pv.get("generated_at") or ref_now.strftime("%Y-%m-%d %H:%M:%S")),
+                    "frozen_at": "",
+                    "price_basis": str(fresh_res.get("price_basis") or "unknown"),
+                    "price_basis_source": str(fresh_res.get("price_basis_source") or ""),
+                    "feature_mode": str(pv.get("feature_mode") or ""),
+                    "model_version": str(pv.get("bundle_version") or ""),
+                    "band_method": "volatility_normalized_conformal",
+                    "band_method_label": "固定共形校准（研究预览）",
+                }
+                for h_key in DAILY_HORIZON_ORDER:
+                    h_obj = (pv.get("horizons") or {}).get(h_key) or {}
+                    t_date = str(h_obj.get("target_date") or "")
+                    t_time = str(h_obj.get("target_time") or ("09:30" if h_key == "T+1_open" else "15:00"))
+                    for m_name, m_obj in (h_obj.get("models") or {}).items():
+                        if m_name not in grid:
+                            continue
+                        pp = m_obj.get("pred_price")
+                        chg = round((float(pp) / ref_p - 1.0) * 100.0, 3) if (pp and ref_p > 0) else None
+                        bm = str(m_obj.get("band_method") or "volatility_normalized_conformal")
+                        grid[m_name][h_key] = {
+                            "prediction_id": "",
+                            "model_name": m_name,
+                            "display_name": DAILY_MODEL_META[m_name]["display_name"],
+                            "short_name": DAILY_MODEL_META[m_name]["short_name"],
+                            "horizon": h_key,
+                            "horizon_label": DAILY_HORIZON_META[h_key]["label"],
+                            "target_date": t_date,
+                            "target_time": t_time,
+                            "anchor_price": round(ref_p, 4) if ref_p > 0 else None,
+                            "pred_price": round(float(pp), 4) if pp is not None else None,
+                            "pred_chg_pct": chg,
+                            "pred_low80": round(float(m_obj["low80"]), 4) if m_obj.get("low80") is not None else None,
+                            "pred_high80": round(float(m_obj["high80"]), 4) if m_obj.get("high80") is not None else None,
+                            "pred_low90": round(float(m_obj["low90"]), 4) if m_obj.get("low90") is not None else None,
+                            "pred_high90": round(float(m_obj["high90"]), 4) if m_obj.get("high90") is not None else None,
+                            "model_version": str(pv.get("bundle_version") or ""),
+                            "feature_mode": str(pv.get("feature_mode") or ""),
+                            "info_cutoff": str(pv.get("info_cutoff") or ""),
+                            "generated_at": str(pv.get("generated_at") or ""),
+                            "frozen_at": "",
+                            "price_basis": str(fresh_res.get("price_basis") or "unknown"),
+                            "price_basis_source": str(fresh_res.get("price_basis_source") or ""),
+                            "band_method": bm,
+                            "band_method_label": _band_method_label(bm),
+                            "verify_status": "preview",
+                            "status_code": "research_preview",
+                            "status_label": "研究预览（未冻结，不计入前向成绩）",
+                            "actual_price": None,
+                            "abs_error": None,
+                            "rel_error_pct": None,
+                            "in_80": None,
+                            "in_90": None,
+                            "verified_at": "",
+                            "verify_note": "即时非持久化研究预览，未写入正式前向库",
+                            "record_class": "research_preview",
+                            "forward_eligible": False,
+                            "audit_status": "preview_only",
+                            "audit_reason": "",
+                            "is_preview": True,
+                            "frozen": False,
+                        }
+            else:
+                preview_reason = str(pv.get("reason") or "研究预览生成失败")
+        else:
+            preview_reason = str(fresh_res.get("reason") or "本地缺少可追溯的原始未复权确认日线，无法生成研究预览")
+
+    # Fill out per-model status objects for all 4 models so UI always shows all 4 models honestly
+    models_out: list[dict[str, Any]] = []
+    horizons_summary: dict[str, dict[str, Any]] = {
+        h: {"horizon": h, "label": DAILY_HORIZON_META[h]["label"], "short": DAILY_HORIZON_META[h]["short"], "target_date": "", "target_time": "09:30" if h == "T+1_open" else "15:00", "models": {}}
+        for h in DAILY_HORIZON_ORDER
+    }
+
+    pms_ro = bstat.get("per_model_status") or bstat.get("models") or {}
+    for m in DAILY_MODEL_ORDER:
+        m_meta = DAILY_MODEL_META[m]
+        st_b = pms_ro.get(m) or {}
+        is_active = True if m == "naive_persistence" else bool(st_b.get("active"))
+        inact_reason = "" if is_active else str(st_b.get("reason") or "模型依赖未就绪或未激活")
+        h_entries = {}
+        for h in DAILY_HORIZON_ORDER:
+            cell = grid[m].get(h)
+            if cell:
+                h_entries[h] = cell
+                if cell.get("target_date") and not horizons_summary[h]["target_date"]:
+                    horizons_summary[h]["target_date"] = cell["target_date"]
+                horizons_summary[h]["models"][m] = cell
+            else:
+                if not is_active:
+                    sc, sl = "inactive", "未激活"
+                    note = inact_reason
+                elif not frozen_available and not preview_used:
+                    sc, sl = "not_frozen", "尚未冻结"
+                    note = preview_reason or "后台尚未在正式冻结窗口生成该股预测（可点击查看研究预览，不入正式库）"
+                else:
+                    sc, sl = "data_insufficient", "数据不足"
+                    note = "该周期暂无可用预测记录"
+                placeholder = {
+                    "model_name": m,
+                    "display_name": m_meta["display_name"],
+                    "short_name": m_meta["short_name"],
+                    "horizon": h,
+                    "horizon_label": DAILY_HORIZON_META[h]["label"],
+                    "target_date": horizons_summary[h]["target_date"],
+                    "target_time": "09:30" if h == "T+1_open" else "15:00",
+                    "anchor_price": meta_anchor.get("anchor_price"),
+                    "pred_price": None,
+                    "pred_chg_pct": None,
+                    "pred_low80": None,
+                    "pred_high80": None,
+                    "pred_low90": None,
+                    "pred_high90": None,
+                    "status_code": sc,
+                    "status_label": sl,
+                    "verify_note": note,
+                    "is_preview": False,
+                    "frozen": False,
+                    "forward_eligible": False,
+                }
+                h_entries[h] = placeholder
+                horizons_summary[h]["models"][m] = placeholder
+
+        models_out.append({
+            "model_name": m,
+            "display_name": m_meta["display_name"],
+            "short_name": m_meta["short_name"],
+            "description": m_meta["desc"],
+            "color": m_meta["color"],
+            "active": is_active,
+            "inactive_reason": inact_reason,
+            "horizons": h_entries,
+        })
+
+    # Freshness summary for UI badge
+    sig_d = str(meta_anchor.get("signal_date") or "")
+    if frozen_available:
+        if sig_d == exp_date:
+            fresh_lbl = f"已冻结（锚定最新已完成交易日 {sig_d}）"
+            fresh_state = "fresh_frozen"
+        else:
+            fresh_lbl = f"历史已冻结（锚定 {sig_d}，最新交易日 {exp_date}；离线可读）"
+            fresh_state = "historical_frozen"
+    elif preview_used:
+        fresh_lbl = f"即时研究预览（基于本地 {sig_d} 原始日线，未冻结、不计入前向成绩）"
+        fresh_state = "research_preview"
+    else:
+        fresh_lbl = "尚未冻结正式预测（当前为严格只读查询，不会触发写入）"
+        fresh_state = "not_frozen"
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "code": c6,
+        "name": stock_name,
+        "protocol_version": FORWARD_PROTOCOL_VERSION,
+        "expected_latest_trading_day": exp_date,
+        "queried_at": ref_now.strftime("%Y-%m-%d %H:%M:%S"),
+        "frozen_available": frozen_available,
+        "preview_used": preview_used,
+        "preview_reason": preview_reason,
+        "available_signal_dates": available_dates,
+        "freshness_state": fresh_state,
+        "freshness_label": fresh_lbl,
+        "local_freshness": local_freshness,
+        "meta": meta_anchor,
+        "models": models_out,
+        "horizons": horizons_summary,
+        "horizon_order": list(DAILY_HORIZON_ORDER),
+        "model_order": list(DAILY_MODEL_ORDER),
+        "disclaimer": (
+            "研究参考说明：图中各模型连接线仅用于辅助对比 T+1开盘、T+1收盘、T+2收盘、T+3收盘四个离散目标点，"
+            "不代表盘中分钟级走势路径；绝不将四模型简单平均冒充已验证融合模型，模型方向一致也不构成买卖指令或胜率保证。"
+        ),
+    }
+
+
+def query_stock_forecast_history_readonly(
+    code: str = "",
+    *,
+    trade_date: str = "",
+    model_name: str = "",
+    limit: int = 150,
+) -> dict[str, Any]:
+    """v1.10.4.6 P1 (§8): Strictly READ-ONLY historical forecast review across V0/V1/V2 + 1~60m rolling + T+1..T+3 4-model.
+
+    NEVER recomputes historical forecasts; reads only originally frozen records from SQLite (?mode=ro).
+    """
+    c6 = "".join(ch for ch in str(code or "") if ch.isdigit())[-6:] if str(code or "").strip() else ""
+    td_filter = str(trade_date or "").strip()[:10]
+    m_filter = str(model_name or "").strip()
+
+    trajectory_items: list[dict[str, Any]] = []
+    rolling_items: list[dict[str, Any]] = []
+    daily_items: list[dict[str, Any]] = []
+    available_dates: set[str] = set()
+    available_stocks: set[str] = set()
+
+    conn = _open_readonly_conn()
+    if conn is not None:
+        try:
+            # 1) Available stocks & dates across all 3 layers
+            for tbl, dcol in (
+                ("forecast_versions", "trade_date"),
+                ("rolling_predictions", "trade_date"),
+                ("daily_model_forecasts", "data_source_date"),
+            ):
+                if not _table_exists_ro(conn, tbl):
+                    continue
+                for r in conn.execute(f"SELECT DISTINCT code FROM {tbl} ORDER BY code ASC LIMIT 200").fetchall():
+                    if r[0]:
+                        available_stocks.add(str(r[0]))
+                if c6:
+                    for r in conn.execute(f"SELECT DISTINCT {dcol} FROM {tbl} WHERE code=? ORDER BY {dcol} DESC LIMIT 60", (c6,)).fetchall():
+                        if r[0]:
+                            available_dates.add(str(r[0]))
+                else:
+                    for r in conn.execute(f"SELECT DISTINCT {dcol} FROM {tbl} ORDER BY {dcol} DESC LIMIT 60").fetchall():
+                        if r[0]:
+                            available_dates.add(str(r[0]))
+
+            # 2) Layer 1: V0/V1/V2 frozen trajectory + daily outcome
+            if _table_exists_ro(conn, "forecast_versions") and (not m_filter or m_filter.upper() in ("V0", "V1", "V2", "TRAJECTORY")):
+                w, args = [], []
+                if c6:
+                    w.append("v.code=?"); args.append(c6)
+                if td_filter:
+                    w.append("v.trade_date=?"); args.append(td_filter)
+                if m_filter.upper() in ("V0", "V1", "V2"):
+                    w.append("v.version=?"); args.append(m_filter.upper())
+                has_out = _table_exists_ro(conn, "forecast_daily_outcomes")
+                if has_out:
+                    sql = (
+                        "SELECT v.code, v.trade_date, v.version, v.created_at, v.data_cutoff, v.naive_baseline, "
+                        "v.trajectory_kind, v.run_mode, v.body_json, "
+                        "o.actual_open, o.actual_high, o.actual_low, o.actual_close, o.close_ae, o.in_close_interval, o.evaluated_at "
+                        "FROM forecast_versions v LEFT JOIN forecast_daily_outcomes o "
+                        "ON v.code=o.code AND v.trade_date=o.trade_date AND v.version=o.version"
+                        + (" WHERE " + " AND ".join(w) if w else "")
+                        + " ORDER BY v.trade_date DESC, v.version ASC LIMIT ?"
+                    )
+                else:
+                    sql = (
+                        "SELECT v.code, v.trade_date, v.version, v.created_at, v.data_cutoff, v.naive_baseline, "
+                        "v.trajectory_kind, v.run_mode, v.body_json "
+                        "FROM forecast_versions v"
+                        + (" WHERE " + " AND ".join(w) if w else "")
+                        + " ORDER BY v.trade_date DESC, v.version ASC LIMIT ?"
+                    )
+                for r in conn.execute(sql, [*args, limit]).fetchall():
+                    d = dict(r)
+                    body = {}
+                    try:
+                        body = json.loads(d.pop("body_json", "{}") or "{}")
+                    except Exception:
+                        body = {}
+                    pred_close = body.get("pred_close") or body.get("expected_close")
+                    pred_open = body.get("pred_open") or body.get("expected_open")
+                    close_band = body.get("close_band") or body.get("close_range") or [None, None]
+                    act_close = d.get("actual_close")
+                    abs_err = round(float(d["close_ae"]), 4) if d.get("close_ae") is not None else (
+                        round(abs(float(pred_close) - float(act_close)), 4) if (pred_close and act_close) else None
+                    )
+                    rel_pct = round(100.0 * abs_err / float(act_close), 3) if (abs_err is not None and act_close and float(act_close) > 0) else None
+                    is_off = str(d.get("run_mode") or "live_official") == "live_official"
+                    trajectory_items.append({
+                        "layer": "trajectory_v0_v2",
+                        "code": d["code"],
+                        "trade_date": d["trade_date"],
+                        "version": d["version"],
+                        "model_name": f"盘前推演 {d['version']}",
+                        "info_cutoff": d["data_cutoff"],
+                        "frozen_at": d["created_at"],
+                        "verified_at": str(d.get("evaluated_at") or ""),
+                        "pred_open": pred_open,
+                        "pred_price": pred_close,
+                        "pred_low": close_band[0] if isinstance(close_band, (list, tuple)) and len(close_band) >= 2 else None,
+                        "pred_high": close_band[1] if isinstance(close_band, (list, tuple)) and len(close_band) >= 2 else None,
+                        "actual_open": d.get("actual_open"),
+                        "actual_price": act_close,
+                        "abs_error": abs_err,
+                        "rel_error_pct": rel_pct,
+                        "in_band": d.get("in_close_interval"),
+                        "status_label": "已核验" if act_close is not None else "待核验",
+                        "forward_eligible": is_off,
+                        "run_mode": d.get("run_mode") or "live_official",
+                    })
+
+            # 3) Layer 2: 1/3/5/15/30/60m frozen rolling predictions
+            if _table_exists_ro(conn, "rolling_predictions"):
+                w, args = [], []
+                if c6:
+                    w.append("r.code=?"); args.append(c6)
+                if td_filter:
+                    w.append("r.trade_date=?"); args.append(td_filter)
+                if m_filter and m_filter not in ("V0", "V1", "V2", "TRAJECTORY") and m_filter not in DAILY_MODEL_META:
+                    w.append("r.model_name=?"); args.append(m_filter)
+                has_ra = _table_exists_ro(conn, "rolling_prediction_audit")
+                if not (m_filter in ("V0", "V1", "V2", "TRAJECTORY") or m_filter in DAILY_MODEL_META):
+                    from . import rolling_models as _rm
+                    sql = (
+                        "SELECT r.*, " + ("a.reason AS audit_reason " if has_ra else "'' AS audit_reason ")
+                        + "FROM rolling_predictions r "
+                        + ("LEFT JOIN rolling_prediction_audit a ON a.pred_id=r.pred_id " if has_ra else "")
+                        + ("WHERE " + " AND ".join(w) + " " if w else "")
+                        + "ORDER BY r.trade_date DESC, r.data_cutoff_time DESC, r.horizon_min ASC LIMIT ?"
+                    )
+                    for row in conn.execute(sql, [*args, limit]).fetchall():
+                        r = dict(row)
+                        fam = str(r.get("model_family") or r.get("model_name") or "").split("_")[0]
+                        mf = str(r.get("model_family") or r.get("model_name") or "")
+                        lbl = _rm.LABELS.get(mf, mf)
+                        aud = str(r.get("audit_reason") or "")
+                        is_live = str(r.get("run_mode") or "live") == "live" and not aud and int(r.get("is_cross_session") or 0) == 0
+                        st = str(r.get("status") or "pending")
+                        st_cn = {
+                            "verified": "已核验",
+                            "pending": "待核验",
+                            "unobservable": "停牌/数据缺失（不可核验）",
+                            "expired_unverified": "过期未核验",
+                        }.get(st, st)
+                        rolling_items.append({
+                            "layer": "intraday_rolling",
+                            "code": r["code"],
+                            "trade_date": r["trade_date"],
+                            "horizon_min": int(r["horizon_min"]),
+                            "model_name": mf,
+                            "model_label": f"{r['horizon_min']}分钟 · {lbl}",
+                            "info_cutoff": f"{r['trade_date']} {r['data_cutoff_time']}",
+                            "target_time": f"{r['trade_date']} {r['target_time']}",
+                            "frozen_at": str(r.get("issued_at") or ""),
+                            "verified_at": str(r.get("verified_at") or ""),
+                            "pred_price": r.get("pred_price"),
+                            "pred_low": r.get("pred_low"),
+                            "pred_high": r.get("pred_high"),
+                            "actual_price": r.get("actual_price"),
+                            "abs_error": round(float(r["abs_error"]), 4) if r.get("abs_error") is not None else None,
+                            "rel_error_pct": round(100.0 * float(r["rel_error"]), 3) if r.get("rel_error") is not None else None,
+                            "in_band": r.get("in_band"),
+                            "status": st,
+                            "status_label": st_cn + (f"（已排除:{aud}）" if aud else ""),
+                            "forward_eligible": is_live,
+                            "verify_note": str(r.get("verify_note") or aud or ""),
+                        })
+
+            # 4) Layer 3: T+1..T+3 4-model daily forecasts
+            if _table_exists_ro(conn, "daily_model_forecasts") and m_filter not in ("V0", "V1", "V2", "TRAJECTORY", "ewma_log_return", "momentum_reversion", "kalman_local_trend"):
+                w, args = [], []
+                if c6:
+                    w.append("d.code=?"); args.append(c6)
+                if td_filter:
+                    w.append("(d.data_source_date=? OR d.target_date=?)"); args.extend([td_filter, td_filter])
+                if m_filter and m_filter in DAILY_MODEL_META:
+                    w.append("d.model_name=?"); args.append(m_filter)
+                has_da = _table_exists_ro(conn, "daily_forecast_audit")
+                sql = (
+                    "SELECT d.*, " + ("a.audit_status AS tbl_audit_status, a.reason AS tbl_audit_reason " if has_da else "'' AS tbl_audit_status, '' AS tbl_audit_reason ")
+                    + "FROM daily_model_forecasts d "
+                    + ("LEFT JOIN daily_forecast_audit a ON a.prediction_id=d.prediction_id " if has_da else "")
+                    + ("WHERE " + " AND ".join(w) + " " if w else "")
+                    + "ORDER BY d.data_source_date DESC, d.target_date ASC, d.horizon ASC, d.model_name ASC LIMIT ?"
+                )
+                for row in conn.execute(sql, [*args, limit]).fetchall():
+                    r = dict(row)
+                    m = str(r.get("model_name") or "")
+                    h = str(r.get("horizon") or "")
+                    rc = str(r.get("record_class") or "official_forward")
+                    aud_st = str(r.get("tbl_audit_status") or r.get("audit_status") or "clean")
+                    fe = bool(int(r.get("forward_eligible") or 0) == 1) and aud_st in ("", "clean") and rc == "official_forward"
+                    sc, sl = _verify_status_cn(str(r.get("verify_status") or "pending"), forward_eligible=fe, record_class=rc)
+                    act_p = r.get("actual_price")
+                    ae = r.get("abs_error")
+                    rel_pct = round(100.0 * float(ae) / float(act_p), 3) if (ae is not None and act_p and float(act_p) > 0) else None
+                    daily_items.append({
+                        "layer": "daily_4model",
+                        "prediction_id": r["prediction_id"],
+                        "code": r["code"],
+                        "signal_date": r["data_source_date"],
+                        "target_date": r["target_date"],
+                        "target_time": r["target_time"],
+                        "horizon": h,
+                        "horizon_label": DAILY_HORIZON_META.get(h, {}).get("label", h),
+                        "model_name": m,
+                        "model_label": DAILY_MODEL_META.get(m, {}).get("short_name", m),
+                        "model_version": r["model_version"],
+                        "feature_mode": r["feature_mode"],
+                        "band_method": r["band_method"],
+                        "band_method_label": _band_method_label(r["band_method"]),
+                        "info_cutoff": r["info_cutoff"],
+                        "generated_at": r["generated_at"],
+                        "frozen_at": r.get("frozen_at") or r["generated_at"],
+                        "verified_at": str(r.get("verified_at") or ""),
+                        "anchor_price": r["ref_price"],
+                        "pred_price": r["pred_price"],
+                        "pred_low80": r["pred_low80"],
+                        "pred_high80": r["pred_high80"],
+                        "pred_low90": r["pred_low90"],
+                        "pred_high90": r["pred_high90"],
+                        "actual_price": act_p,
+                        "abs_error": round(float(ae), 4) if ae is not None else None,
+                        "rel_error_pct": rel_pct,
+                        "in_80": r.get("in_80"),
+                        "in_90": r.get("in_90"),
+                        "verify_status": r["verify_status"],
+                        "status_code": sc,
+                        "status_label": sl,
+                        "forward_eligible": fe,
+                        "record_class": rc,
+                        "audit_status": aud_st,
+                        "verify_note": str(r.get("verify_note") or r.get("tbl_audit_reason") or ""),
+                    })
+        finally:
+            conn.close()
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "code": c6,
+        "trade_date": td_filter,
+        "model_name": m_filter,
+        "available_dates": sorted(available_dates, reverse=True),
+        "available_stocks": sorted(available_stocks),
+        "counts": {
+            "trajectory": len(trajectory_items),
+            "rolling": len(rolling_items),
+            "daily": len(daily_items),
+            "total": len(trajectory_items) + len(rolling_items) + len(daily_items),
+        },
+        "trajectory": trajectory_items,
+        "rolling": rolling_items,
+        "daily": daily_items,
+        "note": "仅读取 SQLite 中原始冻结记录，绝不事后重算冒充当时预测；缺失记录如实标注缺失，停牌/除权/暂缺分别标注。",
+    }
+
+
+def export_stock_forecast_history_readonly(
+    code: str = "",
+    *,
+    trade_date: str = "",
+    model_name: str = "",
+    fmt: str = "md",
+) -> tuple[str, str, str]:
+    """Export strictly sanitized (ZERO secrets/paths/ledger) historical frozen forecasts as Markdown or CSV."""
+    import csv
+    import io
+    from . import market_data as _md
+
+    data = query_stock_forecast_history_readonly(code, trade_date=trade_date, model_name=model_name, limit=500)
+    c_tag = data["code"] or "all"
+    d_tag = data["trade_date"] or "all_dates"
+    now_s = _md.now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+
+    if str(fmt).lower() == "csv":
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow([
+            "layer", "code", "signal_or_trade_date", "target_date_or_time", "horizon", "model_name",
+            "pred_price", "pred_low", "pred_high", "actual_price", "abs_error", "rel_error_pct",
+            "in_band", "info_cutoff", "frozen_at", "verified_at", "forward_eligible", "status", "note",
+        ])
+        for r in data["daily"]:
+            w.writerow([
+                "daily_4model", r["code"], r["signal_date"], f"{r['target_date']} {r['target_time']}",
+                r["horizon"], r["model_name"], r["pred_price"], r["pred_low80"], r["pred_high80"],
+                r["actual_price"], r["abs_error"], r["rel_error_pct"], r["in_80"],
+                r["info_cutoff"], r["frozen_at"], r["verified_at"], int(bool(r["forward_eligible"])),
+                r["status_label"], r["verify_note"],
+            ])
+        for r in data["rolling"]:
+            w.writerow([
+                "intraday_rolling", r["code"], r["trade_date"], r["target_time"],
+                f"{r['horizon_min']}m", r["model_name"], r["pred_price"], r["pred_low"], r["pred_high"],
+                r["actual_price"], r["abs_error"], r["rel_error_pct"], r["in_band"],
+                r["info_cutoff"], r["frozen_at"], r["verified_at"], int(bool(r["forward_eligible"])),
+                r["status_label"], r["verify_note"],
+            ])
+        for r in data["trajectory"]:
+            w.writerow([
+                "trajectory_v0_v2", r["code"], r["trade_date"], r["trade_date"],
+                r["version"], r["model_name"], r["pred_price"], r["pred_low"], r["pred_high"],
+                r["actual_price"], r["abs_error"], r["rel_error_pct"], r["in_band"],
+                r["info_cutoff"], r["frozen_at"], r["verified_at"], int(bool(r["forward_eligible"])),
+                r["status_label"], r["run_mode"],
+            ])
+        return buf.getvalue(), "text/csv; charset=utf-8", f"forecast_review_{c_tag}_{d_tag}.csv"
+
+    # Markdown report (sanitized, ready for GPT/Gemini cross-audit)
+    lines = [
+        f"# 历史冻结预测复盘导出（脱敏）",
+        "",
+        f"- 导出时间（北京时间）：{now_s}",
+        f"- 筛选条件：股票 `{c_tag}` ｜ 日期 `{d_tag}` ｜ 模型 `{data['model_name'] or '全部'}`",
+        f"- 协议版本：`{FORWARD_PROTOCOL_VERSION}`（仅读取原始冻结记录，未重算、不含任何密钥或个人账本明细）",
+        f"- 记录汇总：日线四模型 {data['counts']['daily']} 条 ｜ 盘中1~60m滚动 {data['counts']['rolling']} 条 ｜ V0/V1/V2推演 {data['counts']['trajectory']} 条",
+        "",
+    ]
+    lines.append("## 一、未来1～3日四模型冻结预测与核验")
+    if not data["daily"]:
+        lines.append("- （无匹配记录）")
+    else:
+        lines.append("| 股票 | 信号日 | 目标 | 模型 | 预测价 | 80%区间 | 实际价 | 绝对误差 | 相对误差% | 命中80% | 信息截止 | 冻结时间 | 前向资格 | 状态 |")
+        lines.append("|---|---|---|---|---:|---|---:|---:|---:|---|---|---|---|---|")
+        for r in data["daily"]:
+            band = f"{r['pred_low80']}~{r['pred_high80']}" if r["pred_low80"] is not None else "--"
+            in80_s = "是" if r["in_80"] == 1 else ("否" if r["in_80"] == 0 else "--")
+            lines.append(
+                f"| {r['code']} | {r['signal_date']} | {r['horizon']}({r['target_date']}) | {r['model_name']} | "
+                f"{r['pred_price']} | {band} | {r['actual_price'] if r['actual_price'] is not None else '--'} | "
+                f"{r['abs_error'] if r['abs_error'] is not None else '--'} | {r['rel_error_pct'] if r['rel_error_pct'] is not None else '--'} | "
+                f"{in80_s} | {r['info_cutoff']} | {r['frozen_at']} | {'正式' if r['forward_eligible'] else '排除'} | {r['status_label']} |"
+            )
+    lines.append("")
+    lines.append("## 二、盘中 1/3/5/15/30/60 分钟滚动预测")
+    if not data["rolling"]:
+        lines.append("- （无匹配记录）")
+    else:
+        lines.append("| 股票 | 日期 | 周期 | 模型 | 预测价 | 参考区间 | 实际价 | 绝对误差 | 相对误差% | 命中 | 信息截止 | 目标时间 | 资格 | 状态 |")
+        lines.append("|---|---|---:|---|---:|---|---:|---:|---:|---|---|---|---|---|")
+        for r in data["rolling"]:
+            band = f"{r['pred_low']}~{r['pred_high']}" if r["pred_low"] is not None else "--"
+            inb = "是" if r["in_band"] == 1 else ("否" if r["in_band"] == 0 else "--")
+            lines.append(
+                f"| {r['code']} | {r['trade_date']} | {r['horizon_min']}m | {r['model_name']} | {r['pred_price']} | {band} | "
+                f"{r['actual_price'] if r['actual_price'] is not None else '--'} | {r['abs_error'] if r['abs_error'] is not None else '--'} | "
+                f"{r['rel_error_pct'] if r['rel_error_pct'] is not None else '--'} | {inb} | {r['info_cutoff']} | {r['target_time']} | "
+                f"{'正式' if r['forward_eligible'] else '排除'} | {r['status_label']} |"
+            )
+    lines.append("")
+    lines.append("## 三、盘前 V0 / 竞价 V1 / 午盘 V2 推演")
+    if not data["trajectory"]:
+        lines.append("- （无匹配记录）")
+    else:
+        lines.append("| 股票 | 日期 | 版本 | 预计收盘 | 收盘区间 | 实际收盘 | 绝对误差 | 相对误差% | 冻结时间 | 资格 | 状态 |")
+        lines.append("|---|---|---|---|---|---:|---:|---:|---|---|---|")
+        for r in data["trajectory"]:
+            band = f"{r['pred_low']}~{r['pred_high']}" if r["pred_low"] is not None else "--"
+            lines.append(
+                f"| {r['code']} | {r['trade_date']} | {r['version']} | {r['pred_price'] if r['pred_price'] is not None else '--'} | {band} | "
+                f"{r['actual_price'] if r['actual_price'] is not None else '--'} | {r['abs_error'] if r['abs_error'] is not None else '--'} | "
+                f"{r['rel_error_pct'] if r['rel_error_pct'] is not None else '--'} | {r['frozen_at']} | "
+                f"{'正式' if r['forward_eligible'] else '排除'} | {r['status_label']} |"
+            )
+    return "\n".join(lines) + "\n", "text/markdown; charset=utf-8", f"forecast_review_{c_tag}_{d_tag}.md"
+
+
+def get_forward_progress_summary(model_dir: Path | None = None) -> dict[str, Any]:
+    """v1.10.4.6 P1 (§7/§9): Strictly READ-ONLY summary of 2027 forward milestones, today-cumulative deduplicated counts,
+    minute-archive complete trading days (with stock coverage & completeness criteria), and runtime environment."""
+    from . import market_data as _md
+
+    now_bj = _md.now_beijing()
+    today_str = now_bj.date().isoformat()
+    lb_2027 = get_daily_model_leaderboard(cohort="forward_2027", model_dir=model_dir)
+    rows_2027 = lb_2027.get("rows") or []
+    non_base_rows = [r for r in rows_2027 if r.get("model_name") != "naive_persistence"]
+    paired_days_2027 = max((int(r.get("paired_days") or 0) for r in non_base_rows), default=0)
+    verified_days_2027 = int((lb_2027.get("cohorts_summary") or {}).get("forward_2027", {}).get("distinct_days") or 0)
+
+    # Rolling conformal independent 40-day progress per (horizon, model_name, feature_mode)
+    rolling_conformal_ready = []
+    for r in rows_2027:
+        dd = int(r.get("distinct_days") or 0)
+        rolling_conformal_ready.append({
+            "horizon": r["horizon"],
+            "model_name": r["model_name"],
+            "feature_mode": r["feature_mode"],
+            "verified_days": dd,
+            "target_days": 40,
+            "ready": dd >= 40,
+        })
+    max_single_model_days = max((x["verified_days"] for x in rolling_conformal_ready), default=0)
+
+    today_cum = {
+        "date": today_str,
+        "new_frozen_today": 0,
+        "expected_events_today": 0,
+        "matured_today": 0,
+        "verified_today": 0,
+        "missing_retry_total": 0,
+        "excluded_today": 0,
+        "last_forecast_frozen_at": "",
+        "last_verified_at": "",
+    }
+    minute_days_complete = 0
+    minute_days_any = 0
+    minute_stock_coverage = 0
+    minute_latest_date = ""
+    minute_criteria = "单日至少 1 只股票拥有 ≥240 根已完成 1 分钟真实 OHLCV K线（排除未完成分钟与模拟数据）"
+
+    conn = _open_readonly_conn()
+    if conn is not None:
+        try:
+            if _table_exists_ro(conn, "daily_model_forecasts"):
+                r1 = conn.execute(
+                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(NULLIF(frozen_at,''), generated_at),1,10)=? AND forward_eligible=1",
+                    (today_str,),
+                ).fetchone()
+                today_cum["new_frozen_today"] = int(r1[0] or 0) if r1 else 0
+                r2 = conn.execute(
+                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(verified_at,''),1,10)=? AND verify_status='verified'",
+                    (today_str,),
+                ).fetchone()
+                today_cum["verified_today"] = int(r2[0] or 0) if r2 else 0
+                r3 = conn.execute(
+                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE target_date<=? AND verify_status IN ('verified','missing_data_retry','unobservable_suspended','unobservable_corporate_action')",
+                    (today_str,),
+                ).fetchone()
+                today_cum["matured_today"] = int(r3[0] or 0) if r3 else 0
+                r4 = conn.execute(
+                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE verify_status='missing_data_retry'"
+                ).fetchone()
+                today_cum["missing_retry_total"] = int(r4[0] or 0) if r4 else 0
+                r5 = conn.execute(
+                    "SELECT COUNT(*) FROM daily_model_forecasts WHERE substr(COALESCE(NULLIF(frozen_at,''), generated_at),1,10)=? AND (forward_eligible=0 OR record_class!='official_forward')",
+                    (today_str,),
+                ).fetchone()
+                today_cum["excluded_today"] = int(r5[0] or 0) if r5 else 0
+                r6 = conn.execute(
+                    "SELECT MAX(COALESCE(NULLIF(frozen_at,''), generated_at)), MAX(NULLIF(verified_at,'')) FROM daily_model_forecasts"
+                ).fetchone()
+                if r6:
+                    today_cum["last_forecast_frozen_at"] = str(r6[0] or "")
+                    today_cum["last_verified_at"] = str(r6[1] or "")
+            if _table_exists_ro(conn, "daily_forecast_events"):
+                re1 = conn.execute(
+                    "SELECT COUNT(*) FROM daily_forecast_events WHERE event_date=?",
+                    (today_str,),
+                ).fetchone()
+                today_cum["expected_events_today"] = int(re1[0] or 0) if re1 else 0
+            if _table_exists_ro(conn, "minute_bars"):
+                m_rows = conn.execute(
+                    """SELECT trade_date, code, COUNT(*) AS cnt
+                       FROM minute_bars
+                       WHERE bar_kind='minute_ohlc' AND complete=1
+                       GROUP BY trade_date, code"""
+                ).fetchall()
+                by_d: dict[str, int] = {}
+                stocks_complete: set[str] = set()
+                all_d: set[str] = set()
+                for mr in m_rows:
+                    td = str(mr[0] or "")
+                    cd = str(mr[1] or "")
+                    cnt = int(mr[2] or 0)
+                    if td:
+                        all_d.add(td)
+                    if cnt >= 240:
+                        by_d[td] = by_d.get(td, 0) + 1
+                        stocks_complete.add(cd)
+                minute_days_any = len(all_d)
+                minute_days_complete = len(by_d)
+                minute_stock_coverage = len(stocks_complete)
+                minute_latest_date = max(all_d) if all_d else ""
+        finally:
+            conn.close()
+
+    def _ms(title: str, cur: int, target: int, unit: str, desc: str) -> dict[str, Any]:
+        pct = round(min(100.0, 100.0 * cur / max(target, 1)), 1)
+        return {
+            "title": title,
+            "current": cur,
+            "target": target,
+            "unit": unit,
+            "pct": pct,
+            "reached": cur >= target,
+            "description": desc,
+        }
+
+    return {
+        "protocol_version": FORWARD_PROTOCOL_VERSION,
+        "generated_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        "today_cumulative": today_cum,
+        "forward_2027": {
+            "paired_trading_days": paired_days_2027,
+            "verified_trading_days": verified_days_2027,
+            "max_single_model_verified_days": max_single_model_days,
+            "cohorts_summary": lb_2027.get("cohorts_summary"),
+            "coverage_summary": lb_2027.get("coverage_summary"),
+            "milestones": [
+                _ms("初步观察门槛", paired_days_2027, 20, "个独立配对交易日", "达到 20 个独立配对交易日后开启初步观察"),
+                _ms("候选评价门槛", paired_days_2027, 30, "个独立配对交易日", "达到 30 个独立配对交易日后允许候选模型正式评价"),
+                _ms("在线滚动共形启用", max_single_model_days, 40, "个单模型核验交易日", "单个模型独立达到 40 个有效核验交易日后自动启用在线因果滚动共形"),
+            ],
+            "note": "所有进度均严格按独立交易日统计，绝不用预测记录条数代替交易日数。",
+        },
+        "minute_archive_progress": {
+            "complete_trading_days": minute_days_complete,
+            "any_trading_days": minute_days_any,
+            "complete_stock_coverage": minute_stock_coverage,
+            "latest_minute_date": minute_latest_date,
+            "criteria": minute_criteria,
+            "milestones": [
+                _ms("分钟探索研究", minute_days_complete, 30, "个完整分钟交易日", "积累 30 个完整分钟交易日后开展探索研究"),
+                _ms("分钟正式留出研究", minute_days_complete, 50, "个完整分钟交易日", "积累 50 个完整分钟交易日后开展严格时间留出验证"),
+            ],
+        },
+        "runtime_env": get_runtime_environment_summary(model_dir),
+    }

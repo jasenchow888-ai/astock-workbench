@@ -1524,8 +1524,21 @@ def get_monitor_state() -> dict:
         health = "waiting"
     else:
         health = "healthy"
+    star_cnt = MONITOR_STATE.get("star_count")
+    hold_cnt = MONITOR_STATE.get("holding_count")
+    if star_cnt is None or hold_cnt is None:
+        try:
+            if star_cnt is None:
+                star_cnt = sum(1 for w in list_watchlist() if w.get("status") == "focus")
+            if hold_cnt is None:
+                hold_cnt = len(list_trades("open", "real"))
+        except Exception:
+            star_cnt = int(star_cnt or 0)
+            hold_cnt = int(hold_cnt or 0)
     return dict(
         MONITOR_STATE,
+        star_count=int(star_cnt),
+        holding_count=int(hold_cnt),
         thread_alive=alive,
         patrol_health=health,
         last_auto_patrol_age_sec=age,

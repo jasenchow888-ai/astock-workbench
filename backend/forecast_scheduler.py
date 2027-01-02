@@ -29,8 +29,10 @@ _SCHED_THREAD = None
 _SCHED_STOP = threading.Event()
 _ACTIVE_VIEW_CODES: list[str] = []
 _RESEARCH_MINUTE_CANDIDATES: list[str] = []
+_DEFAULT_MINUTE_CAP = int(ROLLING_CONFIG["minute_capacity_limit"])
 _SCHED_STATE = {
     "running": False,
+    "started_at": "",
     "state_label": "idle",
     "heartbeat": None,
     "last_run": None,
@@ -40,7 +42,25 @@ _SCHED_STATE = {
     "last_error": "",
     "last_error_at": "",
     "cycles": 0,
-    "queue_status": {},
+    "queue_status": {
+        "initialized": False,
+        "capacity": _DEFAULT_MINUTE_CAP,
+        "active_count": 0,
+        "queued_count": 0,
+        "active_codes": [],
+        "queued_codes": [],
+        "queue_reasons": {},
+        "research_waiting_count": 0,
+        "research_active_count": 0,
+    },
+    "pool_counts": {
+        "holdings": 0,
+        "stars": 0,
+        "dynamic": 0,
+        "active_view": 0,
+        "research_candidates": 0,
+    },
+    "last_actions": {},
     "pending_count": 0,
     "verified_count": 0,
     "unobservable_count": 0,
@@ -77,19 +97,110 @@ def get_research_minute_candidates() -> list[str]:
     return list(_RESEARCH_MINUTE_CANDIDATES)
 
 
+def _normalize_queue_status(q: dict | None) -> dict:
+    base = {
+        "initialized": False,
+        "capacity": _DEFAULT_MINUTE_CAP,
+        "active_count": 0,
+        "queued_count": 0,
+        "active_codes": [],
+        "queued_codes": [],
+        "queue_reasons": {},
+        "research_waiting_count": 0,
+        "research_active_count": 0,
+    }
+    if isinstance(q, dict):
+        base.update(q)
+    if not isinstance(base.get("capacity"), int) or base["capacity"] <= 0:
+        base["capacity"] = _DEFAULT_MINUTE_CAP
+    base["active_codes"] = list(base.get("active_codes") or [])
+    base["queued_codes"] = list(base.get("queued_codes") or [])
+    base["active_count"] = len(base["active_codes"]) if "active_count" not in (q or {}) else int(base.get("active_count") or 0)
+    base["queued_count"] = len(base["queued_codes"]) if "queued_count" not in (q or {}) else int(base.get("queued_count") or 0)
+    return base
+
+
+def _read_pool_counts_readonly(trade_date: str) -> dict:
+    """Strictly read-only pool counts so dashboard never displays undefined/未知 before first cycle."""
+    h_n = s_n = d_n = 0
+    try:
+        h_n = len(db.list_trades("open", "real"))
+        s_n = sum(1 for w in db.list_watchlist() if w.get("status") == "focus")
+        d_n = len(db.list_opportunity_events(trade_date))
+    except Exception:
+        pass
+    return {
+        "holdings": h_n,
+        "stars": s_n,
+        "dynamic": d_n,
+        "active_view": len(_ACTIVE_VIEW_CODES),
+        "active_view_codes": list(_ACTIVE_VIEW_CODES),
+        "research_candidates": len(_RESEARCH_MINUTE_CANDIDATES),
+    }
+
+
 def get_scheduler_status(*, with_stats=True) -> dict:
     status = dict(_SCHED_STATE)
+    status["thread_alive"] = bool(_SCHED_THREAD is not None and _SCHED_THREAD.is_alive())
+    status["queue_status"] = _normalize_queue_status(status.get("queue_status"))
     if with_stats:
         vc = model_inference.get_verification_counts()
         status["pending_count"] = vc.get("pending", 0)
         status["verified_count"] = vc.get("verified", 0)
         status["unobservable_count"] = vc.get("unobservable", 0)
+        status["pool_counts"] = _read_pool_counts_readonly(md.now_beijing().date().isoformat())
         status.update(
             feature_store=feature_store.store_stats(),
             minute_archive=minute_archive.archive_stats(),
             daily_model_counts=vc,
         )
     return status
+
+
+def get_forecast_dashboard() -> dict:
+    """v1.10.4.6 P1 (§7): Unified strictly read-only runtime forecast dashboard for Operations & Quant Research."""
+    now_bj = md.now_beijing()
+    today = now_bj.date().isoformat()
+    sched = get_scheduler_status(with_stats=True)
+    prog = model_inference.get_forward_progress_summary()
+    qdiag = md.get_quote_diagnostics()
+    last_act = sched.get("last_actions") or {}
+    return {
+        "generated_at": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        "started_at": sched.get("started_at") or "",
+        "running": bool(sched.get("running")),
+        "thread_alive": bool(sched.get("thread_alive")),
+        "state_label": str(sched.get("state_label") or "idle"),
+        "cycles": int(sched.get("cycles") or 0),
+        "last_run": sched.get("last_run") or "",
+        "last_success_at": sched.get("last_success_at") or "",
+        "next_run_at": sched.get("next_run_at") or "",
+        "last_error": sched.get("last_error") or "",
+        "last_error_at": sched.get("last_error_at") or "",
+        "last_summary": sched.get("last_summary") or "待机",
+        "last_valid_quote_time": qdiag["stock"].get("last_success_time") or qdiag["index"].get("last_success_time") or "",
+        "last_forecast_time": prog["today_cumulative"].get("last_forecast_frozen_at") or sched.get("last_success_at") or "",
+        "last_verify_time": prog["today_cumulative"].get("last_verified_at") or "",
+        "pool_counts": sched.get("pool_counts") or _read_pool_counts_readonly(today),
+        "queue_status": sched["queue_status"],
+        "last_cycle_counts": {
+            "new_frozen": int(last_act.get("daily_model_new_frozen") or 0),
+            "reused_frozen": int(last_act.get("daily_model_reused_frozen") or 0),
+            "verified": int(last_act.get("daily_model_verified") or 0),
+            "verified_official": int(last_act.get("daily_model_verified_official") or 0),
+            "rolling_generated": int(last_act.get("rolling_generated") or 0),
+            "rolling_verified": int(last_act.get("rolling_verified") or 0),
+            "expired_rejected": int(last_act.get("daily_model_expired_rejected") or 0),
+            "late": int(last_act.get("daily_model_late") or 0),
+            "write_failed": int(last_act.get("daily_model_write_failed") or 0),
+        },
+        "today_cumulative": prog["today_cumulative"],
+        "daily_model_counts": sched.get("daily_model_counts") or {},
+        "forward_2027": prog["forward_2027"],
+        "minute_archive_progress": prog["minute_archive_progress"],
+        "runtime_env": prog["runtime_env"],
+        "quote_diagnostics": qdiag,
+    }
 
 
 def collect_target_codes(trade_date: str, max_codes: int | None = None) -> list[str]:
@@ -107,9 +218,18 @@ def collect_target_codes(trade_date: str, max_codes: int | None = None) -> list[
     except Exception as exc:
         _log_sched_error("collect_targets", "", exc, md.now_beijing())
     q = minute_archive.prioritize_minute_targets(holdings, stars, list(_ACTIVE_VIEW_CODES), dynamics, capacity=cap)
+    q["initialized"] = True
     q["research_waiting_count"] = sum(1 for c in q.get("queued_codes", []) if c in _RESEARCH_MINUTE_CANDIDATES)
     q["research_active_count"] = sum(1 for c in q.get("active_codes", []) if c in _RESEARCH_MINUTE_CANDIDATES)
-    _SCHED_STATE["queue_status"] = q
+    _SCHED_STATE["queue_status"] = _normalize_queue_status(q)
+    _SCHED_STATE["pool_counts"] = {
+        "holdings": len(set(holdings)),
+        "stars": len(set(stars)),
+        "dynamic": len(set(ev_codes)) if "ev_codes" in locals() else 0,
+        "active_view": len(_ACTIVE_VIEW_CODES),
+        "active_view_codes": list(_ACTIVE_VIEW_CODES),
+        "research_candidates": len(_RESEARCH_MINUTE_CANDIDATES),
+    }
     return q["active_codes"]
 
 
@@ -665,6 +785,7 @@ def start_forecast_scheduler(poll_sec: float = 45.0):
         return
     _SCHED_STOP.clear()
     _SCHED_STATE["running"] = True
+    _SCHED_STATE["started_at"] = md.now_beijing().strftime("%Y-%m-%d %H:%M:%S")
 
     def _loop():
         while not _SCHED_STOP.is_set():

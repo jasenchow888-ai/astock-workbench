@@ -580,7 +580,7 @@ class TestV11043DataIntegrity(unittest.TestCase):
         bat = (repo / "启动炒股工作台.bat").read_text(encoding="utf-8")
         self.assertIn(".quant_ready.json", bat)
         self.assertIn("--verify-launcher", bat)
-        self.assertIn("自动回退原系统 Python", bat)
+        self.assertIn("Falling back to system Python", bat)
 
         # 6c. Interrupted/unverified .quant_venv (no .quant_ready.json) -> MUST be rejected!
         with tempfile.TemporaryDirectory() as td:

@@ -99,15 +99,201 @@ def build_locked_specs(manifest_path: Path = MANIFEST_PATH) -> tuple[list[str], 
     return specs, man
 
 
-def _run_pip_install(py_exe: Path, specs: list[str]) -> bool:
+BINARY_WHEEL_PACKAGES = ("numpy", "pandas", "scikit-learn", "lightgbm")
+SUPPORTED_MINOR_PREFERENCE = ((3, 12), (3, 11), (3, 13), (3, 10))
+
+
+def _parse_major_minor(ver_str: str) -> tuple[int, int] | None:
+    parts = [p for p in str(ver_str or "").strip().split(".") if p.isdigit()]
+    if len(parts) >= 2:
+        return int(parts[0]), int(parts[1])
+    return None
+
+
+def _is_py_compatible(major: int, minor: int, bits: str) -> tuple[bool, str]:
+    if str(bits) != "64bit":
+        return False, f"非 64 位解释器({bits})，LightGBM/scikit-learn 需要 64 位 Python"
+    if (major, minor) < (3, 10):
+        return False, f"Python {major}.{minor} 低于最低要求 3.10"
+    if (major, minor) >= (3, 14):
+        return False, f"Python {major}.{minor} 超出当前已验证预编译 wheel 范围(3.10~3.13)，缺乏兼容二进制轮子且禁止盲目源码编译"
+    return True, "兼容 64 位解释器"
+
+
+def probe_python_candidate(exe_path: str | Path) -> dict | None:
+    """Safely probe a candidate Python executable for version, bits, and wheel compatibility."""
+    p = Path(str(exe_path).strip().strip('"'))
+    if not p.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(p), "-c", "import json, platform, sys; print(json.dumps({'version': platform.python_version(), 'major': sys.version_info.major, 'minor': sys.version_info.minor, 'micro': sys.version_info.micro, 'bits': platform.architecture()[0], 'arch': platform.machine(), 'executable': sys.executable}))"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return None
+        info = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        ok, reason = _is_py_compatible(int(info["major"]), int(info["minor"]), str(info["bits"]))
+        info["compatible"] = ok
+        info["reason"] = reason
+        return info
+    except Exception:
+        return None
+
+
+def _enumerate_system_python_paths() -> list[str]:
+    """Enumerate system Pythons including Windows Python Launcher (py -0p), uv/Astral CPython, and PATH."""
+    import shutil as _shutil
+    found: list[str] = []
+
+    def _add(p: str | Path) -> None:
+        s = str(p or "").strip().strip('"')
+        if not s:
+            return
+        try:
+            rp = str(Path(s).resolve()) if Path(s).exists() else s
+        except Exception:
+            rp = s
+        if rp not in found and Path(s).is_file():
+            found.append(rp)
+
+    # 1. Windows Python Launcher (`py -0p`)
+    if os.name == "nt" and _shutil.which("py"):
+        try:
+            r = subprocess.run(["py", "-0p"], capture_output=True, text=True, timeout=8)
+            for line in (r.stdout or "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                # Format: "-V:3.12 *        C:\Users\...\python.exe" or "-3.12-64       C:\..."
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    cand = parts[1].lstrip("*").strip()
+                    if cand.lower().endswith(".exe"):
+                        _add(cand)
+        except Exception:
+            pass
+
+    # 2. uv / Astral CPython managed installs (Windows & POSIX)
+    uv_roots: list[Path] = []
+    for env_k in ("APPDATA", "LOCALAPPDATA"):
+        ev = (os.environ.get(env_k) or "").strip()
+        if ev:
+            uv_roots.append(Path(ev) / "uv" / "python")
+    uv_roots.append(Path.home() / ".local" / "share" / "uv" / "python")
+    uv_roots.append(Path.home() / "AppData" / "Roaming" / "uv" / "python")
+    for ur in uv_roots:
+        if ur.is_dir():
+            for pat in ("**/python.exe", "**/bin/python3", "**/bin/python"):
+                for match in sorted(ur.glob(pat)):
+                    _add(match)
+
+    # Also query `uv python list` if uv is installed
+    if _shutil.which("uv"):
+        try:
+            r = subprocess.run(["uv", "python", "list", "--only-installed"], capture_output=True, text=True, timeout=8)
+            for line in (r.stdout or "").splitlines():
+                toks = line.strip().split()
+                if toks:
+                    _add(toks[-1])
+        except Exception:
+            pass
+
+    # 3. Standard Windows per-user & system install paths
+    if os.name == "nt":
+        la = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if la:
+            py_root = Path(la) / "Programs" / "Python"
+            if py_root.is_dir():
+                for d in sorted(py_root.glob("Python3*")):
+                    _add(d / "python.exe")
+        for root_str in ("C:\\", "D:\\"):
+            rp = Path(root_str)
+            if rp.is_dir():
+                for d in sorted(rp.glob("Python3*")):
+                    _add(d / "python.exe")
+
+    # 4. PATH binaries & current sys.executable
+    for name in ("python3.12", "python3.11", "python3.13", "python3.10", "python3", "python"):
+        w = _shutil.which(name)
+        if w:
+            _add(w)
+    _add(sys.executable)
+    return found
+
+
+def select_best_python_for_quant(
+    manifest_path: Path = MANIFEST_PATH,
+    *,
+    candidates_info: list[dict] | None = None,
+) -> dict:
+    """Rank discovered Python interpreters against manifest.json, preferring manifest-compatible 64-bit Python 3.12.
+
+    NEVER blindly selects the highest Python version (e.g., 3.15.3) when compatible 3.12 exists!
+    """
+    preferred_minor = (3, 12)
+    if manifest_path.is_file():
+        try:
+            man = json.loads(manifest_path.read_text(encoding="utf-8"))
+            pm = _parse_major_minor((man.get("dependencies") or {}).get("python", ""))
+            if pm:
+                preferred_minor = pm
+        except Exception:
+            pass
+
+    if candidates_info is None:
+        probed: list[dict] = []
+        for p in _enumerate_system_python_paths():
+            if ".quant_venv" in p.replace("\\", "/").lower():
+                continue
+            info = probe_python_candidate(p)
+            if info:
+                probed.append(info)
+    else:
+        probed = []
+        for raw in candidates_info:
+            maj = int(raw.get("major") or 0)
+            mn = int(raw.get("minor") or 0)
+            bits = str(raw.get("bits") or "64bit")
+            ok, reason = _is_py_compatible(maj, mn, bits)
+            item = dict(raw)
+            item["compatible"] = ok
+            item["reason"] = reason
+            probed.append(item)
+
+    order = [preferred_minor] + [m for m in SUPPORTED_MINOR_PREFERENCE if m != preferred_minor]
+
+    def _rank_key(item: dict) -> tuple[int, int, str]:
+        mm = (int(item.get("major") or 0), int(item.get("minor") or 0))
+        idx = order.index(mm) if mm in order else 99
+        # Prefer higher patch within the SAME compatible minor (e.g., 3.12.14 over 3.12.1)
+        return (idx, -int(item.get("micro") or 0), str(item.get("executable") or ""))
+
+    compatible = sorted([x for x in probed if x.get("compatible")], key=_rank_key)
+    rejected = [x for x in probed if not x.get("compatible")]
+    return {
+        "selected": compatible[0] if compatible else None,
+        "compatible": compatible,
+        "rejected": rejected,
+        "preferred_minor": f"{preferred_minor[0]}.{preferred_minor[1]}",
+    }
+
+
+def _run_pip_install(py_exe: Path, specs: list[str]) -> tuple[bool, str]:
+    """Install locked specs using prebuilt binary wheels ONLY for binary quant packages (never blind source compile!)."""
+    only_bin_arg = "--only-binary=" + ",".join(BINARY_WHEEL_PACKAGES)
+    last_err = ""
     for label, extra in MIRRORS:
-        print(f"[安装] 尝试通过 {label} 安装锁定依赖...", flush=True)
-        cmd = [str(py_exe), "-m", "pip", "install", "--prefer-binary", *specs, *extra]
+        print(f"[安装] 尝试通过 {label} 安装锁定依赖（二进制包强制使用预编译 wheel）...", flush=True)
+        cmd = [str(py_exe), "-m", "pip", "install", "--prefer-binary", only_bin_arg, *specs, *extra]
         res = subprocess.run(cmd)
         if res.returncode == 0:
-            return True
+            return True, "ok"
+        last_err = f"{label} exit={res.returncode}"
         print(f"[提示] {label} 安装失败(exit={res.returncode})，切换备用源...", flush=True)
-    return False
+    return False, f"所有软件源均未能提供匹配的预编译 wheel 或网络不可达({last_err})，已停止安装并禁止盲目源码编译"
 
 
 def _run_venv_self_check(target_py: Path, *, require_web_deps: bool = False) -> tuple[bool, str, dict]:
@@ -158,7 +344,7 @@ def verify_quant_venv_for_launcher(
     manifest_path: Path = MANIFEST_PATH,
     require_web_deps: bool = True,
 ) -> dict:
-    """v1.10.4.3 Item 6: Strict launcher gate before choosing `.quant_venv`.
+    """v1.10.4.3 / v1.10.4.6 Strict launcher gate before choosing `.quant_venv`.
 
     Returns `usable=True` ONLY when:
     1. `.quant_venv` Python binary exists;
@@ -220,10 +406,14 @@ def verify_quant_venv_for_launcher(
 
 
 def main() -> int:
+    import shutil as _shutil
+
     ap = argparse.ArgumentParser()
     ap.add_argument("--check-only", action="store_true", help="仅执行环境与四模型自检，不安装")
     ap.add_argument("--verify-launcher", action="store_true", help="启动器预检：验证 .quant_ready.json 与独立环境完整性")
     ap.add_argument("--skip-web-check", action="store_true", help="仅在测试纯量化 venv 时跳过 fastapi/uvicorn 导入校验")
+    ap.add_argument("--force", action="store_true", help="强制重新安装（先在临时环境验证，不破坏现有健康环境）")
+    ap.add_argument("--python", default="", help="手动指定用于创建 .quant_venv 的 64 位 Python 解释器路径")
     ap.add_argument("--venv-dir", default=str(VENV_DIR))
     args = ap.parse_args()
 
@@ -238,70 +428,123 @@ def main() -> int:
         print(f"[降级回退] {res['reason']}", flush=True)
         return 3
 
-    py_ver = platform.python_version()
-    arch = platform.machine()
-    bits = platform.architecture()[0]
-    print(f"[环境检测] 当前 Python: {py_ver} ({arch}, {bits}) @ {sys.executable}", flush=True)
-    if sys.version_info < (3, 10):
-        print("[失败] Python 版本低于 3.10，请先安装 Python 3.12 (64位)。", flush=True)
-        return 1
-    if bits != "64bit":
-        print("[失败] 检测到非 64 位 Python，LightGBM/scikit-learn 需 64 位 Python。", flush=True)
-        return 1
+    print("============================================================", flush=True)
+    print("  A股选股与盯盘工作台 — 量化依赖隔离安装与四模型自检", flush=True)
+    print("============================================================", flush=True)
+
+    # v1.10.4.6 §4.1: Auto-detect existing healthy .quant_venv FIRST — skip reinstall & protect healthy env!
+    existing_check = verify_quant_venv_for_launcher(
+        venv_dir, manifest_path=MANIFEST_PATH, require_web_deps=not args.skip_web_check
+    )
+    if existing_check["usable"] and not args.force:
+        mk = existing_check.get("marker") or {}
+        print(f"[已就绪] 检测到健康且已验签的独立量化环境 .quant_venv，无需重复安装！", flush=True)
+        print(f"         解释器: {existing_check.get('python')} (Python {mk.get('python_version', '')})", flush=True)
+        print(f"         验签时间: {mk.get('verified_at', '')} | 四模型全部真实预测通过", flush=True)
+        return 0
 
     specs, man = build_locked_specs(MANIFEST_PATH)
-    tr_py = (man.get("dependencies") or {}).get("python", "")
-    if tr_py and not py_ver.startswith(".".join(tr_py.split(".")[:2])):
-        print(
-            f"[提示] 模型包在 Python {tr_py} 训练，当前为 Python {py_ver}；将按 manifest 锁定次版本并在安装后执行四模型真实加载测试。",
-            flush=True,
-        )
 
-    vpy = _venv_python(venv_dir)
+    if args.check_only:
+        vpy = _venv_python(venv_dir)
+        target_py = vpy if vpy.is_file() else Path(sys.executable)
+        print(f"[自检] 使用 {target_py} 执行 SHA-256 验签 + 四模型真实预测测试...", flush=True)
+        ok, detail, res_chk = _run_venv_self_check(target_py, require_web_deps=False)
+        if res_chk:
+            print(json.dumps(res_chk, ensure_ascii=False, indent=2), flush=True)
+        return 0 if ok else 2
 
-    if not args.check_only:
-        # Item 6: Clear any previous ready marker BEFORE starting install so interrupted install is NEVER marked ready!
-        clear_ready_marker(venv_dir)
-        if not vpy.is_file():
-            print(f"[隔离环境] 正在创建工作台独立量化虚拟环境: {venv_dir}（不影响系统其他 Python 项目）...", flush=True)
-            r_v = subprocess.run([sys.executable, "-m", "venv", str(venv_dir)])
-            if r_v.returncode != 0 or not vpy.is_file():
-                clear_ready_marker(venv_dir)
-                print("[失败] 创建独立虚拟环境 .quant_venv 失败，请确认 Python venv 模块可用。", flush=True)
-                return 1
-        print(f"[锁定清单] {specs}", flush=True)
-        if not _run_pip_install(vpy, specs):
-            clear_ready_marker(venv_dir)
-            print("[失败] 量化依赖安装失败，请检查网络/代理后重试。未通过完整自检前，启动器将自动回退原系统 Python。", flush=True)
+    # v1.10.4.6 §4.2-4.4: Enumerate system Pythons (py -0p, uv/Astral CPython, PATH) BEFORE creating venv!
+    if args.python.strip():
+        chosen = probe_python_candidate(args.python.strip())
+        if not chosen or not chosen.get("compatible"):
+            print(f"[失败] 指定的 Python 解释器不可用或不兼容: {args.python} ({(chosen or {}).get('reason', '未找到或无法执行')})", flush=True)
+            return 1
+        rejected = []
+    else:
+        disc = select_best_python_for_quant(MANIFEST_PATH)
+        chosen = disc["selected"]
+        rejected = disc["rejected"]
+        print(f"[解释器枚举] 模型清单优先匹配 Python {disc['preferred_minor']} (64位)：兼容 {len(disc['compatible'])} 个，跳过不兼容 {len(rejected)} 个", flush=True)
+        for rej in rejected:
+            print(f"  - [跳过] Python {rej.get('version')} ({rej.get('bits')}) @ {rej.get('executable')} -> {rej.get('reason')}", flush=True)
+
+    if not chosen:
+        print("[失败] 未找到兼容的 64 位 Python（推荐 Python 3.12 64 位，如 Astral CPython 3.12 / python.org 3.12）。", flush=True)
+        print("       当前系统若仅有 Python 3.14/3.15，因 NumPy/scikit-learn/LightGBM 尚无匹配预编译 wheel，已主动停止并禁止盲目源码编译。", flush=True)
+        return 1
+
+    base_py = Path(chosen["executable"])
+    py_ver = str(chosen["version"])
+    arch = str(chosen.get("arch") or platform.machine())
+    print(f"[选定解释器] Python {py_ver} ({arch}, {chosen.get('bits')}) @ {base_py}", flush=True)
+
+    # Protect existing healthy .quant_venv when rebuilding with --force by staging first!
+    staging_mode = bool(existing_check["usable"] and args.force)
+    work_venv = venv_dir.parent / (venv_dir.name + ".staging") if staging_mode else venv_dir
+    if staging_mode and work_venv.exists():
+        _shutil.rmtree(work_venv, ignore_errors=True)
+    if not staging_mode:
+        clear_ready_marker(work_venv)
+
+    vpy = _venv_python(work_venv)
+    if not vpy.is_file():
+        print(f"[隔离环境] 正在使用 Python {py_ver} 创建独立虚拟环境: {work_venv}（绝不破坏系统其他 Python 项目）...", flush=True)
+        r_v = subprocess.run([str(base_py), "-m", "venv", str(work_venv)])
+        if r_v.returncode != 0 or not vpy.is_file():
+            clear_ready_marker(work_venv)
+            print("[失败] 创建独立虚拟环境失败，请确认所选 Python 的 venv 模块可用。", flush=True)
             return 1
 
-    target_py = vpy if vpy.is_file() else Path(sys.executable)
-    print(f"\n[自检] 使用 {target_py} 执行 SHA-256 验签 + 四模型真实预测测试...", flush=True)
-    ok, detail, res_chk = _run_venv_self_check(target_py, require_web_deps=(not args.check_only and not args.skip_web_check))
+    print(f"[锁定清单] {specs}", flush=True)
+    pip_ok, pip_msg = _run_pip_install(vpy, specs)
+    if not pip_ok:
+        clear_ready_marker(work_venv)
+        if staging_mode:
+            _shutil.rmtree(work_venv, ignore_errors=True)
+            print("[保护] 已保留原有健康 .quant_venv 未受影响。", flush=True)
+        print(f"[失败] {pip_msg}。未通过完整自检前，启动器将自动回退原系统 Python。", flush=True)
+        return 1
+
+    print(f"\n[自检] 使用 {vpy} 执行 SHA-256 验签 + 四模型真实预测测试...", flush=True)
+    ok, detail, res_chk = _run_venv_self_check(vpy, require_web_deps=not args.skip_web_check)
     if res_chk:
         print(json.dumps(res_chk, ensure_ascii=False, indent=2), flush=True)
     if not ok:
-        if not args.check_only:
-            clear_ready_marker(venv_dir)
-        print(f"\n[失败] 四模型或工作台依赖自检未全部通过({detail})！高级树模型未激活，启动器将自动回退原系统 Python。", flush=True)
+        clear_ready_marker(work_venv)
+        if staging_mode:
+            _shutil.rmtree(work_venv, ignore_errors=True)
+            print("[保护] 重建自检未通过，已保留原有健康 .quant_venv 未受影响。", flush=True)
+        print(f"\n[失败] 四模型或工作台依赖自检未全部通过({detail})！未写入 .quant_ready.json，启动器将自动回退原系统 Python。", flush=True)
         return 2
 
-    if not args.check_only:
-        write_ready_marker(
-            venv_dir,
-            {
-                "ready": True,
-                "verified_at": dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S"),
-                "python_version": py_ver,
-                "architecture": arch,
-                "manifest_sha256": _manifest_sha256(MANIFEST_PATH),
-                "model_bundle_version": str(man.get("model_bundle_version") or ""),
-                "all_four_executed": True,
-                "workbench_deps_ok": not args.skip_web_check,
-            },
-        )
+    if staging_mode:
+        backup_old = venv_dir.parent / (venv_dir.name + ".old_backup")
+        if backup_old.exists():
+            _shutil.rmtree(backup_old, ignore_errors=True)
+        venv_dir.rename(backup_old)
+        work_venv.rename(venv_dir)
+        _shutil.rmtree(backup_old, ignore_errors=True)
+        vpy = _venv_python(venv_dir)
+
+    write_ready_marker(
+        venv_dir,
+        {
+            "ready": True,
+            "verified": True,
+            "verified_at": dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S"),
+            "python_version": py_ver,
+            "python_executable": str(vpy),
+            "base_python": str(base_py),
+            "architecture": arch,
+            "manifest_sha256": _manifest_sha256(MANIFEST_PATH),
+            "model_bundle_version": str(man.get("model_bundle_version") or ""),
+            "all_four_executed": True,
+            "workbench_deps_ok": not args.skip_web_check,
+        },
+    )
     print("\n[成功] 独立量化环境就绪：JSON/PKL 双验签通过，naive_persistence / ridge / gbr_l1 / lightgbm_l1 全部真实预测通过！", flush=True)
-    print("[提示] 下次双击「启动炒股工作台.bat」时将先验证 .quant_ready.json 与环境健康状态后自动使用此隔离环境。", flush=True)
+    print(f"[环境] Python {py_ver} @ {vpy}", flush=True)
     return 0
 
 

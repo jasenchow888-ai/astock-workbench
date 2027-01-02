@@ -19,11 +19,18 @@ from .version import APP_VERSION
 from .market_data import now_beijing
 
 LABELS = {
+    "MARKET_CLOSED": "正常休市",
+    "SOURCE_UNREACHABLE": "行情源不可达",
+    "PROXY_ERROR": "代理配置异常",
     "NETWORK_ERROR": "网络连接异常",
     "PROXY_CHANGED": "网络配置更新",
     "TIMEOUT": "网络超时",
-    "INVALID_RESPONSE": "响应校验失败",
-    "UPSTREAM_HTTP": "数据源响应异常",
+    "BAD_FORMAT": "返回格式异常",
+    "INVALID_RESPONSE": "行情字段校验失败",
+    "UPSTREAM_HTTP": "HTTP响应异常",
+    "UNVERIFIED_BASIS": "原始价格口径来源未证实",
+    "CONFIRMED_SUSPENDED": "确认停牌",
+    "DATA_TEMP_MISSING": "数据暂时缺失待重试",
     "NO_AUTO_ROUNDS": "未采集到自动轮次",
     "WORKER_STALLED": "后台停顿",
     "LOCAL_API_ERROR": "本地接口异常",
@@ -34,10 +41,10 @@ LABELS = {
     "OPPORTUNITY_UPGRADE": "机会状态升级",
     "MARKET_UNCONFIRMED": "市场未确认或策略受限",
     "UNIVERSE_DATA_MISSING": "缺少可达池数据",
-    "QUOTE_STALE": "行情过期或缺失",
+    "QUOTE_STALE": "报价过期",
     "LOW_COVERAGE": "有效覆盖不足",
     "RATE_LIMIT": "上游限流",
-    "M1_MISSING": "分钟核验缺失",
+    "M1_MISSING": "分钟数据不完整",
     "NOT_IN_ENTRY_ZONE": "未进入形态区间",
     "WAIT_STABILIZE": "未确认企稳",
     "VOIDED": "计划当日作废",
@@ -90,6 +97,57 @@ LABELS = {
     "IMPORT": "导入",
     "REVIEW": "待核对",
 }
+
+DIAGNOSTIC_TAXONOMY = (
+    ("MARKET_CLOSED", "正常休市", "非交易日、盘前、午休或收盘后，行情时间戳停留在最近收盘/午休时刻属于正常现象"),
+    ("SOURCE_UNREACHABLE", "行情源不可达", "DNS解析失败、连接被拒或上游主机不可达"),
+    ("PROXY_ERROR", "代理配置异常", "系统代理端口未监听、代理认证失败或代理转发异常"),
+    ("UPSTREAM_HTTP", "HTTP响应异常", "上游接口返回非 2xx HTTP 状态码"),
+    ("BAD_FORMAT", "返回格式异常", "返回体为空、HTML错误页或非预期 JSON/文本结构"),
+    ("INVALID_RESPONSE", "行情字段校验失败", "响应体缺少目标代码、必要字段或价格/时间无法解析"),
+    ("QUOTE_STALE", "报价过期", "盘中交易时段内行情时间戳超过允许新鲜度阈值"),
+    ("UNVERIFIED_BASIS", "原始价格口径来源未证实", "历史日线缺少可追溯的原始未复权来源证据"),
+    ("M1_MISSING", "分钟数据不完整", "当日已完成 1 分钟 K 线缺失或连续性不足"),
+    ("CONFIRMED_SUSPENDED", "确认停牌", "存在明确停牌标记或可靠停牌占位记录"),
+    ("DATA_TEMP_MISSING", "数据暂时缺失待重试", "当前暂缺真实数据且无停牌证据，已保留待后续自动重试"),
+)
+
+_ALLOWED_DETAIL_KEYS = frozenset({
+    "source",
+    "route",
+    "http_status",
+    "request_time",
+    "last_success_time",
+    "retry_status",
+    "scope",
+    "category",
+    "summary",
+})
+_SECRET_RE = re.compile(
+    r"(https?://\S+|token=\S+|secret=\S+|key=\S+|auth\S*=\S+|\S+@\S+\.\S+|[A-Za-z]:\\[^\s]+|/tmp/[^\s]+|/home/[^\s]+)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_detail(detail) -> str:
+    """Strictly whitelist & redact diagnostic metadata so ZERO URLs/secrets/paths/emails ever persist."""
+    if not isinstance(detail, dict) or not detail:
+        return ""
+    clean = {}
+    for k, v in detail.items():
+        if k not in _ALLOWED_DETAIL_KEYS or v is None or v == "":
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            clean[k] = v
+        else:
+            txt = _SECRET_RE.sub("[已脱敏]", str(v)).strip()
+            if len(txt) > 160:
+                txt = txt[:157] + "..."
+            if txt:
+                clean[k] = txt
+    return json.dumps(clean, ensure_ascii=False, separators=(",", ":")) if clean else ""
+
+
 _queue = queue.Queue(1024)
 _worker = None
 _lock = threading.Lock()
@@ -108,10 +166,14 @@ def _write(entries):
         with conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS events(
                 id INTEGER PRIMARY KEY, ts TEXT, source TEXT, job TEXT, reason TEXT, severity TEXT,
-                symbol TEXT, duration REAL, version TEXT, correlation TEXT)""")
+                symbol TEXT, duration REAL, version TEXT, correlation TEXT, detail_json TEXT DEFAULT '')""")
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+            if "detail_json" not in cols:
+                conn.execute("ALTER TABLE events ADD COLUMN detail_json TEXT DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS by_time ON events(ts,id)")
             conn.executemany(
-                "INSERT INTO events VALUES (NULL,?,?,?,?,?,?,?,?,?)", entries
+                "INSERT INTO events(ts,source,job,reason,severity,symbol,duration,version,correlation,detail_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                entries,
             )
             conn.execute(
                 "DELETE FROM events WHERE ts < date(?, '-90 days') OR id <= (SELECT MAX(id)-80000 FROM events)",
@@ -134,7 +196,7 @@ def _run():
 
 
 def event(
-    job, reason, symbol="", *, manual=False, elapsed=None, at=None, correlation=None
+    job, reason, symbol="", *, manual=False, elapsed=None, at=None, correlation=None, detail=None
 ):
     global _worker, lost
     if not store.active and not TEST:
@@ -172,6 +234,11 @@ def event(
         "DELIVERY_FAILED",
         "DELIVERY_UNKNOWN",
         "NETWORK_ERROR",
+        "SOURCE_UNREACHABLE",
+        "PROXY_ERROR",
+        "BAD_FORMAT",
+        "UNVERIFIED_BASIS",
+        "DATA_TEMP_MISSING",
         "TIMEOUT",
         "INVALID_RESPONSE",
         "UPSTREAM_HTTP",
@@ -190,6 +257,7 @@ def event(
         elapsed,
         APP_VERSION,
         correlation or correlation_id.get() or uuid.uuid4().hex,
+        _sanitize_detail(detail),
     )
     try:
         if TEST:
@@ -233,7 +301,20 @@ def records(day, source="", symbol="", severity="", reason="", page=0, *, export
             + " ORDER BY ts DESC,id DESC LIMIT ? OFFSET ?",
             [*args, 80000 if export else 50, 50 * max(0, page)],
         )
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r)
+            if not export:
+                raw_dj = d.pop("detail_json", "")
+                if raw_dj:
+                    try:
+                        d["detail"] = json.loads(raw_dj)
+                    except Exception:
+                        d["detail"] = {}
+                else:
+                    d["detail"] = {}
+            out.append(d)
+        return out
     finally:
         conn.close()
 
