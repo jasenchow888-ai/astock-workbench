@@ -754,12 +754,12 @@ def evaluate_intraday_once(force: bool = False, now_bj: dt.datetime | None = Non
     6) 已移除无实盘订单的幽灵 watchlist.holding 兜底预警。
     """
     with _EVAL_LOCK:
-        from .db import PATROL_PRIORITY_EVENT as _PATROL_EVT
-        _PATROL_EVT.set()
+        from .db import set_patrol_active as _set_patrol
+        _set_patrol(True)
         try:
             return _evaluate_intraday_once_body(force=force, now_bj=now_bj)
         finally:
-            _PATROL_EVT.clear()
+            _set_patrol(False)
 
 
 def _evaluate_intraday_once_body(force: bool = False, now_bj: dt.datetime | None = None) -> dict:

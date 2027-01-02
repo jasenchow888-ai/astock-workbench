@@ -120,6 +120,9 @@ _DEFAULT_MODELS = (
 )
 
 
+_RF_SCHEMA_READY: set[tuple] = set()
+
+
 def ensure_schema(conn=None):
     def _init(c):
         for sql in _SCHEMA_SQL:
@@ -152,8 +155,14 @@ def ensure_schema(conn=None):
     if conn is not None:
         _init(conn)
         return
+    key = db.schema_cache_key()
+    if key[2] and key in _RF_SCHEMA_READY:
+        return
     with db.get_conn() as c:
         _init(c)
+    key_after = db.schema_cache_key()
+    if key_after[2]:
+        _RF_SCHEMA_READY.add(key_after)
 
 
 def _hhmm_to_min(hhmm: str) -> int | None:
@@ -414,6 +423,7 @@ def generate_rolling_forecasts(
     z80 = float(ROLLING_CONFIG["band_z_80"])
     results: list[dict] = []
 
+    db.yield_if_patrol_active(max_wait=0.05)
     with db.get_conn() as c:
         ensure_schema(c)
         if not c.in_transaction:
@@ -666,6 +676,7 @@ def verify_pending_predictions(code: str, trade_date: str, bars_1m: list[dict], 
     verified_n = 0
     alpha = float(ROLLING_CONFIG["interval_alpha"])
 
+    db.yield_if_patrol_active(max_wait=0.05)
     with db.get_conn() as c:
         ensure_schema(c)
         rows = c.execute(

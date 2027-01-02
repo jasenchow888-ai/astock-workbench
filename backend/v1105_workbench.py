@@ -237,14 +237,96 @@ def premarket_readiness_check(*, now_bj: dt.datetime | None = None) -> dict[str,
 # ==========================================================================================================
 # §2.3 Premarket funnel report (reuses existing strategy scan results; never relaxes filters)
 # ==========================================================================================================
-def premarket_funnel_report(strategy_id: str | None = None) -> dict[str, Any]:
+def premarket_funnel_report(
+    strategy_id: str | None = None,
+    *,
+    strategy_ids: list[str] | None = None,
+    set_mode: str = "union",
+) -> dict[str, Any]:
     mt_cfg = monitor_templates.get_monitor_config()
-    sid = strategy_id or (mt_cfg["templates"][0] if mt_cfg.get("templates") else "v1_5d_low_research")
+    mode_norm = "intersection" if str(set_mode or "").lower() in ("intersection", "all", "and") else "union"
+    if strategy_ids:
+        sids = [str(s).strip() for s in strategy_ids if str(s).strip()]
+    elif strategy_id and "," in str(strategy_id):
+        sids = [s.strip() for s in str(strategy_id).split(",") if s.strip()]
+    else:
+        sids = [strategy_id or (mt_cfg["templates"][0] if mt_cfg.get("templates") else "v1_5d_low_research")]
+
+    # Multi-strategy union / intersection / deduplication
+    if len(sids) > 1:
+        per_strat: dict[str, list[dict[str, Any]]] = {}
+        by_code: dict[str, dict[str, Any]] = {}
+        matched_map: dict[str, list[str]] = {}
+        scanned_sum = 0
+        scan_times: list[str] = []
+        for s in sids:
+            lat = db.get_latest_scan(s)
+            if not lat:
+                per_strat[s] = []
+                continue
+            r = lat.get("result") if isinstance(lat.get("result"), dict) else lat
+            cs = list(r.get("candidates") or lat.get("results") or [])
+            per_strat[s] = cs
+            st = r.get("stats") or r.get("funnel") or {}
+            scanned_sum = max(scanned_sum, int(r.get("total_scanned") or st.get("total_scanned") or st.get("scanned") or len(cs)))
+            if lat.get("created_at"):
+                scan_times.append(str(lat["created_at"]))
+            for item in cs:
+                c6 = str(item.get("code") or "").zfill(6)
+                if not c6.isdigit():
+                    continue
+                matched_map.setdefault(c6, [])
+                if s not in matched_map[c6]:
+                    matched_map[c6].append(s)
+                if c6 not in by_code:
+                    by_code[c6] = dict(item)
+        all_codes_union = list(by_code.keys())
+        inter_codes = [c for c in all_codes_union if len(matched_map.get(c, [])) == len(sids)]
+        chosen_codes = inter_codes if mode_norm == "intersection" else all_codes_union
+        combined_cands = []
+        for c in chosen_codes:
+            row = dict(by_code[c])
+            row["matched_strategies"] = list(matched_map.get(c, []))
+            combined_cands.append(row)
+        unverified = [
+            {"code": c.get("code"), "name": c.get("name"), "reason": c.get("fundamentals_label") or c.get("ann_note") or "部分数据待核验"}
+            for c in combined_cands
+            if c.get("fundamentals_status") in ("unverified", "data_insufficient") or c.get("formal_allowed") is False
+        ]
+        return {
+            "ok": True,
+            "has_report": any(bool(v) for v in per_strat.values()) or bool(scan_times),
+            "strategy_id": ",".join(sids),
+            "strategy_ids": sids,
+            "set_mode": mode_norm,
+            "union_count": len(all_codes_union),
+            "intersection_count": len(inter_codes),
+            "per_strategy_counts": {k: len(v) for k, v in per_strat.items()},
+            "scan_time": max(scan_times) if scan_times else "",
+            "scanned_total": scanned_sum,
+            "funnel_layers": [
+                {"stage": f"多策略并集去重({len(sids)}模板)", "count": len(all_codes_union)},
+                {"stage": f"多策略交集({len(sids)}模板共同通过)", "count": len(inter_codes)},
+                {"stage": f"当前模式输出({mode_norm})", "count": len(combined_cands)},
+            ],
+            "candidates": combined_cands,
+            "reject_samples": [],
+            "unverified_items": unverified[:30],
+            "zero_candidate_reason": (
+                "" if combined_cands else f"多策略 {sids} 在 {mode_norm} 模式下合格候选为 0（绝不放宽条件）。"
+            ),
+            "market": strategies.get_shared_market_state(max_age_sec=60.0, allow_live_fetch=False),
+            "monitor_templates": mt_cfg,
+        }
+
+    sid = sids[0]
     latest = db.get_latest_scan(sid) or db.get_latest_scan()
     if not latest:
         return {
             "ok": True,
             "strategy_id": sid,
+            "strategy_ids": [sid],
+            "set_mode": mode_norm,
             "has_report": False,
             "scanned_total": 0,
             "funnel_layers": [],
@@ -286,6 +368,8 @@ def premarket_funnel_report(strategy_id: str | None = None) -> dict[str, Any]:
         "ok": True,
         "has_report": True,
         "strategy_id": latest.get("strategy_id") or sid,
+        "strategy_ids": [latest.get("strategy_id") or sid],
+        "set_mode": mode_norm,
         "scan_time": latest.get("created_at") or res.get("scan_time") or "",
         "scanned_total": scanned_total,
         "funnel_layers": layers,

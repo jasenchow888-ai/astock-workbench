@@ -503,6 +503,90 @@ class TestV1105CompleteClosure(unittest.TestCase):
         matched = [a for a in alerts_body["alerts"] if a["id"] == al["id"]]
         self.assertEqual(matched[0]["user_mark"], "watch")
 
+    def test_11_per_stock_override_and_p0_invariant(self):
+        """Section 5: Per-stock alert rule override vs inherit global; P0 hard_stop can NEVER be muted per stock."""
+        alert_policy.save_policy({
+            "mode": "custom",
+            "rules": {"research_approaching": {"in_app": True, "dingtalk": True, "local_record": True}},
+            "stock_overrides": {
+                "600519": {
+                    "inherit": False,
+                    "rules": {
+                        "research_approaching": {"in_app": False, "dingtalk": False, "local_record": False},
+                        "hard_stop": {"in_app": False, "dingtalk": False, "local_record": False},
+                    },
+                },
+                "000001": {"inherit": True, "rules": {"research_approaching": {"in_app": False, "dingtalk": False}}},
+            },
+        })
+        now = dt.datetime(2027, 1, 5, 10, 15, 0, tzinfo=md.BJ_TZ)
+        # 600519 non-critical research_approaching muted by per-stock override (inherit=False)
+        d_muted = alert_policy.decide_and_log(
+            "research_approaching", code="600519", event_uid="ov:600519:l5", now=now, enabled_external=["dingtalk"]
+        )
+        self.assertEqual(d_muted["decision"], "suppressed")
+        # 000001 has inherit=True -> inherits global research_approaching (deliver!)
+        d_inh = alert_policy.decide_and_log(
+            "research_approaching", code="000001", event_uid="ov:000001:l5", now=now, enabled_external=["dingtalk"]
+        )
+        self.assertEqual(d_inh["decision"], "deliver")
+        # 600519 P0 hard_stop CANNOT be muted even with per-stock override!
+        d_p0 = alert_policy.decide_and_log(
+            "hard_stop", code="600519", event_uid="ov:600519:p0", now=now, enabled_external=["dingtalk"]
+        )
+        self.assertEqual(d_p0["priority"], "P0")
+        self.assertTrue(d_p0["in_app"])
+        self.assertTrue(d_p0["local_record"])
+        self.assertNotEqual(d_p0["decision"], "suppressed")
+
+    def test_12_multi_strategy_funnel_union_and_intersection(self):
+        """Section 3.5: Multi-strategy premarket funnel deduplication, union, and intersection."""
+        db.save_scan_history("v1_ultrashort", "V1超短", "2027-01-05", "green", [
+            {"code": "600519", "name": "贵州茅台"}, {"code": "002245", "name": "蔚蓝锂芯"},
+        ])
+        db.save_scan_history("v2_slowbull", "V2.1慢牛", "2027-01-05", "green", [
+            {"code": "002245", "name": "蔚蓝锂芯"}, {"code": "603088", "name": "宁波精达"},
+        ])
+        st_u, body_u = _asgi_request(
+            main_app.app, "GET", "/api/v1105/premarket/funnel_report?strategy_ids=v1_ultrashort,v2_slowbull&set_mode=union"
+        )
+        self.assertEqual(st_u, 200)
+        self.assertEqual(body_u["union_count"], 3)
+        self.assertEqual(body_u["intersection_count"], 1)
+        self.assertEqual(len(body_u["candidates"]), 3)
+
+        st_i, body_i = _asgi_request(
+            main_app.app, "GET", "/api/v1105/premarket/funnel_report?strategy_ids=v1_ultrashort,v2_slowbull&set_mode=intersection"
+        )
+        self.assertEqual(st_i, 200)
+        self.assertEqual(len(body_i["candidates"]), 1)
+        self.assertEqual(body_i["candidates"][0]["code"], "002245")
+        self.assertEqual(set(body_i["candidates"][0]["matched_strategies"]), {"v1_ultrashort", "v2_slowbull"})
+
+    def test_13_v0_trajectory_non_trading_day_and_insufficient_data_no_http_500(self):
+        """Section 3.9: V0 premarket trajectory entry returns clean explicit status (NEVER HTTP 500) on non-trading day or insufficient bars."""
+        # Non-trading Saturday 2027-01-02
+        st_wk, body_wk = _asgi_request(
+            main_app.app, "POST", "/api/stocks/600519/trajectory/generate",
+            {"version": "V0", "trade_date": "2027-01-02"},
+        )
+        self.assertNotEqual(st_wk, 500)
+        self.assertEqual(st_wk, 200)
+        self.assertFalse(body_wk["ok"])
+        self.assertIn(body_wk["status"], ("rejected_by_guard", "runtime_error"))
+        self.assertTrue(bool(body_wk["message"]))
+
+        # Insufficient bars on a real trading day
+        with patch.object(md, "load_stock_bars", return_value=([], False)):
+            st_emp, body_emp = _asgi_request(
+                main_app.app, "POST", "/api/stocks/600519/trajectory/generate",
+                {"version": "V0", "trade_date": "2027-01-05"},
+            )
+        self.assertNotEqual(st_emp, 500)
+        self.assertEqual(st_emp, 200)
+        self.assertFalse(body_emp["ok"])
+        self.assertTrue(bool(body_emp["message"]))
+
 
 if __name__ == "__main__":
     unittest.main()

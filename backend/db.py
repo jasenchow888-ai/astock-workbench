@@ -271,11 +271,41 @@ def _deep_merge(base: dict, override: dict) -> dict:
 import threading as _db_threading
 
 PATROL_PRIORITY_EVENT = _db_threading.Event()
+_PATROL_THREAD_ID: int | None = None
 
 
-def yield_if_patrol_active(max_wait: float = 0.03) -> None:
-    """Allow heavy background forecast/scan writers to yield briefly while holding risk patrol is active."""
-    if PATROL_PRIORITY_EVENT.is_set():
+def set_patrol_active(active: bool) -> None:
+    """Mark holding risk patrol active/inactive so background writers yield and patrol avoids WAL checkpoint stalls."""
+    global _PATROL_THREAD_ID
+    if active:
+        _PATROL_THREAD_ID = _db_threading.get_ident()
+        PATROL_PRIORITY_EVENT.set()
+    else:
+        PATROL_PRIORITY_EVENT.clear()
+        _PATROL_THREAD_ID = None
+
+
+_SCHEMA_GEN: int = 0
+
+
+def bump_schema_gen() -> None:
+    global _SCHEMA_GEN
+    _SCHEMA_GEN += 1
+
+
+def schema_cache_key() -> tuple[str, int, int, int, int]:
+    """Return a unique (DB_PATH, dev, ino, ctime_ns, gen) key so ensure_schema() runs DDL once per live DB file."""
+    p = str(DB_PATH)
+    try:
+        st = os.stat(p)
+        return (p, int(st.st_dev), int(st.st_ino), int(st.st_ctime_ns), _SCHEMA_GEN)
+    except OSError:
+        return (p, 0, 0, 0, _SCHEMA_GEN)
+
+
+def yield_if_patrol_active(max_wait: float = 0.04) -> None:
+    """Allow heavy background forecast/scan/archive writers to yield briefly while holding risk patrol is active."""
+    if PATROL_PRIORITY_EVENT.is_set() and _db_threading.get_ident() != _PATROL_THREAD_ID:
         import time as _t
         deadline = _t.monotonic() + max(0.005, float(max_wait))
         while PATROL_PRIORITY_EVENT.is_set() and _t.monotonic() < deadline:
@@ -301,6 +331,9 @@ def get_conn():
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
+        if PATROL_PRIORITY_EVENT.is_set() and _db_threading.get_ident() == _PATROL_THREAD_ID:
+            # Never force holding risk patrol to pay a synchronous WAL autocheckpoint fsync stall
+            conn.execute("PRAGMA wal_autocheckpoint=0")
     except Exception:
         pass
     try:
@@ -329,6 +362,7 @@ def _reconcile_watchlist_holdings_conn(conn, now: str) -> None:
 
 
 def init_db(connection=None, *, preserve=False):
+    bump_schema_gen()
     with (nullcontext(connection) if connection is not None else get_conn()) as conn:
         try:
             conn.execute("PRAGMA journal_mode=WAL")

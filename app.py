@@ -1599,25 +1599,25 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
             "data": ex,
         }
 
-    bars, is_demo_bars = md_mod.load_stock_bars(code, limit=200)
-    prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
-    mkt = get_market_thermometer()
-    mkt_level = str(mkt.get("level") or "unknown")
-    idx_bars: list[dict] = []
     try:
-        ib, idx_demo = md_mod.load_index_bars()
-        if not idx_demo:
-            idx_bars = ib
-    except Exception:
-        idx_bars = []
-    fmap = md_mod.load_fundamentals_map() or {}
-    umap = md_mod.load_universe_map() or {}
-    sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
-    stock_name = (umap.get(code) or {}).get("name") or code
-    ctx = feature_store.get_latest_market_and_sector_context(
-        prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars
-    )
-    try:
+        bars, is_demo_bars = md_mod.load_stock_bars(code, limit=200)
+        prior_day = max((b["date"] for b in bars if b["date"] < day), default=day)
+        mkt = get_market_thermometer()
+        mkt_level = str(mkt.get("level") or "unknown")
+        idx_bars: list[dict] = []
+        try:
+            ib, idx_demo = md_mod.load_index_bars()
+            if not idx_demo:
+                idx_bars = ib
+        except Exception:
+            idx_bars = []
+        fmap = md_mod.load_fundamentals_map() or {}
+        umap = md_mod.load_universe_map() or {}
+        sector = (fmap.get(code) or {}).get("sector") or (umap.get(code) or {}).get("sector") or ""
+        stock_name = (umap.get(code) or {}).get("name") or code
+        ctx = feature_store.get_latest_market_and_sector_context(
+            prior_day, sector=sector, stock_bars=bars, index_bars=idx_bars
+        )
         if version == "V0":
             samples = _load_similarity_corpus(prior_day, code, sector=sector)
             res = traj_mod.generate_v0(
@@ -1666,7 +1666,24 @@ def api_generate_trajectory(code: str, payload: dict | None = Body(default=None)
         else:
             raise ValueError("版本仅支持 V0 / V1 / V2")
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
+        return {
+            "ok": False,
+            "status": "rejected_by_guard",
+            "version": version,
+            "trade_date": day,
+            "message": str(exc),
+            "data": None,
+        }
+    except Exception as exc:
+        operations.event("forecast", "TRAJECTORY_GENERATE_ERROR", correlation=f"{code}:{version}:{type(exc).__name__}:{exc}"[:180])
+        return {
+            "ok": False,
+            "status": "runtime_error",
+            "version": version,
+            "trade_date": day,
+            "message": f"生成 {version} 时发生异常（已记录日志，不产生 500 崩溃）：{type(exc).__name__}: {exc}",
+            "data": None,
+        }
     return {"ok": True, "version": version, "data": res}
 
 @app.post("/api/stocks/{code}/trajectory/verify-node")
@@ -2500,9 +2517,14 @@ def api_v1105_premarket_readiness():
 
 
 @app.get("/api/v1105/premarket/funnel_report")
-def api_v1105_premarket_funnel(strategy_id: str | None = None):
+def api_v1105_premarket_funnel(
+    strategy_id: str | None = None,
+    strategy_ids: str | None = None,
+    set_mode: str = "union",
+):
     from backend import v1105_workbench as _wb
-    return _wb.premarket_funnel_report(strategy_id=strategy_id)
+    sids = [s.strip() for s in str(strategy_ids).split(",") if s.strip()] if strategy_ids else None
+    return _wb.premarket_funnel_report(strategy_id=strategy_id, strategy_ids=sids, set_mode=set_mode)
 
 
 @app.get("/api/v1105/prep_schedule")

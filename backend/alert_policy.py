@@ -171,12 +171,42 @@ def _merge_rules(saved: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     return base
 
 
+def _merge_stock_overrides(raw_overrides: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for raw_code, ov in (raw_overrides or {}).items():
+        if not isinstance(ov, dict):
+            continue
+        code = "".join(ch for ch in str(raw_code or "") if ch.isdigit())
+        if len(code) != 6:
+            continue
+        inherit = bool(ov.get("inherit", True))
+        rules_ov: dict[str, dict[str, Any]] = {}
+        for k, r in (ov.get("rules") or {}).items():
+            if k in CATALOG_BY_KEY and isinstance(r, dict):
+                # P0 critical events can NEVER be muted or downgraded by per-stock override
+                clean_r = dict(r)
+                if CATALOG_BY_KEY[k].get("critical"):
+                    clean_r["local_record"] = True
+                    clean_r["in_app"] = True
+                    clean_r["priority"] = "P0"
+                    clean_r["cooldown_min"] = None
+                rules_ov[k] = clean_r
+        out[code] = {"inherit": inherit, "rules": rules_ov}
+    return out
+
+
 def get_policy(settings: dict | None = None) -> dict[str, Any]:
     s = settings if settings is not None else db.get_settings()
     raw = s.get("alert_policy") or {}
     mode = raw.get("mode") if raw.get("mode") in QUICK_MODES else "custom"
-    return {"mode": mode, "mode_label": QUICK_MODES[mode]["label"], "version": ALERT_POLICY_VERSION,
-            "rules": _merge_rules(raw.get("rules")), "saved_at": str(raw.get("saved_at") or "")}
+    return {
+        "mode": mode,
+        "mode_label": QUICK_MODES[mode]["label"],
+        "version": ALERT_POLICY_VERSION,
+        "rules": _merge_rules(raw.get("rules")),
+        "stock_overrides": _merge_stock_overrides(raw.get("stock_overrides")),
+        "saved_at": str(raw.get("saved_at") or ""),
+    }
 
 
 def _validate_rule(k: str, r: dict[str, Any]) -> dict[str, Any]:
@@ -214,10 +244,11 @@ def save_policy(payload: dict[str, Any]) -> dict[str, Any]:
     if mode not in QUICK_MODES:
         raise ValueError("未知快捷提醒模式")
     cur = db.get_settings()
+    prev_ap = cur.get("alert_policy") or {}
     if payload.get("apply_quick_mode") and mode != "custom":
         rules = _mode_rules(mode)
     else:
-        rules = _merge_rules((cur.get("alert_policy") or {}).get("rules"))
+        rules = _merge_rules(prev_ap.get("rules"))
     for k, r in (payload.get("rules") or {}).items():
         if k in rules and isinstance(r, dict):
             rules[k].update(_validate_rule(k, r))
@@ -231,8 +262,30 @@ def save_policy(payload: dict[str, Any]) -> dict[str, Any]:
             elif bulk == "clear_non_critical" and not crit:
                 for ch in CHANNELS:
                     r[ch] = False
-    cur["alert_policy"] = {"mode": mode, "version": ALERT_POLICY_VERSION, "rules": _merge_rules(rules),
-                           "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    stock_ov = _merge_stock_overrides(prev_ap.get("stock_overrides"))
+    if "stock_overrides" in payload and isinstance(payload.get("stock_overrides"), dict):
+        for raw_code, ov in payload["stock_overrides"].items():
+            c6 = "".join(ch for ch in str(raw_code or "") if ch.isdigit())
+            if len(c6) != 6:
+                raise ValueError(f"无效股票代码: {raw_code}")
+            if ov is None or (isinstance(ov, dict) and ov.get("remove")):
+                stock_ov.pop(c6, None)
+                continue
+            if not isinstance(ov, dict):
+                raise ValueError(f"{c6}: 个股配置必须为对象")
+            inherit = bool(ov.get("inherit", False))
+            cleaned_rules: dict[str, dict[str, Any]] = {}
+            for rk, rv in (ov.get("rules") or {}).items():
+                if rk in rules and isinstance(rv, dict):
+                    cleaned_rules[rk] = _validate_rule(rk, rv)
+            stock_ov[c6] = {"inherit": inherit, "rules": cleaned_rules}
+    cur["alert_policy"] = {
+        "mode": mode,
+        "version": ALERT_POLICY_VERSION,
+        "rules": _merge_rules(rules),
+        "stock_overrides": stock_ov,
+        "saved_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
     db.save_settings(cur)
     return get_policy()
 
@@ -241,7 +294,7 @@ def save_policy(payload: dict[str, Any]) -> dict[str, Any]:
 # Idempotent event log
 # ----------------------------------------------------------------------------------------------------------
 _SCHEMA_LOCK = threading.Lock()
-_SCHEMA_READY: set[str] = set()
+_SCHEMA_READY: set[tuple[str, int]] = set()
 
 
 def ensure_schema(conn=None) -> None:
@@ -279,12 +332,19 @@ def ensure_schema(conn=None) -> None:
         for q in sql:
             conn.execute(q)
         return
-    path = str(db.DB_PATH) if hasattr(db, "DB_PATH") else ""
+    key = db.schema_cache_key()
+    if key[2] and key in _SCHEMA_READY:
+        return
     with _SCHEMA_LOCK:
+        key = db.schema_cache_key()
+        if key[2] and key in _SCHEMA_READY:
+            return
         with db.get_conn() as c:
             for q in sql:
                 c.execute(q)
-        _SCHEMA_READY.add(path)
+        key_after = db.schema_cache_key()
+        if key_after[2]:
+            _SCHEMA_READY.add(key_after)
 
 
 def _now_bj(now: dt.datetime | None) -> dt.datetime:
@@ -313,10 +373,24 @@ def decide_and_log(
     key = event_key or resolve_event_key(event_type, alert_type)
     cat = CATALOG_BY_KEY.get(key) or CATALOG_BY_KEY["soft_stop_preview"]
     pol = get_policy(settings)
-    rule = pol["rules"].get(key) or _mode_rules("custom")[key]
+    rule = dict(pol["rules"].get(key) or _mode_rules("custom")[key])
+    # Per-stock override (when inherit=False); P0 critical events remain strictly un-suppressible
+    c6 = "".join(ch for ch in str(code or "") if ch.isdigit())
+    st_ov = (pol.get("stock_overrides") or {}).get(c6) if len(c6) == 6 else None
+    if st_ov and not st_ov.get("inherit", True):
+        ov_rule = (st_ov.get("rules") or {}).get(key)
+        if isinstance(ov_rule, dict):
+            rule.update(ov_rule)
     ref = _now_bj(now)
     day = ref.date().isoformat()
     critical = bool(cat.get("critical"))
+    if critical:
+        rule["local_record"] = True
+        rule["in_app"] = True
+        rule["priority"] = "P0"
+        rule["cooldown_min"] = None
+    else:
+        db.yield_if_patrol_active(max_wait=0.05)
     reasons: list[str] = []
     ensure_schema()
     with db.get_conn() as c:

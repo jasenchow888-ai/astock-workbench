@@ -140,6 +140,9 @@ def _ensure_snapshot_columns(conn) -> None:
             conn.execute(f"ALTER TABLE v1_research_ab_snapshots ADD COLUMN {name} {ddl}")
 
 
+_V1R_SCHEMA_READY: set[tuple[str, int]] = set()
+
+
 def ensure_state_schema(conn=None) -> None:
     """Additive tables for persistent V1-research 6-stage signal states & immutable causal A/B snapshots (zero impact on storage VERSION)."""
     sql_state = """
@@ -181,12 +184,18 @@ def ensure_state_schema(conn=None) -> None:
         _ensure_snapshot_columns(conn)
         conn.execute(sql_snap_idx)
         return
+    key = db.schema_cache_key()
+    if key[2] and key in _V1R_SCHEMA_READY:
+        return
     with db.get_conn() as c:
         c.execute(sql_state)
         _ensure_state_columns(c)
         c.execute(sql_snap)
         _ensure_snapshot_columns(c)
         c.execute(sql_snap_idx)
+    key_after = db.schema_cache_key()
+    if key_after[2]:
+        _V1R_SCHEMA_READY.add(key_after)
 
 
 def get_persisted_state(trade_date: str, code: str, source: str = "dynamic") -> dict[str, Any] | None:
@@ -284,6 +293,7 @@ def save_persisted_state(
     # §8.4: the production research chain ALWAYS passes the effective write clock (round start + elapsed
     # monotonic seconds). Direct callers without one are treated as asserting updated_at as the write time.
     pers_ts = str(persisted_at or updated_at)
+    db.yield_if_patrol_active(max_wait=0.05)
     with db.get_conn() as c:
         prev_row = c.execute(
             "SELECT ab_type, evidence_json, ab_updated_at, zone_state, left_zone_at FROM v1_research_signal_states WHERE trade_date=? AND code=? AND source=?",
