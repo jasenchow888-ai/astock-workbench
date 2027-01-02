@@ -161,7 +161,7 @@ class TestV1105CompleteClosure(unittest.TestCase):
     # 1. Red-line invariants
     def test_01_red_line_invariants(self):
         self.assertEqual(storage.VERSION, "1.8.0")
-        self.assertIn(version.APP_VERSION, ("1.10.5", "1.10.6"))
+        self.assertIn(version.APP_VERSION, ("1.10.5", "1.10.6", "1.10.6.1"))
 
     # 2. §3.1 Low-price non-qualifying stock MUST NOT emit quality opportunity alert
     def test_02_non_qualifying_low_stock_blocked_before_alert(self):

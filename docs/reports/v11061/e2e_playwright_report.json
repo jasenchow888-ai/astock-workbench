@@ -1,0 +1,24 @@
+{
+  "ok": true,
+  "checks": {
+    "title_has_v11061": true,
+    "banner_has_v11061_and_sha": true,
+    "comprehensive_7models_rendered": true,
+    "tab4_separates_fullday_and_rolling": true,
+    "tab10_scheduler_buttons": true,
+    "tab11_dual_holm_and_index_backtest": true,
+    "tab12_multidim_filters": true,
+    "tab13_19_tasks_matrix": true,
+    "tab14_backup_btn": true,
+    "tab14_backup_succeeded_ui": true,
+    "mobile_v11061_loaded": true
+  },
+  "page_errors": [],
+  "console_errors": [],
+  "screenshots": [
+    "docs/reports/v11061/screenshots/01_v11061_scheduler_and_pool.png",
+    "docs/reports/v11061/screenshots/02_v11061_parity_and_index_backtest.png",
+    "docs/reports/v11061/screenshots/03_v11061_multidim_leaderboard.png",
+    "docs/reports/v11061/screenshots/04_v11061_mobile_390x844.png"
+  ]
+}

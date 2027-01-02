@@ -103,7 +103,7 @@ class TestV11048QuantIntegrity(unittest.TestCase):
 
     # ---------- Item 1 & 7: Report Integrity, Version & Preservation ----------
     def test_01_version_storage_and_report_preservation(self):
-        self.assertIn(APP_VERSION, ("1.10.4.8", "1.10.4.9", "1.10.5", "1.10.6"))
+        self.assertIn(APP_VERSION, ("1.10.4.8", "1.10.4.9", "1.10.5", "1.10.6", "1.10.6.1"))
         self.assertEqual(storage.VERSION, "1.8.0")
         p47 = REPO / "docs" / "reports" / "v11047" / "v11047_ab_and_precision_study.json"
         p48 = REPO / "docs" / "reports" / "v11048" / "v11048_ab_and_precision_study.json"
