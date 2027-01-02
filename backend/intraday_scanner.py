@@ -1982,6 +1982,7 @@ def run_discovery_round(
 
     try:
         t0 = time.perf_counter()
+        round_mono = time.monotonic()
         now_dt = now_bj or now_beijing()
         today_str = now_dt.date().isoformat()
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -2076,6 +2077,8 @@ def run_discovery_round(
         miss_cnt = 0
         stage1_v1: list[dict] = []
         tail_v2: list[dict] = []
+        s1_map: dict[str, dict] = {}  # v1.10.5: fresh stage-1 results (template checks) for the research alert gate
+        fresh_codes: set[str] = set()
         mins_now = now_dt.hour * 60 + now_dt.minute
         is_tail_preview = (14 * 60 + 40 <= mins_now < 14 * 60 + 50)
         cur_hhmm = now_dt.strftime("%H:%M")
@@ -2101,6 +2104,7 @@ def run_discovery_round(
                 stale_cnt += 1
                 continue
             valid_cnt += 1
+            fresh_codes.add(c)
 
             # Check persisted active plan invalidation even during red light / morning guard!
             ap = active_plans_map.get(c)
@@ -2114,6 +2118,7 @@ def run_discovery_round(
             s1 = evaluate_stage1_for_code(rmap[c], q, s_params, s_engines, today_str, now_str, now_bj=now_dt)
             if s1.get("status") != "ok":
                 continue
+            s1_map[c] = s1
 
             if s1["matched_v1"]:
                 # Persist plan effective_at & structural invalid_price durably in SQLite (NEVER overwrite existing!)
@@ -2318,6 +2323,36 @@ def run_discovery_round(
                 ordered_batch = list(dict.fromkeys(priority_codes + rot_batch))
                 rot_advanced = 0
                 strat_cfg_now = (settings.get("strategies") or {}).get("v1") or {}
+                from . import monitor_templates as _mt
+                mt_cfg = _mt.get_monitor_config(settings)
+                try:
+                    from .db import get_strategy as _get_strategy
+                    _v1r_st = _get_strategy(_v1r.V1_5D_RESEARCH_ID) or {}
+                except Exception:
+                    _v1r_st = {}
+                v1r_params = dict(_v1r_st.get("params") or {})
+                mkt_level_now = str(mkt_live.get("level") or "unknown")
+
+                def _make_gate(code_g: str, name_g: str, meta_g: dict):
+                    def _gate(feat_g: dict) -> dict:
+                        s1_g = s1_map.get(code_g)
+                        funnel_g = _v1r.evaluate_v1_5d_low_funnel(
+                            code_g, name_g, feat_g,
+                            params=v1r_params, fundamentals=meta_g.get("fund") or None,
+                            market_level=mkt_level_now,
+                            is_st=("ST" in name_g.upper()),
+                            amt20_yi=(s1_g or {}).get("amt20_yi") or meta_g.get("amt20_yi"),
+                        )
+                        g = _mt.evaluate_alert_gate(
+                            code_g, name_g, meta=meta_g, s1=s1_g, funnel=funnel_g,
+                            quote_fresh=code_g in fresh_codes, market_level=mkt_level_now, cfg=mt_cfg,
+                        )
+                        g["funnel_stage"] = funnel_g.get("stage_passed")
+                        _GATE_CACHE[code_g] = g
+                        return g
+                    return _gate
+
+                _GATE_CACHE: dict[str, dict] = {}
 
                 for cc in ordered_batch:
                     if time.monotonic() > _ROUND_CONTEXT.deadline or (
@@ -2348,6 +2383,8 @@ def run_discovery_round(
                             market_light=str(mkt_live.get("light") or ""),
                             now_bj=now_dt,
                             dispatch_fn=None,  # Async isolated research pool & switch-gated!
+                            alert_gate_fn=_make_gate(cc, c_name, meta_c),
+                            round_started_mono=round_mono,
                         )
                         if r_sig.get("ok"):
                             v1r_scanned += 1
@@ -2370,7 +2407,13 @@ def run_discovery_round(
                             needs_m1 = (completed_m1_n < 3) or (not bool(stab_ev.get("m1_valid")))
                             if needs_m1 and st_name != "voided" and cc not in v1r_need_m1_codes:
                                 v1r_need_m1_codes.append(cc)
-                            fund_info = _v1r._classify_fundamentals_status(meta_c.get("fundamentals"), strat_cfg_now)
+                            gate_c = r_sig.get("gate") or _GATE_CACHE.get(cc)
+                            if gate_c is None:
+                                try:
+                                    gate_c = _make_gate(cc, c_name, meta_c)(feat_st) if feat_st.get("ok") else None
+                                except Exception:
+                                    gate_c = None
+                            fund_info = _v1r._classify_fundamentals_status(meta_c.get("fund") or meta_c.get("fundamentals"), {**_v1r.DEFAULT_V1_5D_PARAMS, **strat_cfg_now, **v1r_params})
                             trend_ev_list = list(ab_cls.get("evidence") or [])
                             if not trend_ev_list:
                                 sw_s = feat_st.get("swing_structure_status") or ""
@@ -2425,6 +2468,15 @@ def run_discovery_round(
                                 "waiting_minute_data": needs_m1,
                                 "price_basis_status": feat_st.get("price_basis_status", "unknown"),
                                 "updated_at": now_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                                # v1.10.5 §3: eligibility gate evaluated before any alert could be created
+                                "gate_event_class": (gate_c or {}).get("event_class") or "not_evaluated",
+                                "gate_alert_mode": (gate_c or {}).get("alert_mode") or mt_cfg.get("alert_mode"),
+                                "gate_failed": list((gate_c or {}).get("failed") or [])[:4],
+                                "gate_pending": list((gate_c or {}).get("pending") or [])[:4],
+                                "gate_templates": list(mt_cfg.get("templates") or []),
+                                "config_fingerprint": mt_cfg.get("config_fingerprint", ""),
+                                "research_cycle": r_sig.get("cycle_id"),
+                                "dispatch_reason": r_sig.get("reason") or ("dispatched" if r_sig.get("dispatched") else ""),
                             }
                             _V1_RESEARCH_AB_CACHE[cc] = item
                             if st_name and st_name != "voided" and r_sig.get("reason") != "outside_watch_zone":

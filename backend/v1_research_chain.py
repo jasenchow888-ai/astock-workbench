@@ -11,6 +11,7 @@ import datetime as dt
 import json
 import math
 import re
+import time
 import uuid
 from typing import Any
 
@@ -115,11 +116,28 @@ def _ensure_state_columns(conn) -> None:
         "ab_updated_at": "TEXT NOT NULL DEFAULT ''",
         "rearm_condition": "TEXT NOT NULL DEFAULT ''",
         "unmet_json": "TEXT NOT NULL DEFAULT '[]'",
+        # v1.10.5 §5.2 multi-cycle debounce + §8.4 causal persistence clock ('' on legacy rows => unverified)
+        "zone_state": "TEXT NOT NULL DEFAULT ''",
+        "left_zone_at": "TEXT NOT NULL DEFAULT ''",
+        "persisted_at": "TEXT NOT NULL DEFAULT ''",
     }
     cols = {r[1] for r in conn.execute("PRAGMA table_info(v1_research_signal_states)")}
     for name, ddl in additions.items():
         if name not in cols:
             conn.execute(f"ALTER TABLE v1_research_signal_states ADD COLUMN {name} {ddl}")
+
+
+def _ensure_snapshot_columns(conn) -> None:
+    """v1.10.5 §8.4: recorded_at historically equals the round start; persisted_at is the effective write clock."""
+    additions = {
+        "data_cutoff_at": "TEXT NOT NULL DEFAULT ''",
+        "computed_at": "TEXT NOT NULL DEFAULT ''",
+        "persisted_at": "TEXT NOT NULL DEFAULT ''",
+    }
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(v1_research_ab_snapshots)")}
+    for name, ddl in additions.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE v1_research_ab_snapshots ADD COLUMN {name} {ddl}")
 
 
 def ensure_state_schema(conn=None) -> None:
@@ -160,12 +178,14 @@ def ensure_state_schema(conn=None) -> None:
         conn.execute(sql_state)
         _ensure_state_columns(conn)
         conn.execute(sql_snap)
+        _ensure_snapshot_columns(conn)
         conn.execute(sql_snap_idx)
         return
     with db.get_conn() as c:
         c.execute(sql_state)
         _ensure_state_columns(c)
         c.execute(sql_snap)
+        _ensure_snapshot_columns(c)
         c.execute(sql_snap_idx)
 
 
@@ -177,7 +197,8 @@ def get_persisted_state(trade_date: str, code: str, source: str = "dynamic") -> 
                       last_price, formal_allowed, evidence_json, updated_at,
                       current_stage, current_rank, highest_stage, highest_rank,
                       notified_stage, notified_rank, event_id, ab_type,
-                      breakout_status, state_changed_at, rearm_condition, unmet_json
+                      breakout_status, state_changed_at, rearm_condition, unmet_json,
+                      ab_updated_at, zone_state, left_zone_at, persisted_at
                FROM v1_research_signal_states WHERE trade_date=? AND code=? AND source=?""",
             (trade_date, code, source),
         ).fetchone()
@@ -246,6 +267,10 @@ def save_persisted_state(
     state_changed_at: str = "",
     rearm_condition: str = "",
     unmet: list[str] | None = None,
+    zone_state: str | None = None,
+    left_zone_at: str | None = None,
+    persisted_at: str | None = None,
+    data_cutoff_at: str = "",
 ) -> None:
     ensure_state_schema()
     cur_s = current_stage or stage
@@ -256,9 +281,12 @@ def save_persisted_state(
     not_r = int(notified_rank if notified_rank is not None else rank)
     ev_str = json.dumps(evidence, ensure_ascii=False)
     ab_str = str(ab_type or "insufficient_evidence")
+    # §8.4: the production research chain ALWAYS passes the effective write clock (round start + elapsed
+    # monotonic seconds). Direct callers without one are treated as asserting updated_at as the write time.
+    pers_ts = str(persisted_at or updated_at)
     with db.get_conn() as c:
         prev_row = c.execute(
-            "SELECT ab_type, evidence_json, ab_updated_at FROM v1_research_signal_states WHERE trade_date=? AND code=? AND source=?",
+            "SELECT ab_type, evidence_json, ab_updated_at, zone_state, left_zone_at FROM v1_research_signal_states WHERE trade_date=? AND code=? AND source=?",
             (trade_date, code, source),
         ).fetchone()
         if (
@@ -270,6 +298,8 @@ def save_persisted_state(
             ab_upd_ts = str(prev_row[2])
         else:
             ab_upd_ts = str(updated_at)
+        z_state = zone_state if zone_state is not None else (str(prev_row[3] or "") if prev_row is not None else "")
+        z_left = left_zone_at if left_zone_at is not None else (str(prev_row[4] or "") if prev_row is not None else "")
 
         c.execute(
             """INSERT OR REPLACE INTO v1_research_signal_states
@@ -277,8 +307,9 @@ def save_persisted_state(
                 last_price, formal_allowed, evidence_json, updated_at,
                 current_stage, current_rank, highest_stage, highest_rank,
                 notified_stage, notified_rank, event_id, ab_type,
-                breakout_status, state_changed_at, ab_updated_at, rearm_condition, unmet_json)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                breakout_status, state_changed_at, ab_updated_at, rearm_condition, unmet_json,
+                zone_state, left_zone_at, persisted_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 trade_date, code, source, cur_s, cur_r, int(cycle_id),
                 price, 1 if formal_allowed else 0,
@@ -290,6 +321,7 @@ def save_persisted_state(
                 ab_upd_ts,
                 str(rearm_condition or ""),
                 json.dumps(unmet or [], ensure_ascii=False),
+                z_state, z_left, pers_ts,
             ),
         )
         # Append-only immutable causal A/B snapshot (records every change in ab_type/stage/evidence_json!)
@@ -306,9 +338,11 @@ def save_persisted_state(
         ):
             c.execute(
                 """INSERT INTO v1_research_ab_snapshots
-                   (trade_date, code, source, recorded_at, ab_type, stage, evidence_json, price)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (trade_date, code, source, str(updated_at), ab_str, str(cur_s), ev_str, price),
+                   (trade_date, code, source, recorded_at, ab_type, stage, evidence_json, price,
+                    data_cutoff_at, computed_at, persisted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (trade_date, code, source, str(updated_at), ab_str, str(cur_s), ev_str, price,
+                 str(data_cutoff_at or ""), str(updated_at), pers_ts),
             )
 
 
@@ -1889,6 +1923,40 @@ def _stage_res(
     }
 
 
+def _research_cycle_cfg(override: dict[str, Any] | None = None) -> dict[str, Any]:
+    """v1.10.5 §5.2: configurable, debounced independent re-pullback cycle boundaries (settings.discovery.research_cycle)."""
+    base = {"enabled": True, "zone_max_pct": 3.5, "leave_margin_pct": 1.5, "min_gap_min": 10}
+    try:
+        saved = ((db.get_settings().get("discovery") or {}).get("research_cycle") or {})
+    except Exception:
+        saved = {}
+    for src in (saved, override or {}):
+        for k in base:
+            if k in src and src[k] is not None:
+                base[k] = type(base[k])(src[k]) if not isinstance(base[k], bool) else bool(src[k])
+    base["zone_max_pct"] = max(0.5, min(10.0, float(base["zone_max_pct"])))
+    base["leave_margin_pct"] = max(0.3, min(10.0, float(base["leave_margin_pct"])))
+    base["min_gap_min"] = max(1, min(240, int(base["min_gap_min"])))
+    return base
+
+
+RESEARCH_STAGE_EVENT_KEY = {
+    "approaching": "research_early",
+    "pullback": "research_early",
+    "stabilizing": "research_stabilized",
+    "condition_met_obs": "research_stabilized",
+    "breakout_retest": "research_breakout_retest",
+    "voided": "research_revoked",
+}
+
+
+def _minutes_between(a: str, b: str) -> float | None:
+    try:
+        return (dt.datetime.fromisoformat(b) - dt.datetime.fromisoformat(a)).total_seconds() / 60.0
+    except (TypeError, ValueError):
+        return None
+
+
 def process_and_dispatch_v1_research_signal(
     code: str,
     name: str,
@@ -1905,14 +1973,34 @@ def process_and_dispatch_v1_research_signal(
     final_audit: dict[str, Any] | None = None,
     now_bj: dt.datetime | None = None,
     dispatch_fn=None,
+    alert_gate_fn=None,
+    round_started_mono: float | None = None,
+    cycle_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """P0-01/P0-03: End-to-end stateful 6-stage signal evaluation -> decoupled state persistence
     (current_stage ALWAYS updates even on degradation or alert dedup!) -> cross-pool alert dedup
     -> observation reservation (zero formal cash/quota!) -> local alert -> optional external dispatch.
+
+    v1.10.5:
+    - ``alert_gate_fn(features) -> gate`` is evaluated BEFORE any alert/reservation is created (§3.1). A
+      ``pattern_only`` gate never produces a user-facing alert unless the user chose full-research mode, and
+      never an external push unless the per-event policy explicitly allows it.
+    - Every user-facing event goes through ``alert_policy.decide_and_log`` (deterministic event_uid => retries,
+      restarts and polling can never re-send the same event; research limits never touch formal quotas).
+    - Debounced independent cycles (§5.2): leave the watch zone by a margin, come back after ``min_gap_min``.
+    - §8.4: persisted_at = effective write clock (ref_now + elapsed monotonic), not the round start.
     """
     ref_now = now_bj or dt.datetime.now(BJ_TZ)
     trade_date = ref_now.date().isoformat()
     now_str = ref_now.strftime("%Y-%m-%d %H:%M:%S")
+
+    def _eff_now() -> dt.datetime:
+        if round_started_mono is not None:
+            return ref_now + dt.timedelta(seconds=max(0.0, time.monotonic() - float(round_started_mono)))
+        return ref_now if now_bj is not None else dt.datetime.now(BJ_TZ)
+
+    def _eff_str() -> str:
+        return _eff_now().strftime("%Y-%m-%d %H:%M:%S")
 
     mins = ref_now.hour * 60 + ref_now.minute
     if (11 * 60 + 30) < mins < (13 * 60):
@@ -1924,6 +2012,7 @@ def process_and_dispatch_v1_research_signal(
     )
     if not feat.get("ok"):
         return {"ok": False, "dispatched": False, "reason": feat.get("reason", "data_invalid"), "features": feat}
+    data_cutoff = str(feat.get("data_as_of") or "")
 
     prev = get_persisted_state(trade_date, code, source)
     prior_cur_stage = (prev.get("current_stage") or prev.get("last_stage")) if prev else None
@@ -1934,6 +2023,35 @@ def process_and_dispatch_v1_research_signal(
     prior_event_id = str(prev.get("event_id") or "") if prev else ""
     prior_changed_at = str(prev.get("state_changed_at") or prev.get("updated_at") or "") if prev else ""
     cycle_id = int(prev["cycle_id"]) if prev else 1
+    prior_zone = str(prev.get("zone_state") or "") if prev else ""
+    prior_left_at = str(prev.get("left_zone_at") or "") if prev else ""
+
+    # ---- §5.2 debounced independent cycle boundary (computed BEFORE the state machine consumes prior_stage) ----
+    ccfg = _research_cycle_cfg(cycle_cfg)
+    _d5_raw = feat.get("d5_pct")
+    d5_val = float(_d5_raw) if _d5_raw is not None else None
+    zone_state = prior_zone or ("in" if prev else "")
+    left_at = prior_left_at
+    cycle_boundary = False
+    eff_str_now = _eff_str()
+    if ccfg["enabled"] and prev and d5_val is not None and prior_cur_stage != "voided":
+        if d5_val >= ccfg["zone_max_pct"] + ccfg["leave_margin_pct"]:
+            if prior_zone != "left":
+                zone_state, left_at = "left", eff_str_now
+        elif prior_zone == "left" and 0.0 <= d5_val <= ccfg["zone_max_pct"]:
+            gap = _minutes_between(prior_left_at, eff_str_now)
+            if gap is not None and gap >= ccfg["min_gap_min"]:
+                cycle_boundary = True
+            zone_state, left_at = "in", ""  # too-fast bounce = noise within the same cycle
+    elif prev is None and d5_val is not None:
+        zone_state = "in" if 0.0 <= d5_val <= ccfg["zone_max_pct"] else "left"
+        left_at = eff_str_now if zone_state == "left" else ""
+    if cycle_boundary:
+        # A fresh cycle: the prior cycle's stage no longer conditions the state machine or notification dedup.
+        prior_cur_stage = None
+        prior_hi_stage, prior_hi_rank = "", 0
+        prior_not_stage, prior_not_rank = "", 0
+        prior_event_id = ""
 
     sig = evaluate_signal_state_machine(
         feat, m1_bars,
@@ -1954,15 +2072,27 @@ def process_and_dispatch_v1_research_signal(
 
     _feat_d5 = feat.get("d5_pct")
     if stage == "approaching" and (float(_feat_d5) if _feat_d5 is not None else 99.0) > 6.0:
-        return {"ok": True, "dispatched": False, "reason": "outside_watch_zone", "signal_state": sig, "features": feat}
+        # v1.10.5: still remember that price LEFT the watch zone (needed for the next independent cycle).
+        if prev and (zone_state != prior_zone or left_at != prior_left_at):
+            try:
+                with db.get_conn() as c:
+                    c.execute(
+                        "UPDATE v1_research_signal_states SET zone_state=?, left_zone_at=? WHERE trade_date=? AND code=? AND source=?",
+                        (zone_state, left_at, trade_date, code, source),
+                    )
+            except Exception:
+                pass
+        return {"ok": True, "dispatched": False, "reason": "outside_watch_zone", "signal_state": sig, "features": feat,
+                "zone_state": zone_state}
 
     rearmed = (prior_cur_stage == "voided" and stage != "voided")
-    new_cycle = cycle_id + 1 if rearmed else cycle_id
-    state_changed = (prior_cur_stage != stage) or rearmed
+    new_cycle = cycle_id + 1 if (rearmed or cycle_boundary) else cycle_id
+    fresh_cycle = rearmed or cycle_boundary
+    state_changed = (prior_cur_stage != stage) or fresh_cycle
     changed_at = now_str if state_changed else (prior_changed_at or now_str)
 
     # Track historical peak within the active cycle separately from current live stage!
-    if rearmed or not prior_hi_stage:
+    if fresh_cycle or not prior_hi_stage:
         new_hi_stage, new_hi_rank = stage, rank
     elif stage == "voided":
         new_hi_stage, new_hi_rank = prior_hi_stage, prior_hi_rank
@@ -1971,7 +2101,23 @@ def process_and_dispatch_v1_research_signal(
     else:
         new_hi_stage, new_hi_rank = prior_hi_stage, prior_hi_rank
 
-    event_id = prior_event_id if (prior_event_id and not rearmed) else f"{trade_date}:{code}:c{new_cycle}:{uuid.uuid4().hex[:8]}"
+    event_id = prior_event_id if (prior_event_id and not fresh_cycle) else f"{trade_date}:{code}:c{new_cycle}:{uuid.uuid4().hex[:8]}"
+
+    def _persist(notified_stage: str, notified_rank: int) -> None:
+        save_persisted_state(
+            trade_date, code, source,
+            stage=stage, rank=rank, cycle_id=new_cycle,
+            price=sig["price"], formal_allowed=sig["formal_allowed"],
+            evidence=sig["evidence"], updated_at=now_str,
+            current_stage=stage, current_rank=rank,
+            highest_stage=new_hi_stage, highest_rank=new_hi_rank,
+            notified_stage=notified_stage, notified_rank=notified_rank,
+            event_id=event_id, ab_type=ab_type, breakout_status=br_status,
+            state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
+            unmet=sig.get("unmet_conditions") or [],
+            zone_state=zone_state, left_zone_at=left_at,
+            persisted_at=_eff_str(), data_cutoff_at=data_cutoff,
+        )
 
     # Determine whether an outbound notification is allowed (dedup NEVER blocks persisting current_stage!)
     should_notify = False
@@ -1981,10 +2127,13 @@ def process_and_dispatch_v1_research_signal(
             skip_reason = "same_stage_dedup"
         elif has_cross_pool_notified(trade_date, code, new_cycle, stage, rank):
             skip_reason = "cross_pool_dedup"
+        elif alert_gate_fn is not None and not prior_not_stage:
+            # v1.10.5: a revoke/risk-review alert only makes sense when something was announced in this cycle.
+            skip_reason = "void_without_prior_alert"
         else:
             should_notify = True
     else:
-        if rearmed or not prior_not_stage:
+        if fresh_cycle or not prior_not_stage:
             if has_cross_pool_notified(trade_date, code, new_cycle, stage, rank):
                 skip_reason = "cross_pool_dedup"
             else:
@@ -1998,30 +2147,67 @@ def process_and_dispatch_v1_research_signal(
         else:
             should_notify = True
 
+    # ---- v1.10.5 §3.1: eligibility gate BEFORE any reservation / alert / push ----
+    gate: dict[str, Any] | None = None
+    if should_notify and alert_gate_fn is not None:
+        try:
+            gate = alert_gate_fn(feat)
+        except Exception as exc:  # a broken gate must fail CLOSED (no opportunity alert), never open
+            gate = {"event_class": "pattern_only", "alert_mode": "strict", "failed": [f"门控异常:{str(exc)[:80]}"],
+                    "pending": [], "basic_pass": False}
+        ev_cls = str((gate or {}).get("event_class") or "pattern_only")
+        mode = str((gate or {}).get("alert_mode") or "strict")
+        if ev_cls == "pattern_only" and mode != "full_research" and stage != "voided":
+            should_notify = False
+            skip_reason = "gate_not_qualified"
+    if should_notify and stage != "voided":
+        try:
+            from . import alert_policy as _ap
+            if code in _ap.ignored_codes_today(trade_date):
+                should_notify = False
+                skip_reason = "user_marked_ignore"
+        except Exception:
+            pass
+
+    base_ret = {"signal_state": sig, "features": feat, "cycle_id": new_cycle, "event_id": event_id,
+                "zone_state": zone_state, "cycle_boundary": cycle_boundary, "gate": gate}
+
     if not should_notify:
         # P0-03 INVARIANT: Always update current_stage / highest_stage / evidence in SQLite even when alert is deduplicated!
-        save_persisted_state(
-            trade_date, code, source,
-            stage=stage, rank=rank, cycle_id=new_cycle,
-            price=sig["price"], formal_allowed=sig["formal_allowed"],
-            evidence=sig["evidence"], updated_at=now_str,
-            current_stage=stage, current_rank=rank,
-            highest_stage=new_hi_stage, highest_rank=new_hi_rank,
-            notified_stage=prior_not_stage, notified_rank=prior_not_rank,
-            event_id=event_id, ab_type=ab_type, breakout_status=br_status,
-            state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
-            unmet=sig.get("unmet_conditions") or [],
+        _persist(prior_not_stage, prior_not_rank)
+        return {**base_ret, "ok": True, "dispatched": False, "state_updated": state_changed,
+                "reason": skip_reason or "same_stage_dedup"}
+
+    # ---- v1.10.5 §4: per-event policy decision (idempotent event_uid) ----
+    if gate is not None:
+        ev_cls = str(gate.get("event_class") or "pattern_only")
+        if stage == "voided":
+            event_key = "research_revoked"
+        elif ev_cls == "pattern_only":
+            event_key = "research_pattern_only"
+        else:
+            event_key = RESEARCH_STAGE_EVENT_KEY.get(stage, "research_early")
+    else:
+        ev_cls = "legacy_ungated"
+        event_key = "research_revoked" if stage == "voided" else "research_approaching" if stage in ("approaching", "pullback") else RESEARCH_STAGE_EVENT_KEY.get(stage, "research_early")
+    event_uid = f"v1r:{source}:{trade_date}:{code}:c{new_cycle}:{stage}"
+    policy: dict[str, Any] = {"decision": "deliver", "external_channels": None, "in_app": True}
+    try:
+        from . import alert_policy as _ap
+        # Rule-level channel allowance only; enqueue_external_alert() further intersects with the globally
+        # enabled/configured channels, so a policy can never widen delivery.
+        policy = _ap.decide_and_log(
+            event_key, code=code, event_uid=event_uid, now=_eff_now(), event_key=event_key,
+            enabled_external=list(_ap.EXTERNAL), cycle_id=new_cycle, gate=gate,
         )
-        return {
-            "ok": True,
-            "dispatched": False,
-            "state_updated": state_changed,
-            "reason": skip_reason or "same_stage_dedup",
-            "event_id": event_id,
-            "cycle_id": new_cycle,
-            "signal_state": sig,
-            "features": feat,
-        }
+    except Exception as exc:
+        from .operations import event as _op_event
+        _op_event("notification", "POLICY_ERROR", code, correlation=str(exc)[:120])
+    decision = str(policy.get("decision") or "deliver")
+    if decision in ("duplicate", "suppressed"):
+        _persist(stage, rank)
+        return {**base_ret, "ok": True, "dispatched": False, "state_updated": state_changed,
+                "reason": f"policy_{decision}", "policy": policy}
 
     # Map to observation reservation stage (strictly non-formal: zero formal cash, zero formal quota!)
     stage_map_ev = {
@@ -2035,6 +2221,8 @@ def process_and_dispatch_v1_research_signal(
     ev_stage = stage_map_ev.get(stage, "approaching")
     sig_id = f"{trade_date}:{code}:v1_5d:{source}:c{new_cycle}:{ev_stage}:{uuid.uuid4().hex[:6]}"
     is_red = sig["red_countertrend"]
+    gate_summary = {k: (gate or {}).get(k) for k in ("event_class", "alert_mode", "match", "templates", "config_fingerprint",
+                                                     "config_version", "basic_pass", "template_pass")} if gate else {"event_class": ev_cls}
 
     resv = db.reserve_opportunity_event(
         {
@@ -2064,11 +2252,16 @@ def process_and_dispatch_v1_research_signal(
                 "breakout_retest_status": br_status,
                 "v1_research_stage": stage,
                 "cycle_id": new_cycle,
+                "research_cycle": new_cycle,
                 "formal_allowed": sig["formal_allowed"],
                 "red_countertrend": is_red,
                 "observation_only": True,
                 "evidence": sig["evidence"],
                 "unmet_conditions": sig["unmet_conditions"],
+                "gate": gate_summary,
+                "config_fingerprint": (gate or {}).get("config_fingerprint", ""),
+                "policy_event_key": event_key,
+                "policy_decision": decision,
             },
             "created_at": now_str,
         },
@@ -2078,51 +2271,58 @@ def process_and_dispatch_v1_research_signal(
     )
     if not resv.get("ok"):
         # Still persist latest live state even when reservation dedup blocked dispatch!
-        save_persisted_state(
-            trade_date, code, source,
-            stage=stage, rank=rank, cycle_id=new_cycle,
-            price=sig["price"], formal_allowed=sig["formal_allowed"],
-            evidence=sig["evidence"], updated_at=now_str,
-            current_stage=stage, current_rank=rank,
-            highest_stage=new_hi_stage, highest_rank=new_hi_rank,
-            notified_stage=prior_not_stage, notified_rank=prior_not_rank,
-            event_id=event_id, ab_type=ab_type, breakout_status=br_status,
-            state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
-            unmet=sig.get("unmet_conditions") or [],
-        )
-        return {"ok": True, "dispatched": False, "state_updated": state_changed, "reason": resv.get("reason", "obs_dedup"), "signal_state": sig, "features": feat, "reservation": resv}
+        _persist(prior_not_stage, prior_not_rank)
+        return {**base_ret, "ok": True, "dispatched": False, "state_updated": state_changed,
+                "reason": resv.get("reason", "obs_dedup"), "reservation": resv, "policy": policy}
 
     # Persist state transition + notified_stage in SQLite
-    save_persisted_state(
-        trade_date, code, source,
-        stage=stage, rank=rank, cycle_id=new_cycle,
-        price=sig["price"], formal_allowed=sig["formal_allowed"],
-        evidence=sig["evidence"], updated_at=now_str,
-        current_stage=stage, current_rank=rank,
-        highest_stage=new_hi_stage, highest_rank=new_hi_rank,
-        notified_stage=stage, notified_rank=rank,
-        event_id=event_id, ab_type=ab_type, breakout_status=br_status,
-        state_changed_at=changed_at, rearm_condition=sig.get("rearm_condition", ""),
-        unmet=sig.get("unmet_conditions") or [],
-    )
+    _persist(stage, rank)
 
     # Local alert (drives desktop popup & TTS voice in browser!)
-    red_tag = "【红灯逆势·V1五日低点研究】" if is_red else "【V1五日低点研究·观察】"
+    if gate is not None and ev_cls == "qualified":
+        head = "【合格候选·提前观察】" if stage in ("approaching", "pullback") else "【合格候选·研究确认】"
+    elif gate is not None and ev_cls == "basic_only":
+        head = "【基础筛选通过·形态观察】"
+    elif gate is not None and ev_cls == "pattern_only":
+        head = "【纯形态研究·未通过筛选】"
+    else:
+        head = "【V1五日低点研究·观察】"
+    if stage == "voided":
+        head = "【机会撤销/风险复核】"
+    red_tag = "【红灯逆势·V1五日低点研究】" if is_red else head
     title = f"{red_tag}{sig['stage_label']} · {name}({code})"
     ev_txt = "；".join(sig["evidence"]) if sig["evidence"] else "状态变更"
     unmet_txt = "；".join(sig["unmet_conditions"][:2]) if sig["unmet_conditions"] else "无"
+    sup = _finite_pos(feat.get("effective_support")) or _finite_pos(feat.get("prior_l5"))
+    px = float(sig["price"] or 0.0)
+    sup_txt = f"；距结构支撑 {((px / sup - 1.0) * 100.0):+.2f}%（{sup:.2f}）" if sup and px > 0 else ""
+    gate_txt = ""
+    if gate is not None:
+        passed_items = [k for k, v in (gate.get("template_verdicts") or {}).items() if v.get("status") == "passed"]
+        pend = [str(x) for x in (gate.get("pending") or [])][:3]
+        gate_txt = (
+            f"筛选模式：{gate.get('alert_mode')}；已通过：{('、'.join(passed_items) or ('基础资格' if gate.get('basic_pass') else '无'))}；"
+            f"待确认：{('；'.join(pend) or '无')}。"
+        )
     msg = (
-        f"{name}({code}) 现价 {sig['price']:.2f} 元（前5日低 {feat['prior_l5']:.2f}，距L5 +{feat['d5_pct']:.2f}%）。"
-        f"阶段：{sig['stage_label']}（周期#{new_cycle}）。依据：{ev_txt}。"
-        f"正式放行：{'是' if sig['formal_allowed'] else '否'}；待核/限制：{unmet_txt}。不占正式额度与资金，不替代官方V1。"
+        f"{name}({code}) 现价 {px:.2f} 元（前5日低 {feat['prior_l5']:.2f}，距L5 +{feat['d5_pct']:.2f}%{sup_txt}）。"
+        f"标签：{sig['ab_label']}。阶段：{sig['stage_label']}（周期#{new_cycle}）。依据：{ev_txt}。{gate_txt}"
+        f"正式复核：{'允许' if sig['formal_allowed'] else '不允许'}；待核/限制：{unmet_txt}。"
+        "仅供观察，尚非买入信号；不占正式额度与资金，不替代官方V1。"
     )
     alert_type = "obs_void" if stage == "voided" else ("obs_red" if is_red else "obs_research")
     alert_row = db.add_alert(code, name, alert_type, title, msg, float(sig["price"] or 0.0))
     alert_id = int(alert_row["id"]) if isinstance(alert_row, dict) and alert_row.get("id") else None
+    try:
+        from . import alert_policy as _ap
+        _ap.attach_alert(event_uid, alert_id)
+    except Exception:
+        pass
 
     # §6.1-§6.2: Respect independent V1-research external push switch AND global dynamic `push_live_enabled` switch!
     # Never push externally when dynamic mobile push is turned OFF!
     ext_res: dict[str, Any] = {"ok": False, "outcome": "local_only", "skipped": True, "reason": ""}
+    pol_ch = policy.get("external_channels")
     try:
         if dispatch_fn is None:
             settings_now = db.get_settings()
@@ -2143,10 +2343,18 @@ def process_and_dispatch_v1_research_signal(
                     "skipped": True,
                     "reason": "五日低点研究独立外部推送开关(v1_research_external_push)未开启，仅本地提醒",
                 }
+            elif decision != "deliver" or (pol_ch is not None and not pol_ch):
+                ext_res = {
+                    "ok": False,
+                    "outcome": "local_only",
+                    "skipped": True,
+                    "reason": "提醒管理表未对该事件开启外部渠道（或受冷却/次数限制）",
+                }
             else:
                 from . import monitor as _mon
                 enq = _mon.enqueue_external_alert(
                     alert_id, title, msg, sig_id=sig_id, is_red=is_red, priority="research",
+                    channels=list(pol_ch) if pol_ch is not None else None,
                 )
                 ext_res = {k: v for k, v in enq.items() if k != "futures"}
         else:
@@ -2195,14 +2403,14 @@ def process_and_dispatch_v1_research_signal(
         ext_res = {"ok": False, "outcome": "failed", "error": str(exc)}
 
     return {
+        **base_ret,
         "ok": True,
         "dispatched": True,
         "signal_id": sig_id,
         "alert_id": alert_id,
-        "cycle_id": new_cycle,
         "title": title,
         "message": msg,
-        "signal_state": sig,
-        "features": feat,
         "external_dispatch": ext_res,
+        "policy": policy,
+        "event_uid": event_uid,
     }
