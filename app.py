@@ -2548,6 +2548,85 @@ def api_v1105_why_no_alert():
     return _wb.why_no_alert_diagnostics()
 
 
+# ==================== v1.10.6 东方象数量化实验室（严格隔离实验路由） ====================
+@app.get("/api/v1106/eastern/overview")
+def api_v1106_eastern_overview():
+    from backend import eastern_lab as _elab
+    return _elab.lab_overview_payload()
+
+
+@app.post("/api/v1106/eastern/settings")
+def api_v1106_eastern_settings(payload: dict):
+    from backend import eastern_lab as _elab
+    try:
+        return {"ok": True, "settings": _elab.save_lab_settings(payload or {})}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/v1106/eastern/predict")
+def api_v1106_eastern_predict(payload: dict):
+    from backend import eastern_lab as _elab
+    body = payload or {}
+    try:
+        return _elab.run_comprehensive_prediction(
+            str(body.get("query") or "上证指数"),
+            horizon_days=int(body.get("horizon_days") or 1),
+            target_price=float(body["target_price"]) if body.get("target_price") not in (None, "") else None,
+            stop_price=float(body["stop_price"]) if body.get("stop_price") not in (None, "") else None,
+            timeline_step_min=int(body.get("timeline_step_min") or 15),
+            freeze=bool(body.get("freeze", False)),
+            now_bj=body.get("now_bj"),
+            allow_remote=bool(body.get("allow_remote", not TEST)),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/v1106/eastern/verify")
+def api_v1106_eastern_verify(payload: dict | None = Body(default=None)):
+    from backend import eastern_lab as _elab
+    body = payload or {}
+    return _elab.verify_pending_lab_predictions(now_bj=body.get("now_bj"))
+
+
+@app.get("/api/v1106/eastern/leaderboard")
+def api_v1106_eastern_leaderboard(cohort: str = "forward_2027", task_key: str | None = None):
+    from backend import eastern_lab as _elab
+    return _elab.get_forward_leaderboard(cohort=cohort, task_key=task_key)
+
+
+@app.get("/api/v1106/eastern/backtest")
+def api_v1106_eastern_backtest():
+    from backend import eastern_lab as _elab
+    bt = _elab.load_backtest_report()
+    return {"ok": bt is not None, "report": bt}
+
+
+@app.post("/api/v1106/eastern/pool")
+def api_v1106_eastern_pool_add(payload: dict):
+    from backend import eastern_lab as _elab
+    try:
+        body = payload or {}
+        item = _elab.add_to_watch_pool(str(body.get("query") or ""), note=str(body.get("note") or ""))
+        return {"ok": True, "item": item, "pool": _elab.list_watch_pool()}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.delete("/api/v1106/eastern/pool/{code}")
+def api_v1106_eastern_pool_remove(code: str):
+    from backend import eastern_lab as _elab
+    _elab.remove_from_watch_pool(code)
+    return {"ok": True, "pool": _elab.list_watch_pool()}
+
+
+@app.get("/api/v1106/eastern/charts")
+def api_v1106_eastern_charts(bj_time: str | None = None):
+    from backend import eastern_engines as _eeng
+    return {"ok": True, "charts": _eeng.compute_all_eastern_charts(bj_time)}
+
+
 @app.post("/api/alerts/{alert_id}/received")
 def confirm_receipt(alert_id: int, payload: dict | None = Body(default=None)):
     stamp = now_beijing().strftime("%Y-%m-%d %H:%M:%S")

@@ -3,21 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股一体化选股与盯盘工作台 v1.10.5</title>
+  <title>A股一体化选股与盯盘工作台 v1.10.6</title>
   <meta name="description" content="浅色清爽的个人A股选股、全市场盘中机会监控、多周期K线与五档看盘、智能走势推演与量化验证、联动仓位计算器、实盘与模拟盘双账本日记及开放AI工作台" />
-  <link rel="stylesheet" href="/static/css/style.css?v=1.10.5" />
-  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.5" />
+  <link rel="stylesheet" href="/static/css/style.css?v=1.10.6" />
+  <link rel="stylesheet" href="/static/css/quant_research.css?v=1.10.6" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- 左侧极简 5 菜单 -->
+    <!-- 左侧菜单 -->
     <aside class="sidebar">
       <div class="brand">
         <div class="brand-title">
           <span class="brand-logo">A</span>
           <span>选股盯盘工作台</span>
         </div>
-        <div class="brand-sub">v1.10.5 · A/B五日低点研究与预测精度闭环</div>
+        <div class="brand-sub">v1.10.6 · 正式工作台与东方象数实验</div>
       </div>
 
       <nav class="nav-list" aria-label="主导航">
@@ -40,6 +40,10 @@
         <button id="nav-research" class="nav-item" data-page="research" aria-label="量化研究中心" title="量化研究中心">
           <span class="research-nav-icon" aria-hidden="true">▥</span>
           <span>量化研究中心</span>
+        </button>
+        <button id="nav-eastern" class="nav-item" data-page="eastern" aria-label="东方象数量化实验室" title="东方象数量化实验室（独立实验模块）">
+          <span class="research-nav-icon" aria-hidden="true">☯</span>
+          <span>东方象数量化实验室</span>
         </button>
         <button id="nav-operations" class="nav-item" data-page="operations"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行与操作日志</button>
         <button id="nav-settings" class="nav-item" data-page="settings">
@@ -882,6 +886,10 @@
           </div>
         </section>
 
+        <section id="page-eastern" class="page-view" aria-label="东方象数量化实验室">
+          <div id="easternLabRoot"><div class="card muted">正在加载东方象数量化实验室（独立实验模块）…</div></div>
+        </section>
+
         <section id="page-research" class="page-view" aria-label="量化研究中心">
           <!-- ==================== A. 2027 真实前向模型成绩（默认置顶） ==================== -->
           <div id="quantForward2027Card" class="card">
@@ -1509,15 +1517,16 @@
 
   <div id="toastContainer" class="toast-container"></div>
 
-  <script src="/static/js/chart.js?v=1.10.5"></script>
-  <script src="/static/js/forecast_chart.js?v=1.10.5"></script>
-  <script src="/static/js/operations.js?v=1.10.5"></script>
-  <script src="/static/js/coach.js?v=1.10.5"></script>
-  <script src="/static/js/daily_forecast.js?v=1.10.5"></script>
-  <script src="/static/js/trajectory.js?v=1.10.5"></script>
-  <script src="/static/js/ledger.js?v=1.10.5"></script>
-  <script src="/static/js/quant_research.js?v=1.10.5"></script>
-  <script src="/static/js/app.js?v=1.10.5"></script>
-  <script src="/static/js/storage.js?v=1.10.5"></script>
-  <script src="/static/js/v1105.js?v=1.10.5"></script></body>
+  <script src="/static/js/chart.js?v=1.10.6"></script>
+  <script src="/static/js/forecast_chart.js?v=1.10.6"></script>
+  <script src="/static/js/operations.js?v=1.10.6"></script>
+  <script src="/static/js/coach.js?v=1.10.6"></script>
+  <script src="/static/js/daily_forecast.js?v=1.10.6"></script>
+  <script src="/static/js/trajectory.js?v=1.10.6"></script>
+  <script src="/static/js/ledger.js?v=1.10.6"></script>
+  <script src="/static/js/quant_research.js?v=1.10.6"></script>
+  <script src="/static/js/eastern_lab.js?v=1.10.6"></script>
+  <script src="/static/js/app.js?v=1.10.6"></script>
+  <script src="/static/js/storage.js?v=1.10.6"></script>
+  <script src="/static/js/v1105.js?v=1.10.6"></script></body>
 </html>

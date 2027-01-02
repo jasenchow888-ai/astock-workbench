@@ -282,6 +282,7 @@ function switchPage(page) {
   if (page === "journal") loadJournalPage();
   if (page === "settings") loadSettingsPage();
   if (page === "research") quantResearch.open();
+  if (page === "eastern" && window.easternLab) window.easternLab.open();
 }
 
 window.switchPage = switchPage;

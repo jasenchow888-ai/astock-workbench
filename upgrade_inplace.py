@@ -45,6 +45,7 @@ PROGRAM_ITEMS = (
     "docs/reports/v11047",
     "docs/reports/v11048",
     "docs/reports/v1105",
+    "docs/reports/v1106",
     "backend",
     "static",
     "research",
