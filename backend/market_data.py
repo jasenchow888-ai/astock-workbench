@@ -2183,6 +2183,195 @@ def load_stock_bars_for_forecast(
     }
 
 
+# ==================== v1.10.4.9 Item 1: Unified A/B Research Raw Daily Loader ====================
+_AB_RAW_BACKFILL_LOCK = threading.Lock()
+_AB_RAW_BACKFILL_QUEUE: list[str] = []
+_AB_RAW_BACKFILL_QUEUED_SET: set[str] = set()
+_AB_RAW_BACKFILL_LAST_TRY: dict[str, float] = {}
+_AB_RAW_BACKFILL_THREAD: threading.Thread | None = None
+_AB_RAW_BACKFILL_MAX_QUEUE = 200
+_AB_RAW_BACKFILL_COOLDOWN_SEC = 600.0
+_AB_RAW_BACKFILL_STATS: dict[str, object] = {
+    "enqueued_total": 0,
+    "succeeded_total": 0,
+    "failed_total": 0,
+    "last_code": "",
+    "last_status": "",
+    "last_error": "",
+    "last_success_at": "",
+}
+
+
+def get_ab_raw_backfill_status() -> dict:
+    with _AB_RAW_BACKFILL_LOCK:
+        return {
+            "queue_len": len(_AB_RAW_BACKFILL_QUEUE),
+            "max_queue": _AB_RAW_BACKFILL_MAX_QUEUE,
+            "worker_alive": bool(_AB_RAW_BACKFILL_THREAD and _AB_RAW_BACKFILL_THREAD.is_alive()),
+            **dict(_AB_RAW_BACKFILL_STATS),
+        }
+
+
+def drain_ab_raw_backfill_once(*, max_items: int = 1, now_bj: dt.datetime | None = None) -> dict:
+    """Process up to `max_items` queued codes for rate-limited verified raw-daily backfill.
+    - Yields to holding hard-stop patrol via db.yield_if_patrol_active() before every fetch.
+    - Reuses load_stock_bars_for_forecast(allow_remote_refresh=True, required_basis=PRICE_BASIS_RAW)
+      so old QFQ CSVs are NEVER overwritten and sources are NEVER fabricated.
+    """
+    from . import db as _db
+    processed = 0
+    succeeded = 0
+    failed = 0
+    results: list[dict] = []
+    for _ in range(max(1, int(max_items))):
+        with _AB_RAW_BACKFILL_LOCK:
+            if not _AB_RAW_BACKFILL_QUEUE:
+                break
+            c = _AB_RAW_BACKFILL_QUEUE.pop(0)
+            _AB_RAW_BACKFILL_QUEUED_SET.discard(c)
+            _AB_RAW_BACKFILL_LAST_TRY[c] = time.monotonic()
+        _db.yield_if_patrol_active(max_wait=0.05)
+        try:
+            res = load_stock_bars_for_forecast(
+                c,
+                limit=160,
+                allow_remote_refresh=True,
+                now_bj=now_bj,
+                required_basis=PRICE_BASIS_RAW,
+            )
+            ok_raw = bool(res.get("ok") and res.get("basis_provenance_verified") and res.get("bars"))
+            st = str(res.get("status") or "")
+            err = "" if ok_raw else str(res.get("reason") or st or "backfill_failed")
+        except Exception as exc:
+            ok_raw = False
+            st = "exception"
+            err = f"{type(exc).__name__}: {exc}"
+        processed += 1
+        with _AB_RAW_BACKFILL_LOCK:
+            _AB_RAW_BACKFILL_STATS["last_code"] = c
+            _AB_RAW_BACKFILL_STATS["last_status"] = st
+            if ok_raw:
+                succeeded += 1
+                _AB_RAW_BACKFILL_STATS["succeeded_total"] = int(_AB_RAW_BACKFILL_STATS["succeeded_total"]) + 1
+                _AB_RAW_BACKFILL_STATS["last_error"] = ""
+                _AB_RAW_BACKFILL_STATS["last_success_at"] = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                failed += 1
+                _AB_RAW_BACKFILL_STATS["failed_total"] = int(_AB_RAW_BACKFILL_STATS["failed_total"]) + 1
+                _AB_RAW_BACKFILL_STATS["last_error"] = err[:240]
+        results.append({"code": c, "ok": ok_raw, "status": st, "error": err})
+    return {"processed": processed, "succeeded": succeeded, "failed": failed, "results": results}
+
+
+def _ab_raw_backfill_loop() -> None:
+    while True:
+        with _AB_RAW_BACKFILL_LOCK:
+            has_work = bool(_AB_RAW_BACKFILL_QUEUE)
+        if not has_work:
+            break
+        drain_ab_raw_backfill_once(max_items=1)
+        time.sleep(0.15)
+
+
+def enqueue_ab_raw_daily_backfill(code: str, *, start_worker: bool = True) -> bool:
+    """Rate-limited, bounded, non-blocking enqueue for verified raw daily cache backfill."""
+    global _AB_RAW_BACKFILL_THREAD
+    c = str(code).zfill(6)
+    now_m = time.monotonic()
+    with _AB_RAW_BACKFILL_LOCK:
+        if c in _AB_RAW_BACKFILL_QUEUED_SET:
+            return False
+        last_t = _AB_RAW_BACKFILL_LAST_TRY.get(c, 0.0)
+        if last_t and (now_m - last_t) < _AB_RAW_BACKFILL_COOLDOWN_SEC:
+            return False
+        if len(_AB_RAW_BACKFILL_QUEUE) >= _AB_RAW_BACKFILL_MAX_QUEUE:
+            return False
+        _AB_RAW_BACKFILL_QUEUE.append(c)
+        _AB_RAW_BACKFILL_QUEUED_SET.add(c)
+        _AB_RAW_BACKFILL_STATS["enqueued_total"] = int(_AB_RAW_BACKFILL_STATS["enqueued_total"]) + 1
+        in_test = bool(os.environ.get("ASTOCK_TEST_ROOT") or os.environ.get("ASTOCK_DISABLE_AUTO_MONITOR"))
+        if start_worker and not in_test:
+            if _AB_RAW_BACKFILL_THREAD is None or not _AB_RAW_BACKFILL_THREAD.is_alive():
+                _AB_RAW_BACKFILL_THREAD = threading.Thread(
+                    target=_ab_raw_backfill_loop,
+                    name="ab-raw-daily-backfill",
+                    daemon=True,
+                )
+                _AB_RAW_BACKFILL_THREAD.start()
+        return True
+
+
+def load_stock_bars_for_ab_research(
+    code: str,
+    *,
+    limit: int = 160,
+    now_bj: dt.datetime | None = None,
+    allow_remote_refresh: bool = False,
+    enqueue_async_backfill: bool = True,
+) -> dict:
+    """v1.10.4.9 Item 1: Unified daily-bar loader for ALL V1 5-day-low A/B research entrypoints
+    (intraday_scanner, monitor/star, holding_observations, strategies, manual research API).
+
+    - Cache-first via load_stock_bars_for_forecast(required_basis=PRICE_BASIS_RAW) + assess_bars_raw_provenance().
+    - Strictly enforces VERIFIED_RAW_SOURCES whitelist; NEVER falls back to unverified QFQ/local_csv as raw.
+    - Separates `execution_price_basis` (verified raw_unadjusted only) from `trend_price_basis` (optional local chart basis).
+    - NEVER overwrites user's legacy QFQ CSV; NEVER blocks holding hard-stop patrol (hot paths use
+      allow_remote_refresh=False + non-blocking rate-limited async backfill into independent raw_daily_cache).
+    """
+    c = str(code).zfill(6)
+    res = load_stock_bars_for_forecast(
+        c,
+        limit=limit,
+        allow_remote_refresh=allow_remote_refresh,
+        now_bj=now_bj,
+        required_basis=PRICE_BASIS_RAW,
+    )
+    bars_raw = list(res.get("bars") or [])
+    verified = bool(res.get("ok") and res.get("basis_provenance_verified") and bars_raw)
+    if verified:
+        # Independent double-check against canonical VERIFIED_RAW_SOURCES whitelist
+        prov_check = assess_bars_raw_provenance(bars_raw)
+        verified = bool(prov_check.get("verified"))
+        if not verified:
+            bars_raw = []
+
+    backfill_queued = False
+    if (not verified or not res.get("fresh")) and (not allow_remote_refresh) and enqueue_async_backfill and not res.get("is_demo"):
+        backfill_queued = enqueue_ab_raw_daily_backfill(c)
+
+    # Preserve local chart/trend bars strictly SEPARATE from verified raw execution bars!
+    trend_bars: list[dict] = []
+    trend_basis = PRICE_BASIS_RAW if verified else str(res.get("price_basis") or PRICE_BASIS_UNKNOWN)
+    if not verified:
+        local_b, local_demo = load_stock_bars(c, limit=limit)
+        if local_b and not local_demo:
+            trend_bars = list(local_b)
+            trend_basis = infer_bars_price_basis(trend_bars[-60:], default=PRICE_BASIS_UNKNOWN)
+    else:
+        trend_bars = bars_raw
+
+    return {
+        "ok": verified,
+        "fresh": bool(res.get("fresh")) if verified else False,
+        "is_demo": bool(res.get("is_demo")),
+        "status": str(res.get("status") or ("verified_raw" if verified else "unverified_raw")),
+        "bars": bars_raw if verified else [],
+        "trend_bars": trend_bars,
+        "execution_price_basis": PRICE_BASIS_RAW if verified else "unverified",
+        "trend_price_basis": trend_basis,
+        "price_basis": PRICE_BASIS_RAW if verified else str(res.get("price_basis") or PRICE_BASIS_UNKNOWN),
+        "price_basis_source": str(res.get("price_basis_source") or "") if verified else "",
+        "price_basis_evidence": str(res.get("price_basis_evidence") or "") if verified else "",
+        "basis_provenance_verified": verified,
+        "last_date": str(res.get("last_date") or ""),
+        "expected_date": str(res.get("expected_date") or ""),
+        "legacy_qfq_suspected": bool(res.get("legacy_qfq_suspected")),
+        "backfill_queued": backfill_queued,
+        "reason": "" if verified else str(res.get("reason") or "缺少经 VERIFIED_RAW_SOURCES 白名单证实的原始未复权日线"),
+    }
+
+
+
 def _fetch_sina_daily_bars(code: str, count: int = 120) -> list[dict]:
     """二级日线兜底源：新浪财经免费原始日线接口（不含真实成交额与换手率，明确标记 amount=None, price_basis=raw_unadjusted）"""
     c = str(code).zfill(6)

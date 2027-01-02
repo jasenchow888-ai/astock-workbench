@@ -483,6 +483,7 @@ def api_research_accuracy_summary(
             "mixed_pattern",
             "trend_broken",
             "insufficient_evidence",
+            "pending_audit_unproved_cutoff_ab",
             "unclassified_or_legacy_no_cutoff_ab",
         }
         _MIN_SESS_ALLOWED = {"opening", "morning", "afternoon", "tail"}
@@ -1818,14 +1819,20 @@ def v1_research_signal_state(code: str):
     from backend import market_data, minute_archive, v1_research_chain as v1r
     try:
         c6 = db.valid_code(code)
-        raw_bars = market_data.load_stock_bars(c6)
-        bars = raw_bars[0] if isinstance(raw_bars, tuple) else raw_bars
         now_dt = dt.datetime.now(market_data.BJ_TZ)
         day = now_dt.date().isoformat()
+        ab_raw = market_data.load_stock_bars_for_ab_research(
+            c6, limit=160, now_bj=now_dt, allow_remote_refresh=(not TEST), enqueue_async_backfill=False
+        )
+        bars = ab_raw.get("bars") if ab_raw.get("basis_provenance_verified") else ab_raw.get("trend_bars")
         m1_bars = minute_archive.get_bars(c6, day)
         q = (fetch_realtime_quotes([c6]) if not TEST else {}).get(c6)
         mkt = get_shared_market_state() or {}
-        feat = v1r.compute_v1_5d_low_features(bars, today_quote=q, m1_bars=m1_bars)
+        feat = v1r.compute_v1_5d_low_features(
+            bars or [], today_quote=q, m1_bars=m1_bars,
+            now_bj=now_dt, is_demo_daily=bool(ab_raw.get("is_demo")),
+            trend_bars=ab_raw.get("trend_bars") or None,
+        )
         w = next((x for x in db.list_watchlist() if x["code"] == c6), {})
         sig = v1r.evaluate_signal_state_machine(
             feat,
@@ -1849,6 +1856,16 @@ def v1_research_signal_state(code: str):
             "code": c6,
             "features": feat,
             "signal_state": sig,
+            "raw_daily_provenance": {
+                "verified": bool(ab_raw.get("basis_provenance_verified")),
+                "status": ab_raw.get("status"),
+                "execution_price_basis": ab_raw.get("execution_price_basis"),
+                "trend_price_basis": ab_raw.get("trend_price_basis"),
+                "price_basis_source": ab_raw.get("price_basis_source"),
+                "legacy_qfq_suspected": bool(ab_raw.get("legacy_qfq_suspected")),
+                "backfill_queued": bool(ab_raw.get("backfill_queued")),
+                "reason": ab_raw.get("reason", ""),
+            },
             "fundamentals_status": fund_status,
             "announcements_status": "请在公告区单独核验最近公告（研究状态机不替代公告排雷）",
             "persisted_state": persisted,

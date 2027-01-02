@@ -2227,9 +2227,13 @@ def run_discovery_round(
                     if not q_c or q_c.get("is_demo"):
                         continue
                     try:
-                        raw_b = _md.load_stock_bars(cc)
-                        d_bars, is_demo_b = (raw_b[0], bool(raw_b[1])) if isinstance(raw_b, tuple) else (raw_b, False)
-                        if is_demo_b or not d_bars or len(d_bars) < 23:
+                        ab_raw = _md.load_stock_bars_for_ab_research(
+                            cc, limit=160, now_bj=now_dt, allow_remote_refresh=False, enqueue_async_backfill=True
+                        )
+                        if ab_raw.get("is_demo"):
+                            continue
+                        d_bars = ab_raw.get("bars") if ab_raw.get("basis_provenance_verified") else ab_raw.get("trend_bars")
+                        if not d_bars or len(d_bars) < 23:
                             continue
                         meta_c = rmap.get(cc) or {}
                         c_name = str(meta_c.get("name") or q_c.get("name") or cc)

@@ -76,7 +76,7 @@ def _make_uptrend_pullback_bars(end_date: str = "2026-12-29", n: int = 75) -> li
             "volume": vol,
             "amount": round(vol * p, 2),
             "price_basis": "raw_unadjusted",
-            "source": "akshare_raw",
+            "source": "tencent_day_raw",
             "confirmed_close": True,
         })
     return bars
@@ -104,7 +104,7 @@ def _make_post_correction_repair_bars(end_date: str = "2026-12-29", n: int = 75)
             "volume": vol,
             "amount": round(vol * p, 2),
             "price_basis": "raw_unadjusted",
-            "source": "akshare_raw",
+            "source": "tencent_day_raw",
             "confirmed_close": True,
         })
     return bars

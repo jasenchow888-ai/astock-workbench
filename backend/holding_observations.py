@@ -394,13 +394,16 @@ def holding_conditional_outlook(
             "intraday_drawdown_pct": drawdown_pct,
         })
 
-    # Pull completed daily bars & same-day completed 1m bars
-    raw_bars = market_data.load_stock_bars(c6)
-    bars, is_demo_daily = (raw_bars[0], bool(raw_bars[1])) if isinstance(raw_bars, tuple) else (raw_bars, False)
+    # Pull verified raw daily bars via unified A/B loader (cache-first + non-blocking async backfill) & same-day 1m bars
+    ab_raw = market_data.load_stock_bars_for_ab_research(
+        c6, limit=160, now_bj=now, allow_remote_refresh=False, enqueue_async_backfill=True
+    )
+    is_demo_daily = bool(ab_raw.get("is_demo"))
+    bars = ab_raw.get("bars") if ab_raw.get("basis_provenance_verified") else ab_raw.get("trend_bars")
     m1_bars = minute_archive.get_bars(c6, day)
     v1_feat = v1r.compute_v1_5d_low_features(
-        bars, today_quote=q if use_q else None, m1_bars=m1_bars,
-        now_bj=now, is_demo_daily=is_demo_daily,
+        bars or [], today_quote=q if use_q else None, m1_bars=m1_bars,
+        now_bj=now, is_demo_daily=is_demo_daily, trend_bars=ab_raw.get("trend_bars") or None,
     )
 
     # P0-5 & P2-12: Strictly filter 5/15/30/60m rolling predictions — reject backfill, cross-session, expired, or stale!

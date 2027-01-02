@@ -46,6 +46,9 @@ def _make_daily_bars(n: int = 75, start_price: float = 10.0, *, break_l5: bool =
                 "date": d.isoformat(),
                 "open": o, "high": h, "low": l, "close": px,
                 "volume": 40000, "amount": round(40000 * 100 * px, 2),
+                "price_basis": "raw_unadjusted",
+                "source": "tencent_day_raw",
+                "confirmed_close": True,
             })
         d += dt.timedelta(days=1)
     return bars
@@ -293,7 +296,7 @@ class V1102CompleteSuiteTests(unittest.TestCase):
             "buy_date": "2026-12-28", "hard_stop": 9.30, "soft_stop": 9.55, "target_price": 11.20,
         })
         bars = _make_daily_bars(75, 10.0, break_l5=False)
-        with patch.object(md, "load_stock_bars", return_value=bars):
+        with patch.object(md, "load_stock_bars", return_value=(bars, False)):
             st1, b1 = _asgi_request(main_app.app, "GET", "/api/v1-research/signal-state/600701")
             self.assertEqual(st1, 200)
             self.assertTrue(b1["features"]["ok"])

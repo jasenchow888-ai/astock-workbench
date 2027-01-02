@@ -131,6 +131,8 @@ def ensure_schema(conn=None):
             "model_family": "ewma_log_return",
             "cutoff_ab_type": "",
             "cutoff_ab_evidence": "",
+            "cutoff_ab_ts": "",
+            "cutoff_ab_provenance": "",
         }
         if not defaults.keys() <= columns and not c.in_transaction:
             c.execute("BEGIN IMMEDIATE")
@@ -419,26 +421,86 @@ def generate_rolling_forecasts(
         if run_mode == "live" and not (0 <= (issue_clock - cutoff_dt).total_seconds() <= ROLLING_CONFIG["max_cutoff_age_sec"]):
             return []
         issued_at = issue_clock.strftime("%Y-%m-%d %H:%M:%S")
-        # v1.10.4.8 #5: Freeze causal A/B classification strictly at <= data_cutoff_time!
-        frozen_ab_type = str(cutoff_ab_type or "").strip()
-        frozen_ab_ev = str(cutoff_ab_evidence or "").strip()
-        if cutoff_ab_type is None:
-            has_ab_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v1_research_signal_states'").fetchone())
-            if has_ab_tbl:
-                ab_cols = {r[1] for r in c.execute("PRAGMA table_info(v1_research_signal_states)")}
-                if "ab_type" in ab_cols:
-                    cutoff_upper = f"{trade_date} {cutoff}:59"
-                    ts_expr = "COALESCE(NULLIF(state_changed_at,''), updated_at)" if "state_changed_at" in ab_cols else "updated_at"
-                    ev_col = "evidence_json" if "evidence_json" in ab_cols else "''"
-                    ab_row = c.execute(
-                        f"SELECT ab_type, {ev_col} FROM v1_research_signal_states "
-                        f"WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!='' AND {ts_expr} <= ? "
-                        f"ORDER BY {ts_expr} DESC LIMIT 1",
-                        (trade_date, code, cutoff_upper),
-                    ).fetchone()
-                    if ab_row:
-                        frozen_ab_type = str(ab_row[0] or "").strip()
-                        frozen_ab_ev = str(ab_row[1] or "")[:400]
+        # v1.10.4.9 Item 2: Strict second-level causal A/B freeze at EXACT HH:MM:00 (NEVER HH:MM:59!).
+        # NEVER rely solely on state_changed_at — ab_type & evidence_json actual update time MUST be <= HH:MM:00!
+        cutoff_strict = f"{trade_date} {cutoff}:00"
+        frozen_ab_type = ""
+        frozen_ab_ev = ""
+        frozen_ab_ts = ""
+        frozen_ab_prov = ""
+        if cutoff_ab_type is not None:
+            cand_ab = str(cutoff_ab_type or "").strip()
+            if cand_ab and cand_ab != "unclassified":
+                frozen_ab_type = cand_ab
+                frozen_ab_ev = str(cutoff_ab_evidence or "").strip()[:400]
+                frozen_ab_ts = cutoff_strict
+                frozen_ab_prov = "explicit_caller"
+            else:
+                frozen_ab_type = "unclassified"
+                frozen_ab_prov = "explicit_unclassified"
+        else:
+            # Step 1: Prefer immutable append-only historical snapshot strictly <= HH:MM:00
+            has_snap_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v1_research_ab_snapshots'").fetchone())
+            if has_snap_tbl:
+                snap_row = c.execute(
+                    """SELECT ab_type, evidence_json, recorded_at FROM v1_research_ab_snapshots
+                       WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!='' AND recorded_at <= ?
+                       ORDER BY recorded_at DESC, id DESC LIMIT 1""",
+                    (trade_date, code, cutoff_strict),
+                ).fetchone()
+                if snap_row:
+                    frozen_ab_type = str(snap_row[0] or "").strip()
+                    frozen_ab_ev = str(snap_row[1] or "")[:400]
+                    frozen_ab_ts = str(snap_row[2] or "").strip()
+                    frozen_ab_prov = "snapshot_verified"
+
+            # Step 2: If no snapshot found, only accept v1_research_signal_states when ALL actual update timestamps <= HH:MM:00!
+            if not frozen_ab_type:
+                has_ab_tbl = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='v1_research_signal_states'").fetchone())
+                if has_ab_tbl:
+                    ab_cols = {r[1] for r in c.execute("PRAGMA table_info(v1_research_signal_states)")}
+                    if "ab_type" in ab_cols and "updated_at" in ab_cols:
+                        ev_col = "evidence_json" if "evidence_json" in ab_cols else "''"
+                        ab_upd_col = "ab_updated_at" if "ab_updated_at" in ab_cols else "''"
+                        st_chg_col = "state_changed_at" if "state_changed_at" in ab_cols else "''"
+                        st_rows = c.execute(
+                            f"SELECT ab_type, {ev_col}, updated_at, {ab_upd_col}, {st_chg_col} "
+                            f"FROM v1_research_signal_states WHERE trade_date=? AND code=? AND COALESCE(ab_type,'')!='' "
+                            f"ORDER BY updated_at DESC",
+                            (trade_date, code),
+                        ).fetchall()
+                        # Find a row provably NOT mutated after cutoff_strict
+                        provable = None
+                        saw_post_cutoff = False
+                        for sr in st_rows:
+                            upd_ts = str(sr[2] or "").strip()
+                            ab_ts = str(sr[3] or "").strip()
+                            chg_ts = str(sr[4] or "").strip()
+                            if not upd_ts or upd_ts > cutoff_strict:
+                                saw_post_cutoff = True
+                                continue
+                            if ab_ts and ab_ts > cutoff_strict:
+                                saw_post_cutoff = True
+                                continue
+                            if chg_ts and chg_ts > cutoff_strict:
+                                saw_post_cutoff = True
+                                continue
+                            provable = sr
+                            break
+                        if provable is not None:
+                            frozen_ab_type = str(provable[0] or "").strip()
+                            frozen_ab_ev = str(provable[1] or "")[:400]
+                            frozen_ab_ts = max(t for t in (str(provable[2] or ""), str(provable[3] or ""), str(provable[4] or "")) if t)
+                            frozen_ab_prov = "state_verified"
+                        elif saw_post_cutoff:
+                            frozen_ab_type = "unclassified"
+                            frozen_ab_prov = "unclassified_post_cutoff_mutated"
+                        else:
+                            frozen_ab_type = "unclassified"
+                            frozen_ab_prov = "unclassified_no_snapshot"
+                if not frozen_ab_type:
+                    frozen_ab_type = "unclassified"
+                    frozen_ab_prov = "unclassified_no_snapshot"
 
         fingerprint = hashlib.sha256(json.dumps(
             {"config": ROLLING_CONFIG, "lambda": ew["lambda"]}, sort_keys=True,
@@ -503,6 +565,8 @@ def generate_rolling_forecasts(
                 "config_fingerprint": fingerprint,
                 "cutoff_ab_type": frozen_ab_type,
                 "cutoff_ab_evidence": frozen_ab_ev,
+                "cutoff_ab_ts": frozen_ab_ts,
+                "cutoff_ab_provenance": frozen_ab_prov,
                 "support_level": sup,
                 "resistance_level": res,
                 "invalidation_price": inval,
@@ -518,8 +582,9 @@ def generate_rolling_forecasts(
                     pred_low, pred_high, pred_max_high, pred_min_low, ewma_vol, ewma_lambda,
                     session_bucket, vwap, obi, direction, support_level, resistance_level,
                     invalidation_price, credibility_status, status, is_cross_session, verify_note,
-                    model_family, run_mode, config_fingerprint, cutoff_ab_type, cutoff_ab_evidence
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    model_family, run_mode, config_fingerprint, cutoff_ab_type, cutoff_ab_evidence,
+                    cutoff_ab_ts, cutoff_ab_provenance
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     rec["pred_id"], rec["code"], rec["trade_date"], rec["horizon_min"], rec["tier"],
                     rec["model_name"], rec["model_version"], rec["issued_at"], rec["data_cutoff_time"],
@@ -530,6 +595,7 @@ def generate_rolling_forecasts(
                     rec["credibility_status"], rec["status"], rec["is_cross_session"], rec["verify_note"],
                     rec["model_family"], rec["run_mode"], rec["config_fingerprint"],
                     rec["cutoff_ab_type"], rec["cutoff_ab_evidence"],
+                    rec["cutoff_ab_ts"], rec["cutoff_ab_provenance"],
                 ),
             )
             if inserted.rowcount:
@@ -1256,17 +1322,52 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
             "low_vol": _slice_summary([x for x in items if float(x.get("ewma_vol") or 0.0) <= vol_med]),
             "high_vol": _slice_summary([x for x in items if float(x.get("ewma_vol") or 0.0) > vol_med]),
         }
+        _VALID_AB_CLASSES = (
+            "type_a_uptrend_pullback",
+            "type_b_post_correction_repair",
+            "mixed_pattern",
+            "trend_broken",
+            "insufficient_evidence",
+        )
+        _PROVED_AB_PROVS = {"snapshot_verified", "state_verified", "explicit_caller"}
+
+        def _ab_bucket_for_row(x: dict) -> str:
+            abt = str(x.get("cutoff_ab_type") or "").strip()
+            if not abt or abt == "unclassified":
+                return "unclassified_or_legacy_no_cutoff_ab"
+            if abt not in _VALID_AB_CLASSES:
+                return "pending_audit_unproved_cutoff_ab"
+            prov = str(x.get("cutoff_ab_provenance") or "").strip()
+            ab_ts = str(x.get("cutoff_ab_ts") or "").strip()
+            cut_strict = f"{str(x.get('trade_date') or '')[:10]} {str(x.get('data_cutoff_time') or '')[:5]}:00"
+            if prov in _PROVED_AB_PROVS and ab_ts and ab_ts <= cut_strict:
+                return abt
+            # Preserve existing row verbatim, mark pending-audit, and EXCLUDE from strict causal A/B scoring!
+            return "pending_audit_unproved_cutoff_ab"
+
         by_ab: dict[str, dict] = {}
-        for abt in ("type_a_uptrend_pullback", "type_b_post_correction_repair", "mixed_pattern", "trend_broken", "insufficient_evidence"):
-            ai = [x for x in items if str(x.get("cutoff_ab_type") or "").strip() == abt]
+        ab_partition: dict[str, list[dict]] = {}
+        for x in items:
+            ab_partition.setdefault(_ab_bucket_for_row(x), []).append(x)
+
+        for abt in _VALID_AB_CLASSES:
+            ai = ab_partition.get(abt) or []
             if ai:
                 by_ab[abt] = _slice_summary(ai)
-        legacy_no_ab = [x for x in items if not str(x.get("cutoff_ab_type") or "").strip()]
+        pending_audit_ab = ab_partition.get("pending_audit_unproved_cutoff_ab") or []
+        if pending_audit_ab:
+            by_ab["pending_audit_unproved_cutoff_ab"] = {
+                **_slice_summary(pending_audit_ab),
+                "causal_status": "pending_audit_unproved_cutoff_ab",
+                "excluded_from_strict_ab_scoring": True,
+                "note": "既有记录缺少严格秒级(<=HH:MM:00)快照或实际更新时间戳证明，保留原文但标注待审计并排除严格A/B评分",
+            }
+        legacy_no_ab = ab_partition.get("unclassified_or_legacy_no_cutoff_ab") or []
         if legacy_no_ab:
             by_ab["unclassified_or_legacy_no_cutoff_ab"] = {
                 **_slice_summary(legacy_no_ab),
-                "causal_status": "insufficient_or_legacy_missing_cutoff_ab",
-                "note": "预测生成时未冻结事前A/B标签的旧记录，保留原文但绝不回填事后状态进入因果A/B成绩",
+                "causal_status": "unclassified_or_missing_pre_cutoff_snapshot",
+                "note": "预测截止时无事前快照、截止后已变更或未冻结A/B标签的记录，归入unclassified且绝不事后回填",
             }
 
         obs_counts = {"hit_resistance_first": 0, "hit_support_first": 0, "both_same_bar_unknown": 0, "neither": 0}
@@ -1315,6 +1416,7 @@ def compute_leaderboard(*, window_days: int | None = None, code: str | None = No
                 "by_volatility": by_vol,
                 "by_ab_type": by_ab,
                 "legacy_without_cutoff_ab_n": len(legacy_no_ab),
+                "pending_audit_cutoff_ab_n": len(pending_audit_ab),
                 "obstacle_counts": obs_counts,
             }
         )

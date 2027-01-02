@@ -735,7 +735,7 @@ const quantResearch = (() => {
               ["all", "全部时段/波动"], ["opening", "开盘时段"], ["morning", "上午时段"], ["afternoon", "午后时段"], ["tail", "尾盘时段"], ["low_vol", "低波动"], ["high_vol", "高波动"],
             ], _accFilter.market_state)}</select></label>
             <label>事前A/B类型 <select onchange="quantResearch.setAccFilter('ab_type', this.value)">${optHtml([
-              ["all", "全部"], ["type_a_uptrend_pullback", "A型·上涨回踩"], ["type_b_post_correction_repair", "B型·调整修复"], ["mixed_pattern", "混合形态"], ["unclassified_or_legacy_no_cutoff_ab", "无事前标签旧记录"],
+              ["all", "全部"], ["type_a_uptrend_pullback", "A型·上涨回踩"], ["type_b_post_correction_repair", "B型·调整修复"], ["mixed_pattern", "混合形态"], ["pending_audit_unproved_cutoff_ab", "待审计(缺秒级证明)"], ["unclassified_or_legacy_no_cutoff_ab", "未分类/无事前快照"],
             ], _accFilter.ab_type)}</select></label>
             <label title="${_esc(fs.price_tier?.reason || '')}">股价范围 <select disabled><option>暂不支持（已禁用）</option></select></label>
           ` : `
@@ -810,7 +810,7 @@ const quantResearch = (() => {
         near_l5_no_stabilize: "近五日低点但无企稳确认",
         market_control_same_day: "同日可交易普通股票对照组",
       };
-      const sizingBtns = [["100_shares", "100股"], ["200_shares", "200股"], ["300_shares", "300股"], ["equal_capital_10k", "等资金1万"], ["equal_risk_150", "等风险150元"]]
+      const sizingBtns = [["100_shares", "100股"], ["200_shares", "200股"], ["300_shares", "300股"], ["equal_capital_10k", "等资金1万"], ["equal_risk_150", "研究口径150元(非封顶)"]]
         .map(([k, lbl]) => `<button type="button" class="btn btn-sm ${_abSizing === k ? "btn-primary" : ""}" onclick="quantResearch.setAbSizing('${k}')">${lbl}</button>`)
         .join(" ");
 
@@ -865,7 +865,7 @@ const quantResearch = (() => {
         <div class="card-head" style="flex-wrap:wrap;margin-bottom:8px">
           <div>
             <h2 class="card-title">A3. 五日低点 A/B 严格交易日历实证对照（${_esc(studyVer)} · 2026 历史复核 · ${count(stkCnt)}股）</h2>
-            <div class="muted" style="font-size:12px">严格交易所日历映射（缺日不跨日）· T+1 开盘买入 → T+3 到期跌停顺延（不可观察标未结算）· 预算不足100股拒单（不强凑100股）· 统一150元风险预算 · 单笔交易统计（非组合资金曲线）</div>
+            <div class="muted" style="font-size:12px">严格交易所日历映射（缺日不跨日）· T+1 开盘买入 → T+3 到期跌停顺延（不可观察标未结算）· 预算不足100股拒单 · 研究口径150元不改变用户正式100元单笔风险预算，且隔夜跳空/跌停可致实际亏损超150元 · 单笔交易统计（非组合资金曲线）</div>
           </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap">${sizingBtns}</div>
         </div>

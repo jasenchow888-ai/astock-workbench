@@ -1139,15 +1139,19 @@ def _run_v1_5d_research_scan(st: dict, params: dict) -> dict:
     for c in raw_codes:
         meta = u_map.get(c, {"code": c, "name": c, "sector": "沪深主板"})
         fund = f_map.get(c, {})
-        raw_bars = load_stock_bars(c)
-        bars, bars_demo = (raw_bars[0], bool(raw_bars[1])) if isinstance(raw_bars, tuple) else (raw_bars, False)
+        from . import market_data as _md_ab
+        ab_raw = _md_ab.load_stock_bars_for_ab_research(
+            c, limit=160, allow_remote_refresh=False, enqueue_async_backfill=True
+        )
+        bars_demo = bool(ab_raw.get("is_demo"))
+        bars = ab_raw.get("bars") if ab_raw.get("basis_provenance_verified") else ab_raw.get("trend_bars")
         if not bars or len(bars) < 23 or bars_demo:
             missing_data_count += 1
             hard_reasons["历史日线不足或演示数据"] = hard_reasons.get("历史日线不足或演示数据", 0) + 1
             continue
         amt20_vals = [float(b.get("amount") or 0.0) for b in bars[-20:]]
         amt20_yi = round((sum(amt20_vals) / len(amt20_vals)) / 1e8, 3) if amt20_vals and sum(amt20_vals) > 0 else None
-        feat = v1r.compute_v1_5d_low_features(bars, is_demo_daily=bars_demo)
+        feat = v1r.compute_v1_5d_low_features(bars, is_demo_daily=bars_demo, trend_bars=ab_raw.get("trend_bars") or None)
         if not feat.get("ok"):
             missing_data_count += 1
         close = feat.get("ref_price") or float(bars[-1]["close"])
